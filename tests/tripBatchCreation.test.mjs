@@ -95,6 +95,9 @@ function makeInput(dates, options = {}) {
       date,
       arrivalTime: "10:00",
       basePriceEgp: options.prices?.[index] ?? 100,
+      promoEligible: options.promoEligible?.[index] ?? true,
+      countsTowardPendingLimit:
+        options.countsTowardPendingLimit?.[index] ?? true,
       payload: { clientPrice: 9999 },
     })),
     maxPendingUnpaidTrips: 10,
@@ -200,6 +203,30 @@ test("the pending cap counts pending, waiting-list, and approved-unpaid Trips", 
     TooManyPendingTripsError,
   );
   assert.equal(store.trips.length, 10);
+});
+
+test("complimentary private Trips do not consume pending capacity or promo uses", async () => {
+  const store = new MemoryBatchStore({
+    trips: Array.from({ length: 10 }, (_, index) => ({
+      id: `pending-${index}`,
+      status: "pending_payment",
+      paymentStatus: "pending",
+      date: testDates[0],
+      arrivalTime: "08:00",
+    })),
+  });
+  const input = makeInput([testDates[1]], {
+    prices: [0],
+    promoCode: "SAVE",
+    promoEligible: [false],
+    countsTowardPendingLimit: [false],
+  });
+
+  const result = await createTripBatchWith(store, input);
+
+  assert.equal(result.candidates[0].priceEgp, 0);
+  assert.deepEqual(store.promoCalls, []);
+  assert.equal(store.trips.length, 11);
 });
 
 test("prices each date server-side and ignores client-supplied prices", async () => {

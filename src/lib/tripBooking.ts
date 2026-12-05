@@ -71,10 +71,19 @@ export function buildTripBatchResponse(input: {
   };
 }
 
-export function getInitialTripBookingState(waitlist: boolean): {
-  paymentStatus: "pending";
-  status: "waiting_list" | "pending_payment";
+export function getInitialTripBookingState(
+  waitlist: boolean,
+  complimentary = false,
+): {
+  paymentStatus: "pending" | "paid";
+  status: "waiting_list" | "pending_payment" | "submitted";
 } {
+  if (!waitlist && complimentary) {
+    return {
+      paymentStatus: "paid",
+      status: "submitted",
+    };
+  }
   return {
     paymentStatus: "pending",
     status: waitlist ? "waiting_list" : "pending_payment",

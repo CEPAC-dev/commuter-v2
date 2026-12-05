@@ -1292,14 +1292,14 @@ export const ar: Record<MessageKey, string> = {
   "create.request_modal_description":
     "الرحلات المشتركة محتاجة موافقة الإدارة قبل التأكيد.",
   "create.request_modal_no_payment":
-    "مش هيتخصم أي مبلغ دلوقتي. الدفع بيكون بعد موافقة الإدارة على الرحلة.",
+    "مش مطلوب دفع للطلب ده. الرحلة هتتأكد بعد موافقة الإدارة.",
   "create.send_request": "إرسال الرحلة",
   "create.request_sent_aria": "الرحلة بانتظار الموافقة",
   "create.request_sent_heading": "تم إرسال الرحلة",
   "create.request_sent_description":
-    "رحلتك مستنية موافقة الإدارة. هنبلغك أول ما تتم الموافقة، وبعدها تقدر تدفع.",
+    "رحلتك مستنية موافقة الإدارة. هنبلغك أول ما تتأكد.",
   "create.trip_waitlist_confirmation":
-    "رحلتك مستنية موافقة الإدارة. مش مطلوب دفع إلا بعد الموافقة.",
+    "رحلتك مستنية موافقة الإدارة. مش مطلوب دفع.",
   "create.view_request": "عرض الرحلة",
   "create.close_request_sent": "إغلاق",
   "create.total_amount_label": "المبلغ الإجمالي",

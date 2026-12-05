@@ -138,18 +138,40 @@ export function buildWaitingListReviewUpdate(
   action: WaitingListAction,
   adminId: unknown,
   reviewedAt: Date,
+  recordType: "request" | "trip",
   reason?: string,
 ) {
   return {
     $set: {
-      status: action === "approve" ? "approved" : "rejected",
+      status: action === "approve" ? "submitted" : "rejected",
       reviewedBy: adminId,
       reviewedAt,
+      ...(action === "approve"
+        ? {
+            paymentStatus: "paid",
+            paidAt: reviewedAt,
+            ...(recordType === "request"
+              ? { amountEgp: 0 }
+              : { priceEgp: 0, basePriceEgp: 0 }),
+          }
+        : {}),
       ...(action === "reject" && reason ? { rejectionReason: reason } : {}),
     },
     ...(action === "reject" && !reason
       ? { $unset: { rejectionReason: 1 } }
       : {}),
+  };
+}
+
+export function buildWaitingListApprovedTripsUpdate(reviewedAt: Date) {
+  return {
+    $set: {
+      status: "submitted",
+      paymentStatus: "paid",
+      paidAt: reviewedAt,
+      priceEgp: 0,
+      basePriceEgp: 0,
+    },
   };
 }
 
@@ -313,14 +335,14 @@ export function buildWaitingListApprovedNotification(
     userId,
     type: "waiting_list_approved",
     title: "Your shared-ride request was approved",
-    body: "Your request was approved. You can now continue to payment.",
+    body: "Your request was approved and confirmed. No payment is due.",
     titleAr: "تمت الموافقة على طلب الرحلة المشتركة",
-    bodyAr: "تمت الموافقة على طلبك. تقدر دلوقتي تكمل الدفع.",
+    bodyAr: "تمت الموافقة على طلبك وتأكيده. لا يوجد مبلغ مستحق.",
     data: {
       bookingId,
       tripId,
       linkUrl: `/my-trips/${tripId}`,
-      linkLabel: "Continue to payment",
+      linkLabel: "View trip",
     },
   };
 }

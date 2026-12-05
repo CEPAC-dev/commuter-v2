@@ -19,6 +19,7 @@ import {
 import { isRegionKey, normalizeRegion } from "@/lib/config/regions";
 import {
   buildWaitingListApprovedNotification,
+  buildWaitingListApprovedTripsUpdate,
   buildWaitingListRejectedNotification,
   buildWaitingListReviewUpdate,
   buildWaitingListTripTransitionFilter,
@@ -341,14 +342,16 @@ export async function PATCH(
 
     try {
       await dbSession.withTransaction(async () => {
+        const reviewUpdate = buildWaitingListReviewUpdate(
+          parsed.value.action,
+          adminId,
+          reviewedAt,
+          "trip",
+          parsed.value.reason,
+        );
         reviewResult.trip = await Trip.findOneAndUpdate(
           buildWaitingListTripTransitionFilter(tripId),
-          buildWaitingListReviewUpdate(
-            parsed.value.action,
-            adminId,
-            reviewedAt,
-            parsed.value.reason,
-          ),
+          reviewUpdate,
           { new: true, session: dbSession },
         ).lean<ReviewedTrip | null>();
         if (!reviewResult.trip) throw new Error(WAITING_LIST_TRIP_CONFLICT);
@@ -485,6 +488,7 @@ export async function PATCH(
           parsed.value.action,
           adminId,
           reviewedAt,
+          "request",
           parsed.value.reason,
         ),
         { new: true, session: dbSession },
@@ -492,7 +496,14 @@ export async function PATCH(
 
       if (!reviewResult.request) throw new Error(WAITING_LIST_CONFLICT);
 
-      if (parsed.value.action !== "reject") return;
+      if (parsed.value.action === "approve") {
+        await Trip.updateMany(
+          { requestId: new Types.ObjectId(id), status: "pending_payment" },
+          buildWaitingListApprovedTripsUpdate(reviewedAt),
+          { session: dbSession },
+        );
+        return;
+      }
 
       const cancellationReason = parsed.value.reason || "Rejected by admin";
       await Trip.updateMany(

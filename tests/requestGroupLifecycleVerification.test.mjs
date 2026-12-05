@@ -14,6 +14,7 @@ const { buildPendingRequestExpiryFilter } = await import(
 const { getDisplayStatus } = await import("../src/lib/statusDisplay.ts");
 const {
   buildWaitingListReviewUpdate,
+  buildWaitingListApprovedTripsUpdate,
   buildWaitingListTransitionFilter,
   buildWaitingListTripCancellationUpdate,
 } = await import("../src/lib/admin/waitingList.ts");
@@ -153,7 +154,7 @@ async function cancelSecondDay() {
   return { state, store, result };
 }
 
-test("cancelled child remains cancelled through group approval and total uses remaining prices", async () => {
+test("group approval confirms active trips for free and keeps cancelled children cancelled", async () => {
   const { state, result } = await cancelSecondDay();
   assert.equal(result.amountEgp, 180);
   assert.equal(state.trips[1].status, "cancelled");
@@ -165,16 +166,25 @@ test("cancelled child remains cancelled through group approval and total uses re
   });
   Object.assign(
     state.request,
-    buildWaitingListReviewUpdate("approve", "admin-id", new Date()).$set,
+    buildWaitingListReviewUpdate(
+      "approve",
+      "admin-id",
+      new Date(),
+      "request",
+    ).$set,
   );
   for (const trip of state.trips) {
-    if (trip.status === "pending_payment") trip.status = "submitted";
+    if (trip.status === "pending_payment") {
+      Object.assign(trip, buildWaitingListApprovedTripsUpdate(new Date()).$set);
+    }
   }
 
-  assert.equal(state.request.status, "approved");
-  assert.equal(state.request.amountEgp, state.trips
-    .filter((trip) => trip.status !== "cancelled")
-    .reduce((sum, trip) => sum + trip.priceEgp, 0));
+  assert.equal(state.request.status, "submitted");
+  assert.equal(state.request.paymentStatus, "paid");
+  assert.equal(state.request.amountEgp, 0);
+  assert.equal(state.trips[0].status, "submitted");
+  assert.equal(state.trips[0].paymentStatus, "paid");
+  assert.equal(state.trips[0].priceEgp, 0);
   assert.equal(state.trips[1].status, "cancelled");
 });
 
@@ -182,7 +192,12 @@ test("group rejection releases each remaining promo once and preserves a cancell
   const { state, store } = await cancelSecondDay();
   Object.assign(
     state.request,
-    buildWaitingListReviewUpdate("reject", "admin-id", new Date()).$set,
+    buildWaitingListReviewUpdate(
+      "reject",
+      "admin-id",
+      new Date(),
+      "request",
+    ).$set,
   );
   for (const trip of state.trips) {
     if (trip.status === "pending_payment") {

@@ -21,6 +21,8 @@ export interface TripBatchCandidate<TPayload> {
   date: string;
   arrivalTime: string;
   basePriceEgp: number;
+  promoEligible?: boolean;
+  countsTowardPendingLimit?: boolean;
   payload: TPayload;
 }
 
@@ -108,7 +110,10 @@ export async function createTripBatchWith<TSession, TDocument, TPayload>(
     await store.acquireLocks(session, input.dates);
 
     const pendingCount = await store.countPendingUnpaid(session, input.userId);
-    if (pendingCount + input.candidates.length > input.maxPendingUnpaidTrips) {
+    const pendingCandidateCount = input.candidates.filter(
+      (candidate) => candidate.countsTowardPendingLimit !== false,
+    ).length;
+    if (pendingCount + pendingCandidateCount > input.maxPendingUnpaidTrips) {
       throw new TooManyPendingTripsError();
     }
 
@@ -132,7 +137,7 @@ export async function createTripBatchWith<TSession, TDocument, TPayload>(
     const candidates: PreparedTripBatchCandidate<TPayload>[] = [];
     for (const candidate of input.candidates) {
       let promoApply: PreparedTripBatchCandidate<TPayload>["promoApply"] = null;
-      if (input.promoCode) {
+      if (input.promoCode && candidate.promoEligible !== false) {
         const result = await store.applyPromo(
           session,
           input.userId,
