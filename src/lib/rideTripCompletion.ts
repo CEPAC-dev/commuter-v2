@@ -21,6 +21,18 @@ export function getCompletableTripIds(
     .map((trip) => String(trip._id));
 }
 
+export function areRidePassengersTerminal(
+  ridePassengers: readonly { status?: unknown }[],
+): boolean {
+  const terminalStatuses = new Set(["dropped_off", "no_show", "cancelled"]);
+  return (
+    ridePassengers.length > 0 &&
+    ridePassengers.every((passenger) =>
+      terminalStatuses.has(String(passenger.status ?? "").toLowerCase()),
+    )
+  );
+}
+
 export function getNoShowTripIds(
   ridePassengers: readonly { tripId?: unknown; status?: unknown }[],
   trips: readonly { _id: unknown; status?: unknown }[],

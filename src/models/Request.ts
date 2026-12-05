@@ -110,6 +110,13 @@ requestSchema.index({
   paymentStatus: 1,
   createdAt: -1,
 });
+requestSchema.index(
+  { createdAt: 1, _id: 1 },
+  {
+    name: "request_waiting_created_asc",
+    partialFilterExpression: { status: "waiting_list" },
+  },
+);
 requestSchema.pre(
   "save",
   function (this: {

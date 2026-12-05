@@ -436,11 +436,7 @@ export async function POST(req: NextRequest) {
     if (
       !Number.isInteger(requestedPassengerCount) ||
       requestedPassengerCount < 1 ||
-      !isVehiclePassengerCountAllowed(
-        vKey,
-        numberOfPassengers,
-        vehicleCapacity,
-      )
+      !isVehiclePassengerCountAllowed(vKey, numberOfPassengers, vehicleCapacity)
     ) {
       return NextResponse.json(
         {

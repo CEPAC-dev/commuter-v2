@@ -358,12 +358,31 @@ const TripSchema = new Schema(
 
 TripSchema.index({ requestId: 1, date: 1 });
 TripSchema.index({ userId: 1, date: -1 });
+TripSchema.index(
+  { userId: 1, date: 1, cycleIndex: 1 },
+  { name: "trip_user_date_cycle_asc" },
+);
 TripSchema.index({ userId: 1, createdAt: -1 });
 TripSchema.index({ userId: 1, requestId: 1, createdAt: -1 });
 TripSchema.index({ userId: 1, status: 1, date: -1 });
 TripSchema.index({ userId: 1, paymentStatus: 1, date: -1 });
 TripSchema.index({ userId: 1, regionCode: 1, cityCode: 1, date: -1 });
 TripSchema.index({ driverId: 1, date: -1 });
+TripSchema.index(
+  { driverId: 1, date: 1, cycleIndex: 1 },
+  { name: "trip_driver_date_cycle_asc" },
+);
+TripSchema.index(
+  { date: -1, pickupTime: -1 },
+  { name: "trip_admin_date_pickup_desc" },
+);
+TripSchema.index(
+  { requestId: 1, createdAt: 1, _id: 1 },
+  {
+    name: "trip_waiting_request_created_asc",
+    partialFilterExpression: { status: "waiting_list" },
+  },
+);
 TripSchema.index(
   { status: 1 },
   { partialFilterExpression: { status: "waiting_list" } },

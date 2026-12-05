@@ -187,6 +187,10 @@ const RideSchema = new Schema(
 RideSchema.index({ driverId: 1, date: -1 });
 RideSchema.index({ availabilityId: 1 });
 RideSchema.index({ "passengers.tripId": 1 });
+RideSchema.index(
+  { date: -1, startTime: -1 },
+  { name: "ride_admin_date_start_desc" },
+);
 
 const existingRideModel = models.Ride;
 if (existingRideModel && !existingRideModel.schema.path("regionCode")) {

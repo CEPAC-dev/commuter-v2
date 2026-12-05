@@ -2,9 +2,7 @@
 
 import { useEffect, useState } from "react";
 import {
-  CalendarDays,
   Users,
-  Route,
   Car,
   Clock,
   Play,
@@ -25,7 +23,9 @@ import type { GeoPoint } from "@/types/geo";
 import type { RideDetailView, RideRouteStopDetail } from "@/types/booking";
 
 function normalizeStationValue(value: unknown): string {
-  return String(value ?? "").trim().toLowerCase();
+  return String(value ?? "")
+    .trim()
+    .toLowerCase();
 }
 
 function getPassengerStationReference(
@@ -42,8 +42,13 @@ function getPassengerStationReference(
   }
 
   const station =
-    direction === "pickup" ? passenger?.pickupStation : passenger?.dropoffStation;
-  const stationName = station?.name ?? (station as { name?: string; address?: string })?.address ?? null;
+    direction === "pickup"
+      ? passenger?.pickupStation
+      : passenger?.dropoffStation;
+  const stationName =
+    station?.name ??
+    (station as { name?: string; address?: string })?.address ??
+    null;
 
   if (stationName) {
     return { type: "name" as const, value: stationName };
@@ -69,7 +74,10 @@ function stationMatchesPassenger(
 
   const normalizedStationName = normalizeStationValue(stationName);
   const normalizedReferenceName = normalizeStationValue(stationReference.value);
-  return Boolean(normalizedStationName) && normalizedStationName === normalizedReferenceName;
+  return (
+    Boolean(normalizedStationName) &&
+    normalizedStationName === normalizedReferenceName
+  );
 }
 
 function noShowRemainingSeconds(
@@ -92,72 +100,28 @@ function formatCountdown(totalSeconds: number): string {
   return `${String(minutes).padStart(2, "0")}:${String(seconds).padStart(2, "0")}`;
 }
 
-function Detail({
-  icon,
-  label,
-  value,
-}: {
-  icon: React.ReactNode;
-  label: string;
-  value: string;
-}) {
-  return (
-    <div
-      style={{
-        padding: "12px 14px",
-        borderRadius: 12,
-        background: "#f8f9fa",
-        border: "1px solid #eef0f3",
-      }}
-    >
-      <div style={{ display: "flex", gap: 8, alignItems: "flex-start" }}>
-        <span style={{ marginTop: 2, flexShrink: 0 }}>{icon}</span>
-        <div>
-          <p
-            style={{
-              margin: 0,
-              fontSize: 14,
-              fontWeight: 800,
-              color: "#0B1E3D",
-              lineHeight: 1.25,
-            }}
-          >
-            {label}
-          </p>
-          <p
-            style={{
-              margin: "4px 0 0",
-              fontSize: 13,
-              fontWeight: 500,
-              color: "#5A6A7A",
-            }}
-          >
-            {value}
-          </p>
-        </div>
-      </div>
-    </div>
-  );
-}
-
 export default function DriverRideInteractiveClient({
   ride: rideProp,
   email,
-}: { ride: RideDetailView; email: string }) {
+}: {
+  ride: RideDetailView;
+  email: string;
+}) {
   const [ride, setRide] = useState(rideProp);
   const [clockNow, setClockNow] = useState(0);
   const [rideStarted, setRideStarted] = useState(
     ride.status === "active" || ride.status === "completed",
   );
   const [isCompleted, setIsCompleted] = useState(ride.status === "completed");
-  const [confirmedStationIndices, setConfirmedStationIndices] = useState<number[]>([]);
-  const [stationSelections, setStationSelections] = useState<Record<string, Record<string, "arrived" | "no_show">>>({});
+  const [confirmedStationIndices, setConfirmedStationIndices] = useState<
+    number[]
+  >([]);
+  const [stationSelections, setStationSelections] = useState<
+    Record<string, Record<string, "arrived" | "no_show">>
+  >({});
   const [pickupPins, setPickupPins] = useState<Record<string, string>>({});
   const [driverOrigin, setDriverOrigin] = useState<GeoPoint | null>(
     ride.driverOrigin ?? null,
-  );
-  const [driverDestination, setDriverDestination] = useState<GeoPoint | null>(
-    ride.driverDestination ?? null,
   );
   const [driverLocation, setDriverLocation] = useState<{
     lat: number;
@@ -170,9 +134,7 @@ export default function DriverRideInteractiveClient({
   const prettyDate = (date: string) => formatDate(locale, date);
   const passengerLabel = (passenger: RideDetailView["passengers"][number]) => {
     const label = t("driver.passenger_fallback", {
-      n:
-        passenger.passengerNumber ??
-        ride.passengers.indexOf(passenger) + 1,
+      n: passenger.passengerNumber ?? ride.passengers.indexOf(passenger) + 1,
     });
     return passenger.numberOfPassengers > 1
       ? `${label} ${t("driver.passenger_group_size", {
@@ -181,7 +143,9 @@ export default function DriverRideInteractiveClient({
       : label;
   };
   const [loadingAction, setLoadingAction] = useState<string | null>(null);
-  const [navigationErrorByStation, setNavigationErrorByStation] = useState<Record<number, string>>({});
+  const [navigationErrorByStation, setNavigationErrorByStation] = useState<
+    Record<number, string>
+  >({});
   const [rideActionError, setRideActionError] = useState<string | null>(null);
   const [reportDialogOpen, setReportDialogOpen] = useState(false);
   const [reportType, setReportType] = useState("vehicle_breakdown");
@@ -190,7 +154,8 @@ export default function DriverRideInteractiveClient({
   const [incidentReported, setIncidentReported] = useState(false);
   const [withdrawSubmitting, setWithdrawSubmitting] = useState(false);
   const [incidentWithdrawn, setIncidentWithdrawn] = useState(false);
-  const isRideTerminal = ride.status === "cancelled" || ride.status === "completed";
+  const isRideTerminal =
+    ride.status === "cancelled" || ride.status === "completed";
 
   useEffect(() => {
     const updateClock = () => setClockNow(Date.now());
@@ -203,12 +168,20 @@ export default function DriverRideInteractiveClient({
   }, []);
 
   const handleGoToLocation = async (step: StepItem) => {
-    setNavigationErrorByStation((prev) => ({ ...prev, [step.stationIndex]: "" }));
+    setNavigationErrorByStation((prev) => ({
+      ...prev,
+      [step.stationIndex]: "",
+    }));
 
     const lat = step.point?.lat;
     const lng = step.point?.lng;
 
-    if (typeof lat !== "number" || !Number.isFinite(lat) || typeof lng !== "number" || !Number.isFinite(lng)) {
+    if (
+      typeof lat !== "number" ||
+      !Number.isFinite(lat) ||
+      typeof lng !== "number" ||
+      !Number.isFinite(lng)
+    ) {
       setNavigationErrorByStation((prev) => ({
         ...prev,
         [step.stationIndex]: t("navigation.location_unavailable"),
@@ -225,9 +198,13 @@ export default function DriverRideInteractiveClient({
     }
 
     try {
-      const position = await new Promise<GeolocationPosition>((resolve, reject) => {
-        navigator.geolocation.getCurrentPosition(resolve, reject, { timeout: 8000 });
-      });
+      const position = await new Promise<GeolocationPosition>(
+        (resolve, reject) => {
+          navigator.geolocation.getCurrentPosition(resolve, reject, {
+            timeout: 8000,
+          });
+        },
+      );
 
       const originLat = position.coords.latitude;
       const originLng = position.coords.longitude;
@@ -254,10 +231,12 @@ export default function DriverRideInteractiveClient({
   } & RideRouteStopDetail;
 
   // Prepare route stops (only stations)
-  let routeStops: RouteStopWithIndex[] = (ride.route ?? []).map((stop, index) => ({
-    ...stop,
-    stationIndex: index + 1,
-  }));
+  let routeStops: RouteStopWithIndex[] = (ride.route ?? []).map(
+    (stop, index) => ({
+      ...stop,
+      stationIndex: index + 1,
+    }),
+  );
 
   if (routeStops.length === 0 && ride.passengers.length > 0) {
     routeStops = ride.passengers
@@ -265,7 +244,11 @@ export default function DriverRideInteractiveClient({
         {
           address: p.pickupStation?.name ?? t("ride.pickup_station_fallback"),
           point: p.pickupStation
-            ? { lat: p.pickupStation.lat, lng: p.pickupStation.lng, address: p.pickupStation.name }
+            ? {
+                lat: p.pickupStation.lat,
+                lng: p.pickupStation.lng,
+                address: p.pickupStation.name,
+              }
             : p.pickup,
           boarding: p.numberOfPassengers || 1,
           alighting: 0,
@@ -274,7 +257,11 @@ export default function DriverRideInteractiveClient({
         {
           address: p.dropoffStation?.name ?? t("ride.dropoff_station_fallback"),
           point: p.dropoffStation
-            ? { lat: p.dropoffStation.lat, lng: p.dropoffStation.lng, address: p.dropoffStation.name }
+            ? {
+                lat: p.dropoffStation.lat,
+                lng: p.dropoffStation.lng,
+                address: p.dropoffStation.name,
+              }
             : p.dropoff,
           boarding: 0,
           alighting: p.numberOfPassengers || 1,
@@ -291,7 +278,10 @@ export default function DriverRideInteractiveClient({
     .map((r) => r.point)
     .filter((pt): pt is NonNullable<typeof pt> => Boolean(pt));
 
-  const stationMetaMap = new Map<string, { direction?: string; landmark?: string }>();
+  const stationMetaMap = new Map<
+    string,
+    { direction?: string; landmark?: string }
+  >();
   if (ride.pickupStation?.name) {
     stationMetaMap.set(ride.pickupStation.name, {
       direction: ride.pickupStation.direction,
@@ -320,7 +310,7 @@ export default function DriverRideInteractiveClient({
   }
 
   type StepItem = {
-    type: "origin" | "station" | "destination";
+    type: "origin" | "station";
     stationIndex: number;
     name: string;
     zone: string;
@@ -345,7 +335,9 @@ export default function DriverRideInteractiveClient({
   // One rider can appear as several trip records; a no-show on any applies to all of them.
   const noShowUserIds = new Set(
     ride.passengers
-      .filter((p) => ["no_show", "cancelled"].includes(p.status?.toLowerCase?.() ?? ""))
+      .filter((p) =>
+        ["no_show", "cancelled"].includes(p.status?.toLowerCase?.() ?? ""),
+      )
       .map((p) => p.userId)
       .filter((id): id is string => Boolean(id)),
   );
@@ -354,8 +346,14 @@ export default function DriverRideInteractiveClient({
       ride.passengers.reduce((count, passenger) => {
         const normalizedStatus = passenger.status?.toLowerCase?.() ?? "";
         if (["no_show", "cancelled"].includes(normalizedStatus)) return count;
-        if (passenger.userId && noShowUserIds.has(passenger.userId)) return count;
-        return stationMatchesPassenger(passenger, stationIndex, stationName, direction)
+        if (passenger.userId && noShowUserIds.has(passenger.userId))
+          return count;
+        return stationMatchesPassenger(
+          passenger,
+          stationIndex,
+          stationName,
+          direction,
+        )
           ? count + (passenger.numberOfPassengers || 1)
           : count;
       }, 0);
@@ -395,16 +393,6 @@ export default function DriverRideInteractiveClient({
         point: stop.point ?? null,
       };
     }),
-    {
-      type: "destination",
-      stationIndex: visibleRouteStops.length + 1,
-      name: driverDestination?.address ?? t("ride.driver_destination"),
-      zone: "",
-      landmark: "",
-      boarding: 0,
-      alighting: 0,
-      waitingMinutes: 0,
-    },
   ];
 
   const stationSteps = steps.filter((step) => step.type === "station");
@@ -412,23 +400,22 @@ export default function DriverRideInteractiveClient({
   const actionableStationSteps = stationSteps.filter(
     (step) => step.boarding > 0 || step.alighting > 0,
   );
-  const activeStationIndex = rideStarted && !isCompleted
-    ? (actionableStationSteps.find(
-        (step) => !confirmedStationIndices.includes(step.stationIndex),
-      )?.stationIndex ?? null)
-    : null;
+  const activeStationIndex =
+    rideStarted && !isCompleted
+      ? (actionableStationSteps.find(
+          (step) => !confirmedStationIndices.includes(step.stationIndex),
+        )?.stationIndex ?? null)
+      : null;
   const activeStepIndex = steps.findIndex(
-    (step) => step.type === "station" && step.stationIndex === activeStationIndex,
+    (step) =>
+      step.type === "station" && step.stationIndex === activeStationIndex,
   );
-  const allStationsConfirmed =
-    actionableStationSteps.length === 0
-      ? true
-      : actionableStationSteps.every((step) =>
-          confirmedStationIndices.includes(step.stationIndex),
-        );
-
   // Helper for reverse geocoding location name
-  const fetchLocationName = async (lat: number, lng: number, fallback: string): Promise<string> => {
+  const fetchLocationName = async (
+    lat: number,
+    lng: number,
+    fallback: string,
+  ): Promise<string> => {
     try {
       const res = await fetch(`/api/geocode/reverse?lat=${lat}&lng=${lng}`);
       if (res.ok) {
@@ -437,6 +424,28 @@ export default function DriverRideInteractiveClient({
       }
     } catch {}
     return fallback;
+  };
+
+  const captureCurrentLocation = async (): Promise<GeoPoint | null> => {
+    if (typeof window === "undefined" || !("geolocation" in navigator)) {
+      return null;
+    }
+    return new Promise((resolve) => {
+      navigator.geolocation.getCurrentPosition(
+        async (position) => {
+          const lat = position.coords.latitude;
+          const lng = position.coords.longitude;
+          const address = await fetchLocationName(
+            lat,
+            lng,
+            "Driver final location",
+          );
+          resolve({ lat, lng, address });
+        },
+        () => resolve(null),
+        { timeout: 6000, maximumAge: 0 },
+      );
+    });
   };
 
   // Geolocation helpers
@@ -451,10 +460,19 @@ export default function DriverRideInteractiveClient({
             async (pos) => {
               const lat = pos.coords.latitude;
               const lng = pos.coords.longitude;
-              const address = await fetchLocationName(lat, lng, "Driver Origin");
+              const address = await fetchLocationName(
+                lat,
+                lng,
+                "Driver Origin",
+              );
               resolve({ lat, lng, address });
             },
-            () => resolve({ lat: 30.0444, lng: 31.2357, address: "Cairo Driver Origin" }),
+            () =>
+              resolve({
+                lat: 30.0444,
+                lng: 31.2357,
+                address: "Cairo Driver Origin",
+              }),
             { timeout: 6000 },
           );
         });
@@ -483,10 +501,10 @@ export default function DriverRideInteractiveClient({
         err instanceof Error && err.message === "INCIDENT_OPEN"
           ? t("driver.incident.paused")
           : err instanceof TypeError
-          ? t("ride.action_network_error")
-          : err instanceof Error
-            ? err.message
-            : t("ride.start_error"),
+            ? t("ride.action_network_error")
+            : err instanceof Error
+              ? err.message
+              : t("ride.start_error"),
       );
       setLoadingAction(null);
       return;
@@ -525,7 +543,12 @@ export default function DriverRideInteractiveClient({
         return false;
       }
       return (
-        stationMatchesPassenger(passenger, stationIndex, stationName, "pickup") ||
+        stationMatchesPassenger(
+          passenger,
+          stationIndex,
+          stationName,
+          "pickup",
+        ) ||
         stationMatchesPassenger(passenger, stationIndex, stationName, "dropoff")
       );
     });
@@ -538,7 +561,9 @@ export default function DriverRideInteractiveClient({
     const requiresPassengerSelections = boardingPassengersForStation.length > 0;
     const missingSelection =
       requiresPassengerSelections &&
-      boardingPassengersForStation.some((passenger) => !selections[passenger.tripId]);
+      boardingPassengersForStation.some(
+        (passenger) => !selections[passenger.tripId],
+      );
     if (missingSelection) return;
     const missingPin = boardingPassengersForStation.some(
       (passenger) =>
@@ -563,6 +588,14 @@ export default function DriverRideInteractiveClient({
       const arrivalConfirmations = confirmations.filter(
         (confirmation) => confirmation.status === "arrived",
       );
+      const isFinalRequiredStop = actionableStationSteps.every(
+        (step) =>
+          step.stationIndex === stationIndex ||
+          confirmedStationIndices.includes(step.stationIndex),
+      );
+      const currentLocation = isFinalRequiredStop
+        ? await captureCurrentLocation()
+        : null;
 
       const res = await fetch(`/api/actions/ride/${ride.id}`, {
         method: "POST",
@@ -574,7 +607,10 @@ export default function DriverRideInteractiveClient({
           ...(arrivalConfirmations.length === 1
             ? { pin: arrivalConfirmations[0].pin }
             : {}),
-          metadata: { confirmations },
+          metadata: {
+            confirmations,
+            ...(currentLocation ? { currentLocation } : {}),
+          },
         }),
       });
 
@@ -614,7 +650,8 @@ export default function DriverRideInteractiveClient({
 
       const isLastStation =
         visibleRouteStops.length > 0 &&
-        stationIndex === visibleRouteStops[visibleRouteStops.length - 1].stationIndex;
+        stationIndex ===
+          visibleRouteStops[visibleRouteStops.length - 1].stationIndex;
 
       // A rider's duplicate trip record should alight alongside the one that matched this stop.
       const droppedOffUserIdsAtThisStation = new Set(
@@ -622,7 +659,12 @@ export default function DriverRideInteractiveClient({
           .filter(
             (passenger) =>
               ["on_board", "picked_up"].includes(passenger.status ?? "") &&
-              stationMatchesPassenger(passenger, stationIndex, stationName, "dropoff"),
+              stationMatchesPassenger(
+                passenger,
+                stationIndex,
+                stationName,
+                "dropoff",
+              ),
           )
           .map((passenger) => passenger.userId)
           .filter((id): id is string => Boolean(id)),
@@ -630,14 +672,28 @@ export default function DriverRideInteractiveClient({
 
       const nextPassengers = ride.passengers.map((passenger) => {
         const normalizedStatus = passenger.status?.toLowerCase?.() ?? "";
-        if (["dropped_off", "no_show", "cancelled"].includes(normalizedStatus)) {
+        if (
+          ["dropped_off", "no_show", "cancelled"].includes(normalizedStatus)
+        ) {
           return passenger;
         }
 
-        const confirmation = confirmations.find((entry) => entry.tripId === passenger.tripId);
+        const confirmation = confirmations.find(
+          (entry) => entry.tripId === passenger.tripId,
+        );
         const confirmationStatus = confirmation?.status;
-        const isPickupStation = stationMatchesPassenger(passenger, stationIndex, stationName, "pickup");
-        const isDropoffStation = stationMatchesPassenger(passenger, stationIndex, stationName, "dropoff");
+        const isPickupStation = stationMatchesPassenger(
+          passenger,
+          stationIndex,
+          stationName,
+          "pickup",
+        );
+        const isDropoffStation = stationMatchesPassenger(
+          passenger,
+          stationIndex,
+          stationName,
+          "dropoff",
+        );
 
         // Apply every transition in sequence (not early-return) so a passenger whose
         // pickup was the previous station can still alight here in the same pass.
@@ -645,12 +701,19 @@ export default function DriverRideInteractiveClient({
         let nextSeatNumbers = passenger.seatNumbers;
 
         // 1. Anyone already boarding/picked up who isn't boarding here is now fully on board.
-        if ((nextStatus === "boarding" || nextStatus === "picked_up") && !isPickupStation) {
+        if (
+          (nextStatus === "boarding" || nextStatus === "picked_up") &&
+          !isPickupStation
+        ) {
           nextStatus = "on_board";
         }
 
         // 2. Clear a stale red seat once its station has passed.
-        if (nextStatus === "dropped_off" && !isDropoffStation && (nextSeatNumbers?.length ?? 0) > 0) {
+        if (
+          nextStatus === "dropped_off" &&
+          !isDropoffStation &&
+          (nextSeatNumbers?.length ?? 0) > 0
+        ) {
           nextSeatNumbers = [];
         }
 
@@ -665,7 +728,10 @@ export default function DriverRideInteractiveClient({
         }
 
         // 4. Anyone on board reaching their dropoff (or the ride's last stop) alights here.
-        if ((isDropoffStation || isLastStation) && ["on_board", "picked_up"].includes(nextStatus ?? "")) {
+        if (
+          (isDropoffStation || isLastStation) &&
+          ["on_board", "picked_up"].includes(nextStatus ?? "")
+        ) {
           nextStatus = "dropped_off";
         }
 
@@ -678,7 +744,10 @@ export default function DriverRideInteractiveClient({
           nextStatus = "dropped_off";
         }
 
-        if (nextStatus === passenger.status && nextSeatNumbers === passenger.seatNumbers) {
+        if (
+          nextStatus === passenger.status &&
+          nextSeatNumbers === passenger.seatNumbers
+        ) {
           return passenger;
         }
 
@@ -692,10 +761,13 @@ export default function DriverRideInteractiveClient({
         };
       });
 
+      const rideCompleted = responseData?.rideCompleted === true;
       setRide((prevRide) => ({
         ...prevRide,
+        ...(rideCompleted ? { status: "completed" as const } : {}),
         passengers: nextPassengers,
       }));
+      if (rideCompleted) setIsCompleted(true);
       setPickupPins((previous) => {
         const next = { ...previous };
         for (const passenger of boardingPassengersForStation) {
@@ -712,23 +784,25 @@ export default function DriverRideInteractiveClient({
       const nextStationStep = actionableStationSteps.find(
         (step) => step.stationIndex > stationIndex && step.point,
       );
-      if (nextStationStep) await handleGoToLocation(nextStationStep);
+      if (!rideCompleted && nextStationStep) {
+        await handleGoToLocation(nextStationStep);
+      }
     } catch (err) {
       const errorCode = err instanceof Error ? err.message : "";
       setRideActionError(
         errorCode === "INCIDENT_OPEN"
           ? t("driver.incident.paused")
           : errorCode === "SEATS_UNAVAILABLE"
-          ? t("ride.seats_unavailable")
-          : errorCode === "PICKUP_PIN_INVALID"
-          ? t("pickup_pin.invalid")
-          : errorCode === "PICKUP_PIN_LOCKED"
-            ? t("pickup_pin.locked")
-            : errorCode === "PICKUP_PIN_REQUIRED"
-              ? t("pickup_pin.required")
-                : err instanceof TypeError
-                ? t("pickup_pin.network_error")
-                : t("ride.confirm_station_error", { stationIndex }),
+            ? t("ride.seats_unavailable")
+            : errorCode === "PICKUP_PIN_INVALID"
+              ? t("pickup_pin.invalid")
+              : errorCode === "PICKUP_PIN_LOCKED"
+                ? t("pickup_pin.locked")
+                : errorCode === "PICKUP_PIN_REQUIRED"
+                  ? t("pickup_pin.required")
+                  : err instanceof TypeError
+                    ? t("pickup_pin.network_error")
+                    : t("ride.confirm_station_error", { stationIndex }),
       );
     } finally {
       setLoadingAction(null);
@@ -780,77 +854,21 @@ export default function DriverRideInteractiveClient({
     }
   };
 
-  const handleCloseRide = async () => {
-    setLoadingAction("close");
-    setRideActionError(null);
-    let loc: GeoPoint | null = null;
-    try {
-      if (typeof window !== "undefined" && "geolocation" in navigator) {
-        loc = await new Promise<GeoPoint | null>((resolve) => {
-          navigator.geolocation.getCurrentPosition(
-            async (pos) => {
-              const lat = pos.coords.latitude;
-              const lng = pos.coords.longitude;
-              const address = await fetchLocationName(lat, lng, "Driver Final Destination");
-              resolve({ lat, lng, address });
-            },
-            () => resolve({ lat: 30.0444, lng: 31.2357, address: "Cairo Final Destination" }),
-            { timeout: 6000 },
-          );
-        });
-      }
-    } catch {
-      loc = { lat: 30.0444, lng: 31.2357, address: "Cairo Final Destination" };
-    }
-
-    try {
-      const response = await fetch(`/api/actions/ride/${ride.id}`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          action: "end_ride",
-          metadata: { currentLocation: loc },
-        }),
-      });
-      if (!response.ok) {
-        const errorData = await response.json().catch(() => null);
-        throw new Error(errorData?.error || t("ride.end_error"));
-      }
-    } catch (err) {
-      console.error(err);
-      setRideActionError(
-        err instanceof TypeError
-          ? t("ride.action_network_error")
-          : err instanceof Error
-            ? err.message
-            : t("ride.end_error"),
-      );
-      setLoadingAction(null);
-      return;
-    }
-
-    if (loc) setDriverDestination(loc);
-    setRide((prevRide) => ({ ...prevRide, status: "completed" }));
-    setIsCompleted(true);
-    setLoadingAction(null);
-  };
-
-  const handleReportIncident = async (event: React.FormEvent<HTMLFormElement>) => {
+  const handleReportIncident = async (
+    event: React.FormEvent<HTMLFormElement>,
+  ) => {
     event.preventDefault();
     setReportSubmitting(true);
     setRideActionError(null);
     try {
-      const response = await fetch(
-        `/api/actions/ride/${ride.id}/incident`,
-        {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            type: reportType,
-            ...(reportNote.trim() ? { note: reportNote.trim() } : {}),
-          }),
-        },
-      );
+      const response = await fetch(`/api/actions/ride/${ride.id}/incident`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          type: reportType,
+          ...(reportNote.trim() ? { note: reportNote.trim() } : {}),
+        }),
+      });
       const responseData = await response.json().catch(() => null);
       if (!response.ok) {
         if (responseData?.errorCode === "ALREADY_REPORTED") {
@@ -1015,13 +1033,29 @@ export default function DriverRideInteractiveClient({
             <Car size={28} />
           </div>
           <div className="trip-detail-heading-copy">
-            <h1 style={{ margin: "0 0 4px", fontSize: 22, fontWeight: 800, lineHeight: 1.2, color: "#0B1E3D" }}>
+            <h1
+              style={{
+                margin: "0 0 4px",
+                fontSize: 22,
+                fontWeight: 800,
+                lineHeight: 1.2,
+                color: "#0B1E3D",
+              }}
+            >
               {vLabel}
             </h1>
             <p style={{ margin: "0 0 9px", fontSize: 13, color: "#5A6A7A" }}>
-              {t("my_trips.ride_number", { rideNumber: ride.rideNumber })} · {prettyDate(ride.date)}
+              {t("my_trips.ride_number", { rideNumber: ride.rideNumber })} ·{" "}
+              {prettyDate(ride.date)}
             </p>
-            <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+            <div
+              style={{
+                display: "flex",
+                alignItems: "center",
+                gap: 6,
+                flexWrap: "wrap",
+              }}
+            >
               <span
                 style={{
                   display: "inline-flex",
@@ -1045,14 +1079,32 @@ export default function DriverRideInteractiveClient({
                   borderRadius: 20,
                   fontSize: 12,
                   fontWeight: 600,
-                  background: isCompleted ? "#E8F5E9" : rideStarted ? "#E2F8F5" : "#FFF3E0",
-                  color: isCompleted ? "#166B48" : rideStarted ? "#006D60" : "#8B4A08",
+                  background: isCompleted
+                    ? "#E8F5E9"
+                    : rideStarted
+                      ? "#E2F8F5"
+                      : "#FFF3E0",
+                  color: isCompleted
+                    ? "#166B48"
+                    : rideStarted
+                      ? "#006D60"
+                      : "#8B4A08",
                   whiteSpace: "nowrap",
                 }}
               >
-                {isCompleted ? t("driver.completed") : rideStarted ? t("driver.ongoing") : t("driver.upcoming")}
+                {isCompleted
+                  ? t("driver.completed")
+                  : rideStarted
+                    ? t("driver.ongoing")
+                    : t("driver.upcoming")}
               </span>
-              <strong style={{ fontSize: 14, color: "#0B1E3D", fontVariantNumeric: "tabular-nums" }}>
+              <strong
+                style={{
+                  fontSize: 14,
+                  color: "#0B1E3D",
+                  fontVariantNumeric: "tabular-nums",
+                }}
+              >
                 {formatEgp(locale, ride.totalCost)}
               </strong>
             </div>
@@ -1076,7 +1128,9 @@ export default function DriverRideInteractiveClient({
               <RouteMap
                 pickup={stationPoints[0] ?? null}
                 dropoff={stationPoints[stationPoints.length - 1] ?? null}
-                stations={stationPoints.length > 2 ? stationPoints.slice(1, -1) : []}
+                stations={
+                  stationPoints.length > 2 ? stationPoints.slice(1, -1) : []
+                }
                 stationIconsOnly
                 routeCoordinates={ride.routeCoordinates}
                 driverLocation={driverLocation ?? undefined}
@@ -1086,9 +1140,28 @@ export default function DriverRideInteractiveClient({
             </div>
 
             {/* Route timeline (matching passenger page structure) */}
-            <section className="trip-route-card" aria-labelledby="trip-route-title">
-              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, marginBottom: 12 }}>
-                <h2 id="trip-route-title" style={{ margin: 0, color: "#173337", fontSize: 16, fontWeight: 800 }}>
+            <section
+              className="trip-route-card"
+              aria-labelledby="trip-route-title"
+            >
+              <div
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: 12,
+                  marginBottom: 12,
+                }}
+              >
+                <h2
+                  id="trip-route-title"
+                  style={{
+                    margin: 0,
+                    color: "#173337",
+                    fontSize: 16,
+                    fontWeight: 800,
+                  }}
+                >
                   {t("driver.route_details")}
                 </h2>
                 <span
@@ -1112,7 +1185,13 @@ export default function DriverRideInteractiveClient({
                 </div>
                 <div className="trip-route-stops">
                   <div className="trip-route-stop">
-                    <span style={{ color: "#526262", fontSize: 11, fontWeight: 700 }}>
+                    <span
+                      style={{
+                        color: "#526262",
+                        fontSize: 11,
+                        fontWeight: 700,
+                      }}
+                    >
                       {t("driver.origin_label")}
                     </span>
                     <strong>{steps[0]?.name ?? t("ride.driver_origin")}</strong>
@@ -1120,20 +1199,21 @@ export default function DriverRideInteractiveClient({
                   </div>
                   {stationSteps.length > 0 && (
                     <div className="trip-route-stop">
-                      <span style={{ color: "#526262", fontSize: 11, fontWeight: 700 }}>
+                      <span
+                        style={{
+                          color: "#526262",
+                          fontSize: 11,
+                          fontWeight: 700,
+                        }}
+                      >
                         {t("driver.station_label")} (×{stationSteps.length})
                       </span>
                       <strong>{t("driver.route_details_desc")}</strong>
-                      <span>{t("driver.boarding")} + {t("driver.alighting")}</span>
+                      <span>
+                        {t("driver.boarding")} + {t("driver.alighting")}
+                      </span>
                     </div>
                   )}
-                  <div className="trip-route-stop">
-                    <span style={{ color: "#526262", fontSize: 11, fontWeight: 700 }}>
-                      {t("driver.destination_label")}
-                    </span>
-                    <strong>{steps[steps.length - 1]?.name ?? t("ride.driver_destination")}</strong>
-                    <span>{t("driver.destination_note")}</span>
-                  </div>
                 </div>
               </div>
             </section>
@@ -1149,8 +1229,18 @@ export default function DriverRideInteractiveClient({
             />
 
             {/* Manifest section (driver-specific: all passengers with chat) */}
-            <section className="trip-manifest-card" aria-label={t("chat.manifest_title")}>
-              <h2 style={{ margin: "0 0 12px", color: "#0B1E3D", fontSize: 15, fontWeight: 800 }}>
+            <section
+              className="trip-manifest-card"
+              aria-label={t("chat.manifest_title")}
+            >
+              <h2
+                style={{
+                  margin: "0 0 12px",
+                  color: "#0B1E3D",
+                  fontSize: 15,
+                  fontWeight: 800,
+                }}
+              >
                 {t("chat.manifest_title")}
               </h2>
               <div style={{ display: "grid", gap: 10 }}>
@@ -1236,47 +1326,89 @@ export default function DriverRideInteractiveClient({
                   const badgeBg =
                     step.type === "origin"
                       ? "#00C2A8"
-                      : step.type === "destination"
-                        ? "#0B1E3D"
-                        : "#5A6A7A";
+                      : "#5A6A7A";
 
-                  const isActiveStation = activeStationIndex === step.stationIndex;
-                  const isCurrentStep = rideStarted && !isCompleted && activeStepIndex === index;
+                  const isActiveStation =
+                    activeStationIndex === step.stationIndex;
+                  const isCurrentStep =
+                    rideStarted && !isCompleted && activeStepIndex === index;
                   const isConfirmedStep =
-                    step.type === "station" && confirmedStationIndices.includes(step.stationIndex);
+                    step.type === "station" &&
+                    confirmedStationIndices.includes(step.stationIndex);
                   const passengersForStation =
                     step.type === "station"
                       ? ride.passengers.filter((passenger) => {
-                          const normalizedStatus = passenger.status?.toLowerCase?.() ?? "";
-                          if (!["waiting", "boarding", "on_board", "picked_up"].includes(normalizedStatus)) {
+                          const normalizedStatus =
+                            passenger.status?.toLowerCase?.() ?? "";
+                          if (
+                            ![
+                              "waiting",
+                              "boarding",
+                              "on_board",
+                              "picked_up",
+                            ].includes(normalizedStatus)
+                          ) {
                             return false;
                           }
-                          if (passenger.userId && noShowUserIds.has(passenger.userId)) {
+                          if (
+                            passenger.userId &&
+                            noShowUserIds.has(passenger.userId)
+                          ) {
                             return false;
                           }
                           return (
-                            stationMatchesPassenger(passenger, step.stationIndex, step.name, "pickup") ||
-                            stationMatchesPassenger(passenger, step.stationIndex, step.name, "dropoff")
+                            stationMatchesPassenger(
+                              passenger,
+                              step.stationIndex,
+                              step.name,
+                              "pickup",
+                            ) ||
+                            stationMatchesPassenger(
+                              passenger,
+                              step.stationIndex,
+                              step.name,
+                              "dropoff",
+                            )
                           );
                         })
                       : [];
-                  const stationSelectionsForStep = stationSelections[String(step.stationIndex)] ?? {};
-                  const boardingPassengersForStation = passengersForStation.filter(
-                    (passenger) =>
-                      passenger.status === "waiting" &&
-                      stationMatchesPassenger(passenger, step.stationIndex, step.name, "pickup"),
-                  );
-                  const alightingPassengersForStation = passengersForStation.filter(
-                    (passenger) =>
-                      ["picked_up", "on_board", "boarding"].includes(passenger.status ?? "") &&
-                      stationMatchesPassenger(passenger, step.stationIndex, step.name, "dropoff"),
-                  );
+                  const stationSelectionsForStep =
+                    stationSelections[String(step.stationIndex)] ?? {};
+                  const boardingPassengersForStation =
+                    passengersForStation.filter(
+                      (passenger) =>
+                        passenger.status === "waiting" &&
+                        stationMatchesPassenger(
+                          passenger,
+                          step.stationIndex,
+                          step.name,
+                          "pickup",
+                        ),
+                    );
+                  const alightingPassengersForStation =
+                    passengersForStation.filter(
+                      (passenger) =>
+                        ["picked_up", "on_board", "boarding"].includes(
+                          passenger.status ?? "",
+                        ) &&
+                        stationMatchesPassenger(
+                          passenger,
+                          step.stationIndex,
+                          step.name,
+                          "dropoff",
+                        ),
+                    );
                   const noShowPassengersForStation =
                     step.type === "station"
                       ? ride.passengers.filter(
                           (passenger) =>
                             passenger.status === "no_show" &&
-                            stationMatchesPassenger(passenger, step.stationIndex, step.name, "pickup"),
+                            stationMatchesPassenger(
+                              passenger,
+                              step.stationIndex,
+                              step.name,
+                              "pickup",
+                            ),
                         )
                       : [];
                   const noShowAlightingForStation =
@@ -1284,24 +1416,34 @@ export default function DriverRideInteractiveClient({
                       ? ride.passengers.filter(
                           (passenger) =>
                             (passenger.status === "no_show" ||
-                              (passenger.userId && noShowUserIds.has(passenger.userId))) &&
-                            stationMatchesPassenger(passenger, step.stationIndex, step.name, "dropoff"),
+                              (passenger.userId &&
+                                noShowUserIds.has(passenger.userId))) &&
+                            stationMatchesPassenger(
+                              passenger,
+                              step.stationIndex,
+                              step.name,
+                              "dropoff",
+                            ),
                         )
                       : [];
-                  const requiresPassengerSelections = boardingPassengersForStation.length > 0;
+                  const requiresPassengerSelections =
+                    boardingPassengersForStation.length > 0;
                   const isDecisionComplete =
                     passengersForStation.length === 0 ||
                     !requiresPassengerSelections ||
                     boardingPassengersForStation.every((passenger) =>
                       Boolean(stationSelectionsForStep[passenger.tripId]),
                     );
-                  const isPickupPinComplete = boardingPassengersForStation.every(
-                    (passenger) =>
-                      stationSelectionsForStep[passenger.tripId] !== "arrived" ||
-                      /^\d{4}$/.test(pickupPins[passenger.tripId] ?? ""),
-                  );
+                  const isPickupPinComplete =
+                    boardingPassengersForStation.every(
+                      (passenger) =>
+                        stationSelectionsForStep[passenger.tripId] !==
+                          "arrived" ||
+                        /^\d{4}$/.test(pickupPins[passenger.tripId] ?? ""),
+                    );
                   const hasNoShowAtStation =
-                    noShowPassengersForStation.length > 0 || noShowAlightingForStation.length > 0;
+                    noShowPassengersForStation.length > 0 ||
+                    noShowAlightingForStation.length > 0;
 
                   return (
                     <div
@@ -1321,7 +1463,8 @@ export default function DriverRideInteractiveClient({
                             top: 26,
                             bottom: 0,
                             width: 2,
-                            background: "linear-gradient(to bottom, #00C2A8, #E6EAEC)",
+                            background:
+                              "linear-gradient(to bottom, #00C2A8, #E6EAEC)",
                           }}
                         />
                       )}
@@ -1381,9 +1524,7 @@ export default function DriverRideInteractiveClient({
                             >
                               {step.type === "origin"
                                 ? t("driver.origin_label")
-                                : step.type === "destination"
-                                  ? t("driver.destination_label")
-                                  : t("driver.station_label")}
+                                : t("driver.station_label")}
                             </span>
                             <p
                               style={{
@@ -1398,52 +1539,77 @@ export default function DriverRideInteractiveClient({
                             </p>
                           </div>
 
-                          {!isRideTerminal && !isCompleted && step.type === "station" && isCurrentStep && (
-                            <>
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  handleConfirmStation(step.stationIndex, step.name)
-                                }
-                                disabled={
-                                  loadingAction === `confirm-${step.stationIndex}` ||
-                                  (requiresPassengerSelections && !isDecisionComplete)
-                                  || (requiresPassengerSelections && !isPickupPinComplete)
-                                }
-                                style={{
-                                  display: "inline-flex",
-                                  alignItems: "center",
-                                  gap: 6,
-                                  padding: "6px 12px",
-                                  borderRadius: 8,
-                                  fontSize: 12,
-                                  fontWeight: 700,
-                                  border: isActiveStation ? "1px solid #27AE60" : "1px solid #00C2A8",
-                                  background: isActiveStation ? "#E8F8F5" : "#fff",
-                                  color: isActiveStation ? "#196F3D" : "#00806E",
-                                  cursor:
-                                    loadingAction === `confirm-${step.stationIndex}` ||
-                                    (requiresPassengerSelections && !isDecisionComplete)
-                                    || (requiresPassengerSelections && !isPickupPinComplete)
-                                      ? "not-allowed"
-                                      : "pointer",
-                                  boxShadow: "0 1px 3px rgba(0,0,0,0.05)",
-                                  opacity:
-                                    requiresPassengerSelections &&
-                                    (!isDecisionComplete || !isPickupPinComplete)
-                                      ? 0.7
-                                      : 1,
-                                }}
-                              >
-                                <CheckCircle2 size={13} color={isActiveStation ? "#27AE60" : "#00C2A8"} />
-                                {loadingAction === `confirm-${step.stationIndex}`
-                                  ? t("driver.confirming")
-                                  : requiresPassengerSelections
-                                    ? t("driver.confirm_arrivals")
-                                    : t("driver.confirm_stop")}
-                              </button>
-                            </>
-                          )}
+                          {!isRideTerminal &&
+                            !isCompleted &&
+                            step.type === "station" &&
+                            isCurrentStep && (
+                              <>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    handleConfirmStation(
+                                      step.stationIndex,
+                                      step.name,
+                                    )
+                                  }
+                                  disabled={
+                                    loadingAction ===
+                                      `confirm-${step.stationIndex}` ||
+                                    (requiresPassengerSelections &&
+                                      !isDecisionComplete) ||
+                                    (requiresPassengerSelections &&
+                                      !isPickupPinComplete)
+                                  }
+                                  style={{
+                                    display: "inline-flex",
+                                    alignItems: "center",
+                                    gap: 6,
+                                    padding: "6px 12px",
+                                    borderRadius: 8,
+                                    fontSize: 12,
+                                    fontWeight: 700,
+                                    border: isActiveStation
+                                      ? "1px solid #27AE60"
+                                      : "1px solid #00C2A8",
+                                    background: isActiveStation
+                                      ? "#E8F8F5"
+                                      : "#fff",
+                                    color: isActiveStation
+                                      ? "#196F3D"
+                                      : "#00806E",
+                                    cursor:
+                                      loadingAction ===
+                                        `confirm-${step.stationIndex}` ||
+                                      (requiresPassengerSelections &&
+                                        !isDecisionComplete) ||
+                                      (requiresPassengerSelections &&
+                                        !isPickupPinComplete)
+                                        ? "not-allowed"
+                                        : "pointer",
+                                    boxShadow: "0 1px 3px rgba(0,0,0,0.05)",
+                                    opacity:
+                                      requiresPassengerSelections &&
+                                      (!isDecisionComplete ||
+                                        !isPickupPinComplete)
+                                        ? 0.7
+                                        : 1,
+                                  }}
+                                >
+                                  <CheckCircle2
+                                    size={13}
+                                    color={
+                                      isActiveStation ? "#27AE60" : "#00C2A8"
+                                    }
+                                  />
+                                  {loadingAction ===
+                                  `confirm-${step.stationIndex}`
+                                    ? t("driver.confirming")
+                                    : requiresPassengerSelections
+                                      ? t("driver.confirm_arrivals")
+                                      : t("driver.confirm_stop")}
+                                </button>
+                              </>
+                            )}
                         </div>
                         {navigationErrorByStation[step.stationIndex] ? (
                           <div
@@ -1481,7 +1647,10 @@ export default function DriverRideInteractiveClient({
                                 }}
                               >
                                 <LogOut size={12} aria-hidden="true" />
-                                {t("driver.alighting")}: <strong style={{ color: "#0B1E3D" }}>{step.alighting}</strong>
+                                {t("driver.alighting")}:{" "}
+                                <strong style={{ color: "#0B1E3D" }}>
+                                  {step.alighting}
+                                </strong>
                               </span>
                               <span
                                 style={{
@@ -1493,14 +1662,15 @@ export default function DriverRideInteractiveClient({
                                 }}
                               >
                                 <LogIn size={12} aria-hidden="true" />
-                                {t("driver.boarding")}: <strong style={{ color: "#0B1E3D" }}>{step.boarding}</strong>
+                                {t("driver.boarding")}:{" "}
+                                <strong style={{ color: "#0B1E3D" }}>
+                                  {step.boarding}
+                                </strong>
                               </span>
                             </>
                           ) : (
                             <span style={{ fontSize: 12, color: "#5A6A7A" }}>
-                              {step.type === "origin"
-                                ? t("driver.origin_note")
-                                : t("driver.destination_note")}
+                              {t("driver.origin_note")}
                             </span>
                           )}
                           {step.waitingMinutes > 0 && (
@@ -1514,13 +1684,22 @@ export default function DriverRideInteractiveClient({
                               }}
                             >
                               <Clock size={12} aria-hidden="true" />
-                              {t("driver.wait")}: <strong style={{ color: "#0B1E3D" }}>{step.waitingMinutes} {t("ride.minutes_short")}</strong>
+                              {t("driver.wait")}:{" "}
+                              <strong style={{ color: "#0B1E3D" }}>
+                                {step.waitingMinutes} {t("ride.minutes_short")}
+                              </strong>
                             </span>
                           )}
                         </div>
-
                         {noShowAlightingForStation.length > 0 && (
-                          <div style={{ marginTop: 10, display: "flex", flexDirection: "column", gap: 6 }}>
+                          <div
+                            style={{
+                              marginTop: 10,
+                              display: "flex",
+                              flexDirection: "column",
+                              gap: 6,
+                            }}
+                          >
                             {noShowAlightingForStation.map((passenger) => (
                               <div
                                 key={`no-show-alighting-${passenger.tripId}`}
@@ -1541,9 +1720,15 @@ export default function DriverRideInteractiveClient({
                             ))}
                           </div>
                         )}
-
                         {noShowPassengersForStation.length > 0 && (
-                          <div style={{ marginTop: 10, display: "flex", flexDirection: "column", gap: 6 }}>
+                          <div
+                            style={{
+                              marginTop: 10,
+                              display: "flex",
+                              flexDirection: "column",
+                              gap: 6,
+                            }}
+                          >
                             {noShowPassengersForStation.map((passenger) => (
                               <div
                                 key={passenger.tripId}
@@ -1558,294 +1743,399 @@ export default function DriverRideInteractiveClient({
                                   border: "1px solid #F5C6CB",
                                 }}
                               >
-                                <span style={{ fontSize: 12, fontWeight: 700, color: "#C0392B" }}>
+                                <span
+                                  style={{
+                                    fontSize: 12,
+                                    fontWeight: 700,
+                                    color: "#C0392B",
+                                  }}
+                                >
                                   {passengerLabel(passenger)}
                                 </span>
-                                <span style={{ fontSize: 11, fontWeight: 800, color: "#C0392B" }}>
+                                <span
+                                  style={{
+                                    fontSize: 11,
+                                    fontWeight: 800,
+                                    color: "#C0392B",
+                                  }}
+                                >
                                   {t("driver.no_show")}
                                 </span>
                               </div>
                             ))}
                           </div>
                         )}
-
-                        {step.type === "station" && isCurrentStep && (boardingPassengersForStation.length > 0 || alightingPassengersForStation.length > 0) && (
-                          <div
-                            style={{
-                              marginTop: 12,
-                              paddingTop: 12,
-                              borderTop: "1px solid #eef0f3",
-                              display: "flex",
-                              flexDirection: "column",
-                              gap: 10,
-                            }}
-                          >
-                            <p style={{ margin: 0, fontSize: 12, color: "#5A6A7A", fontWeight: 600 }}>
-                              {t("driver.boarding_alighting_desc")}
-                            </p>
-                            {passengersForStation.length === 0 ? (
-                              <p style={{ margin: 0, fontSize: 12, color: "#5A6A7A" }}>
-                                {t("driver.no_passenger_assigned")}
+                        {step.type === "station" &&
+                          isCurrentStep &&
+                          (boardingPassengersForStation.length > 0 ||
+                            alightingPassengersForStation.length > 0) && (
+                            <div
+                              style={{
+                                marginTop: 12,
+                                paddingTop: 12,
+                                borderTop: "1px solid #eef0f3",
+                                display: "flex",
+                                flexDirection: "column",
+                                gap: 10,
+                              }}
+                            >
+                              <p
+                                style={{
+                                  margin: 0,
+                                  fontSize: 12,
+                                  color: "#5A6A7A",
+                                  fontWeight: 600,
+                                }}
+                              >
+                                {t("driver.boarding_alighting_desc")}
                               </p>
-                            ) : (
-                              passengersForStation.map((passenger) => {
-                                const selectedStatus = stationSelectionsForStep[passenger.tripId];
-                                const noShowRemaining = noShowRemainingSeconds(
-                                  passenger.arrivedAt,
-                                  ride.noShowMinWaitMinutes,
-                                  clockNow,
-                                );
-                                const isBoardingPassenger =
-                                  passenger.status === "waiting" &&
-                                  (passenger.pickupOrder ?? 0) === step.stationIndex;
-                                const isAlightingPassenger =
-                                  ["picked_up", "on_board"].includes(passenger.status ?? "") &&
-                                  (passenger.dropoffOrder ?? 0) === step.stationIndex;
-                                return (
-                                  <div
-                                    key={passenger.tripId}
-                                    style={{
-                                      display: "flex",
-                                      alignItems: "center",
-                                      justifyContent: "space-between",
-                                      gap: 10,
-                                      padding: "10px 12px",
-                                      borderRadius: 10,
-                                      background: "#f8f9fa",
-                                      border: "1px solid #eef0f3",
-                                    }}
-                                  >
-                                    <div>
-                                      <span style={{ fontSize: 13, fontWeight: 700, color: "#0B1E3D" }}>
-                                        {passengerLabel(passenger)}
-                                      </span>
-                                      <div style={{ marginTop: 4, fontSize: 11, color: "#5A6A7A" }}>
-                                        {isBoardingPassenger ? t("driver.status_boarding") : isAlightingPassenger ? t("driver.status_alighting") : t("driver.status_pending")}
-                                      </div>
-                                    </div>
-                                    {isBoardingPassenger ? (
-                                      <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-                                        <button
-                                          type="button"
-                                          onClick={() =>
-                                            setStationSelections((prev) => ({
-                                              ...prev,
-                                              [String(step.stationIndex)]: {
-                                                ...(prev[String(step.stationIndex)] ?? {}),
-                                                [passenger.tripId]: "arrived",
-                                              },
-                                            }))
-                                          }
+                              {passengersForStation.length === 0 ? (
+                                <p
+                                  style={{
+                                    margin: 0,
+                                    fontSize: 12,
+                                    color: "#5A6A7A",
+                                  }}
+                                >
+                                  {t("driver.no_passenger_assigned")}
+                                </p>
+                              ) : (
+                                passengersForStation.map((passenger) => {
+                                  const selectedStatus =
+                                    stationSelectionsForStep[passenger.tripId];
+                                  const noShowRemaining =
+                                    noShowRemainingSeconds(
+                                      passenger.arrivedAt,
+                                      ride.noShowMinWaitMinutes,
+                                      clockNow,
+                                    );
+                                  const isBoardingPassenger =
+                                    passenger.status === "waiting" &&
+                                    (passenger.pickupOrder ?? 0) ===
+                                      step.stationIndex;
+                                  const isAlightingPassenger =
+                                    ["picked_up", "on_board"].includes(
+                                      passenger.status ?? "",
+                                    ) &&
+                                    (passenger.dropoffOrder ?? 0) ===
+                                      step.stationIndex;
+                                  return (
+                                    <div
+                                      key={passenger.tripId}
+                                      style={{
+                                        display: "flex",
+                                        alignItems: "center",
+                                        justifyContent: "space-between",
+                                        gap: 10,
+                                        padding: "10px 12px",
+                                        borderRadius: 10,
+                                        background: "#f8f9fa",
+                                        border: "1px solid #eef0f3",
+                                      }}
+                                    >
+                                      <div>
+                                        <span
                                           style={{
-                                            padding: "6px 10px",
-                                            borderRadius: 8,
-                                            border: selectedStatus === "arrived" ? "1px solid #27AE60" : "1px solid #dbe2e8",
-                                            background: selectedStatus === "arrived" ? "#E8F8F5" : "#fff",
-                                            color: selectedStatus === "arrived" ? "#196F3D" : "#5A6A7A",
+                                            fontSize: 13,
                                             fontWeight: 700,
-                                            fontSize: 12,
-                                            cursor: "pointer",
+                                            color: "#0B1E3D",
                                           }}
                                         >
-                                          {t("driver.arrived")}
-                                        </button>
-                                        <button
-                                          type="button"
-                                          disabled={
-                                            noShowRemaining === null ||
-                                            noShowRemaining > 0
-                                          }
-                                          onClick={() => {
-                                            setPickupPins((previous) => {
-                                              const next = { ...previous };
-                                              delete next[passenger.tripId];
-                                              return next;
-                                            });
-                                            setStationSelections((prev) => ({
-                                              ...prev,
-                                              [String(step.stationIndex)]: {
-                                                ...(prev[String(step.stationIndex)] ?? {}),
-                                                [passenger.tripId]: "no_show",
-                                              },
-                                            }));
-                                          }}
+                                          {passengerLabel(passenger)}
+                                        </span>
+                                        <div
                                           style={{
-                                            padding: "6px 10px",
-                                            borderRadius: 8,
-                                            border: selectedStatus === "no_show" ? "1px solid #E74C3C" : "1px solid #dbe2e8",
-                                            background: selectedStatus === "no_show" ? "#FFEBEE" : "#fff",
-                                            color: selectedStatus === "no_show" ? "#C0392B" : "#5A6A7A",
-                                            fontWeight: 700,
-                                            fontSize: 12,
-                                            cursor:
-                                              noShowRemaining === null ||
-                                              noShowRemaining > 0
-                                                ? "not-allowed"
-                                                : "pointer",
-                                            opacity:
-                                              noShowRemaining === null ||
-                                              noShowRemaining > 0
-                                                ? 0.55
-                                                : 1,
+                                            marginTop: 4,
+                                            fontSize: 11,
+                                            color: "#5A6A7A",
                                           }}
                                         >
-                                          {t("driver.no_show")}
-                                        </button>
+                                          {isBoardingPassenger
+                                            ? t("driver.status_boarding")
+                                            : isAlightingPassenger
+                                              ? t("driver.status_alighting")
+                                              : t("driver.status_pending")}
+                                        </div>
                                       </div>
-                                    ) : (
-                                      <span style={{ fontSize: 12, fontWeight: 700, color: "#00806E" }}>
-                                        {t("driver.will_alight_here")}
-                                      </span>
-                                    )}
-                                    {isBoardingPassenger && (
-                                      <div
-                                        style={{
-                                          display: "flex",
-                                          alignItems: "center",
-                                          gap: 8,
-                                          width: "100%",
-                                          flexWrap: "wrap",
-                                          fontSize: 11,
-                                          color: "#5A6A7A",
-                                        }}
-                                      >
-                                        {noShowRemaining === null ? (
+                                      {isBoardingPassenger ? (
+                                        <div
+                                          style={{
+                                            display: "flex",
+                                            gap: 8,
+                                            flexWrap: "wrap",
+                                          }}
+                                        >
                                           <button
                                             type="button"
                                             onClick={() =>
-                                              handleConfirmNoShowArrival(
-                                                passenger,
-                                                step,
-                                              )
-                                            }
-                                            disabled={
-                                              loadingAction ===
-                                              `no-show-arrival-${passenger.tripId}`
+                                              setStationSelections((prev) => ({
+                                                ...prev,
+                                                [String(step.stationIndex)]: {
+                                                  ...(prev[
+                                                    String(step.stationIndex)
+                                                  ] ?? {}),
+                                                  [passenger.tripId]: "arrived",
+                                                },
+                                              }))
                                             }
                                             style={{
-                                              border: "1px solid #dbe2e8",
-                                              borderRadius: 7,
-                                              background: "#fff",
-                                              color: "#0B1E3D",
-                                              padding: "5px 8px",
+                                              padding: "6px 10px",
+                                              borderRadius: 8,
+                                              border:
+                                                selectedStatus === "arrived"
+                                                  ? "1px solid #27AE60"
+                                                  : "1px solid #dbe2e8",
+                                              background:
+                                                selectedStatus === "arrived"
+                                                  ? "#E8F8F5"
+                                                  : "#fff",
+                                              color:
+                                                selectedStatus === "arrived"
+                                                  ? "#196F3D"
+                                                  : "#5A6A7A",
                                               fontWeight: 700,
+                                              fontSize: 12,
                                               cursor: "pointer",
                                             }}
                                           >
-                                            {loadingAction ===
-                                            `no-show-arrival-${passenger.tripId}`
-                                              ? t("driver.confirming")
-                                              : t("driver.confirm_arrival_for_wait")}
+                                            {t("driver.arrived")}
                                           </button>
-                                        ) : noShowRemaining > 0 ? (
-                                          <span>
-                                            {t("driver.no_show_wait_countdown", {
-                                              time: formatCountdown(noShowRemaining),
-                                            })}
-                                          </span>
-                                        ) : (
-                                          <span>{t("driver.no_show_wait_complete")}</span>
-                                        )}
-                                      </div>
-                                    )}
-                                    {isBoardingPassenger && selectedStatus === "arrived" && (
-                                      <label
-                                        style={{
-                                          display: "flex",
-                                          alignItems: "center",
-                                          gap: 8,
-                                          width: "100%",
-                                          fontSize: 12,
-                                          fontWeight: 700,
-                                          color: "#0B1E3D",
-                                        }}
-                                      >
-                                        {t("pickup_pin.driver_prompt")}
-                                        <input
-                                          type="text"
-                                          inputMode="numeric"
-                                          maxLength={4}
-                                          autoComplete="off"
-                                          pattern="[0-9]{4}"
-                                          aria-label={t("pickup_pin.driver_prompt")}
-                                          value={pickupPins[passenger.tripId] ?? ""}
-                                          onChange={(event) => {
-                                            setRideActionError(null);
-                                            setPickupPins((previous) => ({
-                                              ...previous,
-                                              [passenger.tripId]: event.target.value
-                                                .replace(/\D/g, "")
-                                                .slice(0, 4),
-                                            }));
-                                          }}
+                                          <button
+                                            type="button"
+                                            disabled={
+                                              noShowRemaining === null ||
+                                              noShowRemaining > 0
+                                            }
+                                            onClick={() => {
+                                              setPickupPins((previous) => {
+                                                const next = { ...previous };
+                                                delete next[passenger.tripId];
+                                                return next;
+                                              });
+                                              setStationSelections((prev) => ({
+                                                ...prev,
+                                                [String(step.stationIndex)]: {
+                                                  ...(prev[
+                                                    String(step.stationIndex)
+                                                  ] ?? {}),
+                                                  [passenger.tripId]: "no_show",
+                                                },
+                                              }));
+                                            }}
+                                            style={{
+                                              padding: "6px 10px",
+                                              borderRadius: 8,
+                                              border:
+                                                selectedStatus === "no_show"
+                                                  ? "1px solid #E74C3C"
+                                                  : "1px solid #dbe2e8",
+                                              background:
+                                                selectedStatus === "no_show"
+                                                  ? "#FFEBEE"
+                                                  : "#fff",
+                                              color:
+                                                selectedStatus === "no_show"
+                                                  ? "#C0392B"
+                                                  : "#5A6A7A",
+                                              fontWeight: 700,
+                                              fontSize: 12,
+                                              cursor:
+                                                noShowRemaining === null ||
+                                                noShowRemaining > 0
+                                                  ? "not-allowed"
+                                                  : "pointer",
+                                              opacity:
+                                                noShowRemaining === null ||
+                                                noShowRemaining > 0
+                                                  ? 0.55
+                                                  : 1,
+                                            }}
+                                          >
+                                            {t("driver.no_show")}
+                                          </button>
+                                        </div>
+                                      ) : (
+                                        <span
                                           style={{
-                                            width: 88,
-                                            padding: "7px 9px",
-                                            border: "1px solid #cbd5e1",
-                                            borderRadius: 8,
-                                            fontSize: 16,
-                                            fontWeight: 800,
-                                            letterSpacing: "0.2em",
-                                            textAlign: "center",
+                                            fontSize: 12,
+                                            fontWeight: 700,
+                                            color: "#00806E",
                                           }}
-                                        />
-                                      </label>
-                                    )}
-                                  </div>
-                                );
-                              })
-                            )}
-                          </div>
-                        )}
-
-                        {step.type === "station" && isConfirmedStep && !isCurrentStep && (
-                          <div style={{ marginTop: 10, fontSize: 12, fontWeight: 700, color: "#27AE60" }}>
-                            {t("driver.confirmed_station")}
-                          </div>
-                        )}
+                                        >
+                                          {t("driver.will_alight_here")}
+                                        </span>
+                                      )}
+                                      {isBoardingPassenger && (
+                                        <div
+                                          style={{
+                                            display: "flex",
+                                            alignItems: "center",
+                                            gap: 8,
+                                            width: "100%",
+                                            flexWrap: "wrap",
+                                            fontSize: 11,
+                                            color: "#5A6A7A",
+                                          }}
+                                        >
+                                          {noShowRemaining === null ? (
+                                            <button
+                                              type="button"
+                                              onClick={() =>
+                                                handleConfirmNoShowArrival(
+                                                  passenger,
+                                                  step,
+                                                )
+                                              }
+                                              disabled={
+                                                loadingAction ===
+                                                `no-show-arrival-${passenger.tripId}`
+                                              }
+                                              style={{
+                                                border: "1px solid #dbe2e8",
+                                                borderRadius: 7,
+                                                background: "#fff",
+                                                color: "#0B1E3D",
+                                                padding: "5px 8px",
+                                                fontWeight: 700,
+                                                cursor: "pointer",
+                                              }}
+                                            >
+                                              {loadingAction ===
+                                              `no-show-arrival-${passenger.tripId}`
+                                                ? t("driver.confirming")
+                                                : t(
+                                                    "driver.confirm_arrival_for_wait",
+                                                  )}
+                                            </button>
+                                          ) : noShowRemaining > 0 ? (
+                                            <span>
+                                              {t(
+                                                "driver.no_show_wait_countdown",
+                                                {
+                                                  time: formatCountdown(
+                                                    noShowRemaining,
+                                                  ),
+                                                },
+                                              )}
+                                            </span>
+                                          ) : (
+                                            <span>
+                                              {t(
+                                                "driver.no_show_wait_complete",
+                                              )}
+                                            </span>
+                                          )}
+                                        </div>
+                                      )}
+                                      {isBoardingPassenger &&
+                                        selectedStatus === "arrived" && (
+                                          <label
+                                            style={{
+                                              display: "flex",
+                                              alignItems: "center",
+                                              gap: 8,
+                                              width: "100%",
+                                              fontSize: 12,
+                                              fontWeight: 700,
+                                              color: "#0B1E3D",
+                                            }}
+                                          >
+                                            {t("pickup_pin.driver_prompt")}
+                                            <input
+                                              type="text"
+                                              inputMode="numeric"
+                                              maxLength={4}
+                                              autoComplete="off"
+                                              pattern="[0-9]{4}"
+                                              aria-label={t(
+                                                "pickup_pin.driver_prompt",
+                                              )}
+                                              value={
+                                                pickupPins[passenger.tripId] ??
+                                                ""
+                                              }
+                                              onChange={(event) => {
+                                                setRideActionError(null);
+                                                setPickupPins((previous) => ({
+                                                  ...previous,
+                                                  [passenger.tripId]:
+                                                    event.target.value
+                                                      .replace(/\D/g, "")
+                                                      .slice(0, 4),
+                                                }));
+                                              }}
+                                              style={{
+                                                width: 88,
+                                                padding: "7px 9px",
+                                                border: "1px solid #cbd5e1",
+                                                borderRadius: 8,
+                                                fontSize: 16,
+                                                fontWeight: 800,
+                                                letterSpacing: "0.2em",
+                                                textAlign: "center",
+                                              }}
+                                            />
+                                          </label>
+                                        )}
+                                    </div>
+                                  );
+                                })
+                              )}
+                            </div>
+                          )}
+                        {step.type === "station" &&
+                          isConfirmedStep &&
+                          !isCurrentStep && (
+                            <div
+                              style={{
+                                marginTop: 10,
+                                fontSize: 12,
+                                fontWeight: 700,
+                                color: "#27AE60",
+                              }}
+                            >
+                              {t("driver.confirmed_station")}
+                            </div>
+                          )}
+                        mj
                       </div>
                     </div>
                   );
                 })}
               </div>
 
-              {!isRideTerminal && rideStarted && !isCompleted && allStationsConfirmed && (
-                <button
-                  type="button"
-                  onClick={handleCloseRide}
-                  disabled={loadingAction === "close"}
-                  style={{
-                    display: "inline-flex",
-                    alignItems: "center",
-                    gap: 6,
-                    marginTop: 16,
-                    padding: "10px 16px",
-                    background: "#0B1E3D",
-                    color: "#fff",
-                    border: "none",
-                    borderRadius: 10,
-                    fontSize: 13,
-                    fontWeight: 700,
-                    cursor: "pointer",
-                  }}
-                >
-                  <Flag size={14} />
-                  {loadingAction === "close" ? t("driver.closing") : t("driver.close_ride")}
-                </button>
-              )}
             </div>
           </div>
 
           {/* Secondary Column: Ride Summary, Report Problem, Incident Banner */}
           <div className="trip-detail-secondary">
-            <aside className="trip-summary-card" aria-labelledby="trip-summary-title">
-              <h2 id="trip-summary-title" style={{ margin: 0, color: "#173337", fontSize: 16, fontWeight: 800 }}>
+            <aside
+              className="trip-summary-card"
+              aria-labelledby="trip-summary-title"
+            >
+              <h2
+                id="trip-summary-title"
+                style={{
+                  margin: 0,
+                  color: "#173337",
+                  fontSize: 16,
+                  fontWeight: 800,
+                }}
+              >
                 {t("trip_detail.summary")}
               </h2>
 
               <div style={{ marginTop: 14 }}>
                 <p className="trip-summary-label">{t("trip_detail.status")}</p>
-                <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap", marginTop: 7 }}>
+                <div
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    gap: 8,
+                    flexWrap: "wrap",
+                    marginTop: 7,
+                  }}
+                >
                   <span
                     style={{
                       display: "inline-flex",
@@ -1854,71 +2144,128 @@ export default function DriverRideInteractiveClient({
                       borderRadius: 20,
                       fontSize: 12,
                       fontWeight: 600,
-                      background: isCompleted ? "#E8F5E9" : rideStarted ? "#E2F8F5" : "#FFF3E0",
-                      color: isCompleted ? "#166B48" : rideStarted ? "#006D60" : "#8B4A08",
+                      background: isCompleted
+                        ? "#E8F5E9"
+                        : rideStarted
+                          ? "#E2F8F5"
+                          : "#FFF3E0",
+                      color: isCompleted
+                        ? "#166B48"
+                        : rideStarted
+                          ? "#006D60"
+                          : "#8B4A08",
                       whiteSpace: "nowrap",
                     }}
                   >
-                    {isCompleted ? t("driver.completed") : rideStarted ? t("driver.ongoing") : t("driver.upcoming")}
+                    {isCompleted
+                      ? t("driver.completed")
+                      : rideStarted
+                        ? t("driver.ongoing")
+                        : t("driver.upcoming")}
                   </span>
                 </div>
               </div>
 
               <div style={{ marginTop: 14 }}>
-                <p className="trip-summary-label">{t("driver.passenger_count", { count: ride.passengerCount, plural: ride.passengerCount === 1 ? "" : "s" })}</p>
-                <p style={{ margin: "6px 0 0", fontSize: 14, color: "#0B1E3D", fontWeight: 600 }}>
-                  <Users size={14} style={{ verticalAlign: "middle", marginInlineEnd: 5 }} aria-hidden="true" />
+                <p className="trip-summary-label">
+                  {t("driver.passenger_count", {
+                    count: ride.passengerCount,
+                    plural: ride.passengerCount === 1 ? "" : "s",
+                  })}
+                </p>
+                <p
+                  style={{
+                    margin: "6px 0 0",
+                    fontSize: 14,
+                    color: "#0B1E3D",
+                    fontWeight: 600,
+                  }}
+                >
+                  <Users
+                    size={14}
+                    style={{ verticalAlign: "middle", marginInlineEnd: 5 }}
+                    aria-hidden="true"
+                  />
                   {ride.passengerCount}
                 </p>
               </div>
 
               <div style={{ marginTop: 14 }}>
-                <p className="trip-summary-label">{t("trip_detail.trip_price")}</p>
-                <p className="trip-summary-price">{formatEgp(locale, ride.totalCost)}</p>
+                <p className="trip-summary-label">
+                  {t("trip_detail.trip_price")}
+                </p>
+                <p className="trip-summary-price">
+                  {formatEgp(locale, ride.totalCost)}
+                </p>
               </div>
 
               <div style={{ marginTop: 14 }}>
                 <p className="trip-summary-label">{t("driver.vehicle")}</p>
-                <p style={{ margin: "6px 0 0", fontSize: 14, color: "#0B1E3D", fontWeight: 600 }}>
-                  <Car size={14} style={{ verticalAlign: "middle", marginInlineEnd: 5 }} aria-hidden="true" />
+                <p
+                  style={{
+                    margin: "6px 0 0",
+                    fontSize: 14,
+                    color: "#0B1E3D",
+                    fontWeight: 600,
+                  }}
+                >
+                  <Car
+                    size={14}
+                    style={{ verticalAlign: "middle", marginInlineEnd: 5 }}
+                    aria-hidden="true"
+                  />
                   {vLabel}
                 </p>
               </div>
 
               <div style={{ marginTop: 14 }}>
-                <p className="trip-summary-label">{t("driver.window_prefix")}</p>
-                <p style={{ margin: "6px 0 0", fontSize: 14, color: "#0B1E3D", fontWeight: 600 }}>
-                  <Clock size={14} style={{ verticalAlign: "middle", marginInlineEnd: 5 }} aria-hidden="true" />
+                <p className="trip-summary-label">
+                  {t("driver.window_prefix")}
+                </p>
+                <p
+                  style={{
+                    margin: "6px 0 0",
+                    fontSize: 14,
+                    color: "#0B1E3D",
+                    fontWeight: 600,
+                  }}
+                >
+                  <Clock
+                    size={14}
+                    style={{ verticalAlign: "middle", marginInlineEnd: 5 }}
+                    aria-hidden="true"
+                  />
                   {to12h(ride.startTime)} – {to12h(ride.endTime)}
                 </p>
               </div>
 
               {/* Report problem button */}
-              {(ride.status === "confirmed" || ride.status === "active") && !ride.hasOpenIncident && (
-                <button
-                  type="button"
-                  onClick={() => setReportDialogOpen(true)}
-                  style={{
-                    marginTop: 16,
-                    display: "inline-flex",
-                    alignItems: "center",
-                    gap: 8,
-                    width: "100%",
-                    justifyContent: "center",
-                    padding: "10px 16px",
-                    borderRadius: 8,
-                    border: "1px solid #F5A623",
-                    background: "#fff",
-                    color: "#A16207",
-                    fontSize: 13,
-                    fontWeight: 700,
-                    cursor: "pointer",
-                  }}
-                >
-                  <Flag size={14} aria-hidden="true" />
-                  {t("driver.incident.report_problem")}
-                </button>
-              )}
+              {(ride.status === "confirmed" || ride.status === "active") &&
+                !ride.hasOpenIncident && (
+                  <button
+                    type="button"
+                    onClick={() => setReportDialogOpen(true)}
+                    style={{
+                      marginTop: 16,
+                      display: "inline-flex",
+                      alignItems: "center",
+                      gap: 8,
+                      width: "100%",
+                      justifyContent: "center",
+                      padding: "10px 16px",
+                      borderRadius: 8,
+                      border: "1px solid #F5A623",
+                      background: "#fff",
+                      color: "#A16207",
+                      fontSize: 13,
+                      fontWeight: 700,
+                      cursor: "pointer",
+                    }}
+                  >
+                    <Flag size={14} aria-hidden="true" />
+                    {t("driver.incident.report_problem")}
+                  </button>
+                )}
 
               {/* Start Ride Action */}
               {!isRideTerminal && !rideStarted && !isCompleted && (
@@ -1944,7 +2291,9 @@ export default function DriverRideInteractiveClient({
                   }}
                 >
                   <Play size={16} fill="#fff" />
-                  {loadingAction === "start" ? t("driver.starting") : t("driver.start_ride")}
+                  {loadingAction === "start"
+                    ? t("driver.starting")
+                    : t("driver.start_ride")}
                 </button>
               )}
             </aside>
@@ -2022,82 +2371,87 @@ export default function DriverRideInteractiveClient({
             )}
           </div>
         </div>
-      {/* Report incident dialog (unchanged from original) */}
-      {reportDialogOpen && (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/50 p-4"
-          onMouseDown={(event) => {
-            if (event.target === event.currentTarget && !reportSubmitting) {
-              setReportDialogOpen(false);
-            }
-          }}
-        >
-          <section
-            role="dialog"
-            aria-modal="true"
-            aria-labelledby="ride-incident-dialog-title"
-            className="w-full max-w-md rounded-2xl bg-white p-5 shadow-xl"
+        {/* Report incident dialog (unchanged from original) */}
+        {reportDialogOpen && (
+          <div
+            className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/50 p-4"
+            onMouseDown={(event) => {
+              if (event.target === event.currentTarget && !reportSubmitting) {
+                setReportDialogOpen(false);
+              }
+            }}
           >
-            <h2
-              id="ride-incident-dialog-title"
-              className="mb-4 text-lg font-extrabold text-slate-900"
+            <section
+              role="dialog"
+              aria-modal="true"
+              aria-labelledby="ride-incident-dialog-title"
+              className="w-full max-w-md rounded-2xl bg-white p-5 shadow-xl"
             >
-              {t("driver.incident.dialog_title")}
-            </h2>
-            <form onSubmit={handleReportIncident} className="grid gap-4">
-              <label className="grid gap-1.5 text-sm font-semibold text-slate-800">
-                {t("driver.incident.type_label")}
-                <select
-                  value={reportType}
-                  onChange={(event) => setReportType(event.target.value)}
-                  className="rounded-lg border border-slate-300 bg-white px-3 py-2.5"
-                >
-                  <option value="vehicle_breakdown">
-                    {t("driver.incident.type.vehicle_breakdown")}
-                  </option>
-                  <option value="accident">{t("driver.incident.type.accident")}</option>
-                  <option value="emergency">{t("driver.incident.type.emergency")}</option>
-                  <option value="passenger_issue">
-                    {t("driver.incident.type.passenger_issue")}
-                  </option>
-                  <option value="other">{t("driver.incident.type.other")}</option>
-                </select>
-              </label>
-              <label className="grid gap-1.5 text-sm font-semibold text-slate-800">
-                {t("driver.incident.note_label")}
-                <textarea
-                  value={reportNote}
-                  onChange={(event) => setReportNote(event.target.value)}
-                  maxLength={300}
-                  rows={3}
-                  className="resize-y rounded-lg border border-slate-300 px-3 py-2.5"
-                />
-              </label>
-              <div className="flex justify-end gap-2">
-                <button
-                  type="button"
-                  onClick={() => setReportDialogOpen(false)}
-                  disabled={reportSubmitting}
-                  className="rounded-lg border border-slate-300 px-4 py-2 text-sm font-bold text-slate-700 disabled:opacity-60"
-                >
-                  {t("driver.incident.cancel")}
-                </button>
-                <button
-                  type="submit"
-                  disabled={reportSubmitting}
-                  className="rounded-lg bg-[#0B1E3D] px-4 py-2 text-sm font-bold text-white disabled:opacity-60"
-                >
-                  {reportSubmitting
-                    ? t("driver.incident.submitting")
-                    : t("driver.incident.submit")}
-                </button>
-              </div>
-            </form>
-          </section>
-        </div>
-      )}
-
-    </main>
+              <h2
+                id="ride-incident-dialog-title"
+                className="mb-4 text-lg font-extrabold text-slate-900"
+              >
+                {t("driver.incident.dialog_title")}
+              </h2>
+              <form onSubmit={handleReportIncident} className="grid gap-4">
+                <label className="grid gap-1.5 text-sm font-semibold text-slate-800">
+                  {t("driver.incident.type_label")}
+                  <select
+                    value={reportType}
+                    onChange={(event) => setReportType(event.target.value)}
+                    className="rounded-lg border border-slate-300 bg-white px-3 py-2.5"
+                  >
+                    <option value="vehicle_breakdown">
+                      {t("driver.incident.type.vehicle_breakdown")}
+                    </option>
+                    <option value="accident">
+                      {t("driver.incident.type.accident")}
+                    </option>
+                    <option value="emergency">
+                      {t("driver.incident.type.emergency")}
+                    </option>
+                    <option value="passenger_issue">
+                      {t("driver.incident.type.passenger_issue")}
+                    </option>
+                    <option value="other">
+                      {t("driver.incident.type.other")}
+                    </option>
+                  </select>
+                </label>
+                <label className="grid gap-1.5 text-sm font-semibold text-slate-800">
+                  {t("driver.incident.note_label")}
+                  <textarea
+                    value={reportNote}
+                    onChange={(event) => setReportNote(event.target.value)}
+                    maxLength={300}
+                    rows={3}
+                    className="resize-y rounded-lg border border-slate-300 px-3 py-2.5"
+                  />
+                </label>
+                <div className="flex justify-end gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setReportDialogOpen(false)}
+                    disabled={reportSubmitting}
+                    className="rounded-lg border border-slate-300 px-4 py-2 text-sm font-bold text-slate-700 disabled:opacity-60"
+                  >
+                    {t("driver.incident.cancel")}
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={reportSubmitting}
+                    className="rounded-lg bg-[#0B1E3D] px-4 py-2 text-sm font-bold text-white disabled:opacity-60"
+                  >
+                    {reportSubmitting
+                      ? t("driver.incident.submitting")
+                      : t("driver.incident.submit")}
+                  </button>
+                </div>
+              </form>
+            </section>
+          </div>
+        )}
+      </main>
     </div>
   );
 }

@@ -105,7 +105,27 @@ export async function PATCH(
   const eligibleDriverIds = await getEligibleDriverIds(ride);
   ride.offeredToDriverIds = eligibleDriverIds;
   ride.needsManualAssignment = eligibleDriverIds.length === 0;
-  await ride.save();
+  const reofferedRide = await Ride.findOneAndUpdate(
+    { _id: id, status: "matched", driverId: null },
+    {
+      $set: {
+        rideType,
+        vehicleType,
+        rejectedByDriverIds: [],
+        offeredToDriverIds: eligibleDriverIds,
+        needsManualAssignment: eligibleDriverIds.length === 0,
+        regionCode: ride.regionCode ?? undefined,
+        cityCode: ride.cityCode ?? undefined,
+      },
+    },
+    { returnDocument: "after" },
+  );
+  if (!reofferedRide) {
+    return NextResponse.json(
+      { error: "This ride is no longer available for reoffer." },
+      { status: 409 },
+    );
+  }
 
   const dayOfWeek = availabilityDayOfWeek(ride.date);
   const availabilityCount =
