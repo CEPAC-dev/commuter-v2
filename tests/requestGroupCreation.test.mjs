@@ -381,14 +381,16 @@ test("a created group displays once, reviews as a Request, and resolves payment 
       "approve",
       "admin-id",
       new Date("2026-10-10T10:00:00.000Z"),
+      "request",
     ).$set.status,
-    "approved",
+    "submitted",
   );
   assert.equal(
     buildWaitingListReviewUpdate(
       "reject",
       "admin-id",
       new Date("2026-10-10T10:00:00.000Z"),
+      "request",
       "No seats",
     ).$set.status,
     "rejected",

@@ -504,8 +504,13 @@ test("cancelled children leave active passenger and admin groups; paid Requests 
     { _id: requestId, status: "waiting_list" },
   );
   assert.equal(
-    buildWaitingListReviewUpdate("approve", "admin-id", new Date()).$set.status,
-    "approved",
+    buildWaitingListReviewUpdate(
+      "approve",
+      "admin-id",
+      new Date(),
+      "request",
+    ).$set.status,
+    "submitted",
   );
 
   const paidHistory = groupTripsByRequest(

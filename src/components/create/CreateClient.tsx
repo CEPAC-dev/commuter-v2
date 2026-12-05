@@ -155,6 +155,7 @@ export default function CreateClient({
     amountEgp: number;
     waitingList?: boolean;
     requestGroup?: boolean;
+    requiresPayment: boolean;
   } | null>(null);
   const [submitError, setSubmitError] = useState("");
   const [useWallet, setUseWallet] = useState(false);
@@ -499,7 +500,7 @@ export default function CreateClient({
         vehiclesMap?.[trip.vehicleType] ?? VEHICLES[trip.vehicleType];
       const singleTripPrice =
         vehicle.ride === "private"
-          ? (trip.priceEgp ?? 0)
+          ? 0
           : computeTripPriceEgp({
               distanceKm: trip.distanceKm ?? undefined,
               vehicleType: trip.vehicleType,
@@ -639,6 +640,7 @@ export default function CreateClient({
         amountEgp: data.amountEgp,
         waitingList: data.waitlist === true || data.waitingList === true,
         requestGroup: isRequestGroup,
+        requiresPayment: data.requiresPayment !== false,
       };
       setCreatedBooking(booking);
       return booking;
@@ -651,16 +653,21 @@ export default function CreateClient({
   }
 
   async function handleConfirmRequest() {
-    setShowPreview(false);
     const hasSharedRide = trips.some((trip) => {
       const vehicle =
         vehiclesMap?.[trip.vehicleType] ?? VEHICLES[trip.vehicleType];
       return vehicle?.ride === "shared";
     });
     if (hasSharedRide && sharedRideWaitingListEnabled) {
+      setShowPreview(false);
       setShowRequestModal(true);
       return;
     }
+    if (!hasSharedRide) {
+      await handleSubmit();
+      return;
+    }
+    setShowPreview(false);
     if (grandTotalEgp === 0) setUseWallet(true);
     setShowPaymentModal(true);
   }
@@ -677,6 +684,10 @@ export default function CreateClient({
       setRequestSentTripId(booking.representativeTripId);
       return;
     }
+    if (!booking.requiresPayment) {
+      window.location.assign(`/my-trips/${booking.representativeTripId}`);
+      return;
+    }
     if (grandTotalEgp === 0) setUseWallet(true);
     setShowPaymentModal(true);
   }
@@ -684,6 +695,7 @@ export default function CreateClient({
   async function handleSubmit() {
     const booking = createdBooking ?? (await createBooking());
     if (!booking) return;
+    setShowPreview(false);
     if (booking.requestGroup) {
       window.location.assign("/my-trips");
       return;
@@ -691,6 +703,11 @@ export default function CreateClient({
     if (booking.waitingList) {
       setShowPaymentModal(false);
       setRequestSentTripId(booking.representativeTripId);
+      return;
+    }
+    if (!booking.requiresPayment) {
+      setShowPaymentModal(false);
+      window.location.assign(`/my-trips/${booking.representativeTripId}`);
       return;
     }
     setSubmitting(true);
@@ -2471,6 +2488,18 @@ export default function CreateClient({
                   </span>
                 </label>
 
+                {submitError && (
+                  <p
+                    role="alert"
+                    style={{
+                      fontSize: 13,
+                      color: "#e74c3c",
+                      margin: "0 0 12px",
+                    }}
+                  >
+                    {submitError}
+                  </p>
+                )}
                 <button
                   type="button"
                   onClick={() => void handleConfirmRequest()}

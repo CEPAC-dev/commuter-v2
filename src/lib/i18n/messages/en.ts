@@ -1327,14 +1327,14 @@ export const en = {
   "create.request_modal_description":
     "Shared rides need admin approval before they can be confirmed.",
   "create.request_modal_no_payment":
-    "No payment is taken now. You will pay only after your trip is approved.",
+    "No payment is due for this request. It will be confirmed after admin approval.",
   "create.send_request": "Submit trip",
   "create.request_sent_aria": "Trip awaiting approval",
   "create.request_sent_heading": "Trip submitted",
   "create.request_sent_description":
-    "Your trip is waiting for admin approval. We’ll let you know when it is approved, then you can pay.",
+    "Your trip is waiting for admin approval. We’ll let you know when it is confirmed.",
   "create.trip_waitlist_confirmation":
-    "Your trip is waiting for admin approval. No payment is due unless it is approved.",
+    "Your trip is waiting for admin approval. No payment is due.",
   "create.view_request": "View trip",
   "create.close_request_sent": "Close",
   "create.total_amount_label": "Total amount",

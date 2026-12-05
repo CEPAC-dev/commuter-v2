@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 const {
   WAITING_LIST_PASSENGER_SELECT,
   buildWaitingListApprovedNotification,
+  buildWaitingListApprovedTripsUpdate,
   buildWaitingListCreatedAdminNotifications,
   buildWaitingListRejectedNotification,
   buildWaitingListReviewUpdate,
@@ -55,37 +56,48 @@ test('waiting-list transition is conditional on waiting_list', () => {
     status: 'waiting_list',
   });
   assert.deepEqual(
-    buildWaitingListReviewUpdate('approve', 'admin-id', new Date('2026-09-28T12:00:00.000Z')),
+    buildWaitingListReviewUpdate(
+      'approve',
+      'admin-id',
+      new Date('2026-09-28T12:00:00.000Z'),
+      'request',
+    ),
     {
       $set: {
-        status: 'approved',
+        status: 'submitted',
         reviewedBy: 'admin-id',
         reviewedAt: new Date('2026-09-28T12:00:00.000Z'),
+        paymentStatus: 'paid',
+        paidAt: new Date('2026-09-28T12:00:00.000Z'),
+        amountEgp: 0,
       },
     },
   );
 });
 
-test("legacy Request approval remains an allowed existing-record update", () => {
+test("legacy Request approval marks it paid and zeroes its amount", () => {
   const filter = buildWaitingListTransitionFilter("legacy-request");
   const update = buildWaitingListReviewUpdate(
     "approve",
     "admin-id",
     new Date("2026-10-11T09:00:00.000Z"),
+    "request",
   );
   assert.deepEqual(filter, {
     _id: "legacy-request",
     status: "waiting_list",
   });
   assert.deepEqual(update.$set, {
-    status: "approved",
+    status: "submitted",
     reviewedBy: "admin-id",
     reviewedAt: new Date("2026-10-11T09:00:00.000Z"),
+    paymentStatus: "paid",
+    paidAt: new Date("2026-10-11T09:00:00.000Z"),
+    amountEgp: 0,
   });
-  assert.equal(update.$set.paymentStatus, undefined);
 });
 
-test('standalone Trip review filter is atomic and approval unlocks payment only', () => {
+test('standalone Trip approval marks it paid and zeroes its price', () => {
   const filter = buildWaitingListTripTransitionFilter('trip-id');
   assert.deepEqual(filter, {
     _id: 'trip-id',
@@ -97,17 +109,32 @@ test('standalone Trip review filter is atomic and approval unlocks payment only'
     'approve',
     'admin-id',
     new Date('2026-09-28T12:00:00.000Z'),
+    'trip',
   );
   const approvedTrip = {
     status: approve.$set.status,
-    paymentStatus: 'pending',
+    paymentStatus: approve.$set.paymentStatus,
   };
-  assert.equal(isStandaloneTripPayable(approvedTrip), true);
+  assert.equal(approve.$set.priceEgp, 0);
+  assert.equal(approve.$set.basePriceEgp, 0);
+  assert.equal(isStandaloneTripPayable(approvedTrip), false);
+
+  const reviewedAt = new Date('2026-09-28T12:00:00.000Z');
+  assert.deepEqual(buildWaitingListApprovedTripsUpdate(reviewedAt), {
+    $set: {
+      status: 'submitted',
+      paymentStatus: 'paid',
+      paidAt: reviewedAt,
+      priceEgp: 0,
+      basePriceEgp: 0,
+    },
+  });
 
   const reject = buildWaitingListReviewUpdate(
     'reject',
     'admin-id',
     new Date('2026-09-28T12:00:00.000Z'),
+    'trip',
     'No seats available',
   );
   const rejectedTrip = {
@@ -125,7 +152,7 @@ test('standalone Trip review filter is atomic and approval unlocks payment only'
   };
   assert.equal(conditionalReview(), true);
   assert.equal(conditionalReview(), false);
-  assert.equal(status, 'approved');
+  assert.equal(status, 'submitted');
 });
 
 test('waiting-list creation requires both an enabled feature and a shared ride', () => {
@@ -243,6 +270,8 @@ test('waiting-list notification payloads use links and omit passenger contact da
 
   const approved = buildWaitingListApprovedNotification('passenger-id', 'request-id', 'trip-id');
   assert.equal(approved.data.linkUrl, '/my-trips/trip-id');
+  assert.match(approved.body, /No payment is due/);
+  assert.equal(approved.data.linkLabel, 'View trip');
 
   const rejectedWithoutReason = buildWaitingListRejectedNotification('passenger-id', 'request-id', 'trip-id', '   ');
   assert.equal(rejectedWithoutReason.body.includes('Reason:'), false);

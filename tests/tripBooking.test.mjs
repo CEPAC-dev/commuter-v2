@@ -101,6 +101,10 @@ test("chooses the standalone Trip initial status consistently", () => {
     paymentStatus: "pending",
     status: "pending_payment",
   });
+  assert.deepEqual(getInitialTripBookingState(false, true), {
+    paymentStatus: "paid",
+    status: "submitted",
+  });
 });
 
 test("builds one counted, batch-keyed admin waitlist notification per admin", () => {

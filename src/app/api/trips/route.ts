@@ -878,18 +878,6 @@ export async function POST(req: NextRequest) {
     cycleIndex: 0,
     trip: serverTrips[0],
   }));
-  const batchCandidates = tripInstances.map((instance) => ({
-    id: String(instance.id),
-    date: instance.date,
-    arrivalTime: instance.trip.arrivalTime,
-    basePriceEgp: priceForSelectedDate(
-      instance.trip.priceEgp,
-      instance.date,
-      dates,
-      allowedBookingDates,
-    ),
-    payload: instance,
-  }));
   const hasSharedRide = serverTrips.some((trip) => trip.rideType === "shared");
   const settings = await AdminSettings.findOne()
     .select("sharedRideWaitingListEnabled")
@@ -900,6 +888,30 @@ export async function POST(req: NextRequest) {
   const isWaitingListTrip = shouldCreateWaitingListRequest(
     hasSharedRide,
     sharedRideWaitingListEnabled,
+  );
+  const batchCandidates = tripInstances.map((instance) => ({
+    id: String(instance.id),
+    date: instance.date,
+    arrivalTime: instance.trip.arrivalTime,
+    basePriceEgp:
+      instance.trip.rideType === "private"
+        ? 0
+        : priceForSelectedDate(
+            instance.trip.priceEgp,
+            instance.date,
+            dates,
+            allowedBookingDates,
+          ),
+    promoEligible: instance.trip.rideType !== "private",
+    countsTowardPendingLimit:
+      isWaitingListTrip || instance.trip.rideType !== "private",
+    payload: instance,
+  }));
+  const requiresPayment =
+    !isWaitingListTrip &&
+    serverTrips.some((trip) => trip.rideType !== "private");
+  const hasPromoEligibleTrips = batchCandidates.some(
+    (candidate) => candidate.promoEligible !== false,
   );
 
   try {
@@ -1075,7 +1087,13 @@ export async function POST(req: NextRequest) {
           promoDiscountValue: candidate.promoApply.discountValue,
           promoDiscountAmountEgp: candidate.promoDiscountAmountEgp,
         }),
-        ...getInitialTripBookingState(requestId ? false : isWaitingListTrip),
+        ...getInitialTripBookingState(
+          isWaitingListTrip && !requestId,
+          !isWaitingListTrip && instance.trip.rideType === "private",
+        ),
+        ...(!isWaitingListTrip && instance.trip.rideType === "private"
+          ? { paidAt: new Date() }
+          : {}),
       });
     };
     const groupResult = requestId
@@ -1115,8 +1133,16 @@ export async function POST(req: NextRequest) {
                 dates: candidates.map((candidate) => candidate.date),
                 amountEgp,
                 note,
-                paymentStatus: "pending",
-                status: isWaitingListTrip ? "waiting_list" : "pending_payment",
+                paymentStatus:
+                  isWaitingListTrip || requiresPayment ? "pending" : "paid",
+                status: isWaitingListTrip
+                  ? "waiting_list"
+                  : requiresPayment
+                    ? "pending_payment"
+                    : "submitted",
+                ...(!isWaitingListTrip && !requiresPayment
+                  ? { paidAt: new Date() }
+                  : {}),
               }),
           },
         )
@@ -1155,7 +1181,8 @@ export async function POST(req: NextRequest) {
       const promoCodePartiallyApplied =
         promoCodeAppliedTrips > 0 &&
         promoCodeAppliedTrips < groupResult.candidates.length;
-      const promoCodeUnavailable = Boolean(promoCode) && !promoCodeApplied;
+      const promoCodeUnavailable =
+        Boolean(promoCode && hasPromoEligibleTrips) && !promoCodeApplied;
       const promoFailureMessage = groupResult.promoFailureMessage;
 
       if (isWaitingListTrip) {
@@ -1203,10 +1230,14 @@ export async function POST(req: NextRequest) {
           type: "request_created",
           title: isWaitingListTrip
             ? "Your shared-ride Request was received"
-            : "Your Request is ready for payment",
+            : requiresPayment
+              ? "Your Request is ready for payment"
+              : "Your private-ride Request is confirmed",
           body: isWaitingListTrip
             ? `Your ${tripIds.length}-day Request is waiting for review.`
-            : `Your ${tripIds.length}-day Request is ready for payment.`,
+            : requiresPayment
+              ? `Your ${tripIds.length}-day Request is ready for payment.`
+              : `Your ${tripIds.length}-day Request is confirmed at no charge.`,
           data: {
             requestId,
             bookingId: requestId,
@@ -1214,6 +1245,7 @@ export async function POST(req: NextRequest) {
             linkUrl: "/my-trips",
             amountEgp,
             waitlist: isWaitingListTrip,
+            requiresPayment,
           },
         });
       } catch (error) {
@@ -1240,7 +1272,7 @@ export async function POST(req: NextRequest) {
           status: groupResult.request.status,
           paymentStatus: groupResult.request.paymentStatus,
           waitlist: isWaitingListTrip,
-          requiresPayment: !isWaitingListTrip,
+          requiresPayment,
           promoCode,
           promoCodeApplied,
           promoCodeAppliedTrips,
@@ -1267,7 +1299,8 @@ export async function POST(req: NextRequest) {
     const promoCodePartiallyApplied =
       promoCodeAppliedTrips > 0 &&
       promoCodeAppliedTrips < batchResult.candidates.length;
-    const promoCodeUnavailable = Boolean(promoCode) && !promoCodeApplied;
+    const promoCodeUnavailable =
+      Boolean(promoCode && hasPromoEligibleTrips) && !promoCodeApplied;
     const promoFailureMessage = batchResult.promoFailureMessage;
     const tripIds = tripDocuments.map((trip) => String(trip._id));
     const representativeTripId = tripIds[0];
@@ -1305,10 +1338,14 @@ export async function POST(req: NextRequest) {
         type: "request_created",
         title: isWaitingListTrip
           ? "Shared-ride trips received"
-          : "Trips ready for payment",
+          : requiresPayment
+            ? "Trips ready for payment"
+            : "Private trips confirmed",
         body: isWaitingListTrip
           ? `Your ${tripIds.length} shared-ride ${tripIds.length === 1 ? "trip is" : "trips are"} waiting for review.`
-          : `Your ${tripIds.length} ${tripIds.length === 1 ? "trip is" : "trips are"} ready for payment.`,
+          : requiresPayment
+            ? `Your ${tripIds.length} ${tripIds.length === 1 ? "trip is" : "trips are"} ready for payment.`
+            : `Your ${tripIds.length} private ${tripIds.length === 1 ? "trip is" : "trips are"} confirmed at no charge.`,
         data: {
           batchId,
           tripIds,
@@ -1316,6 +1353,7 @@ export async function POST(req: NextRequest) {
           linkUrl: "/my-trips",
           amountEgp,
           waitlist: isWaitingListTrip,
+          requiresPayment,
         },
       });
     } catch (error) {
@@ -1328,10 +1366,17 @@ export async function POST(req: NextRequest) {
     return NextResponse.json(
       {
         ...batchResponse,
+        trips: tripDocuments.map((trip) => ({
+          id: String(trip._id),
+          date: trip.date,
+          priceEgp: trip.priceEgp,
+          status: trip.status,
+          paymentStatus: trip.paymentStatus,
+        })),
+        requiresPayment,
         ...(isWaitingListTrip
           ? {
               status: "waiting_list",
-              requiresPayment: false,
             }
           : {}),
         promoCode,
