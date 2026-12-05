@@ -2,9 +2,26 @@ import test from "node:test";
 import assert from "node:assert/strict";
 
 const {
+  areRidePassengersTerminal,
   getCompletableTripIds,
   getNoShowTripIds,
 } = await import("../src/lib/rideTripCompletion.ts");
+
+test("ride passengers are terminal only after everyone is dropped off, no-show, or cancelled", () => {
+  assert.equal(
+    areRidePassengersTerminal([
+      { status: "dropped_off" },
+      { status: "no_show" },
+      { status: "cancelled" },
+    ]),
+    true,
+  );
+  assert.equal(
+    areRidePassengersTerminal([{ status: "dropped_off" }, { status: "waiting" }]),
+    false,
+  );
+  assert.equal(areRidePassengersTerminal([]), false);
+});
 
 test("only active trips without cancelled or no-show ride passengers are completable", () => {
   const result = getCompletableTripIds(

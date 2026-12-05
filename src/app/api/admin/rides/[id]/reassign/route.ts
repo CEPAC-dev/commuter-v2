@@ -48,6 +48,12 @@ export async function PATCH(
       { status: 409 },
     );
   }
+  if (ride.status !== "matched" || ride.driverId) {
+    return NextResponse.json(
+      { error: "This ride is no longer available for assignment." },
+      { status: 409 },
+    );
+  }
 
   const driverUser = await User.findOne({ _id: driverId, role: "driver" })
     .select("_id")
@@ -73,14 +79,56 @@ export async function PATCH(
     );
   }
 
-  ride.driverId = driverId as unknown as typeof ride.driverId;
-  ride.assignedDriver = assignedDriver;
-  ride.offeredToDriverIds = [];
-  ride.needsManualAssignment = false;
-  if (ride.status === "matched") ride.status = "confirmed";
-  await ride.save();
+  const overlappingRide = await Ride.exists({
+    _id: { $ne: ride._id },
+    driverId,
+    date: ride.date,
+    status: { $in: ["matched", "confirmed", "active"] },
+    startTime: { $lt: ride.endTime },
+    endTime: { $gt: ride.startTime },
+  });
+  if (overlappingRide) {
+    return NextResponse.json(
+      { error: "This driver already has an overlapping ride." },
+      { status: 409 },
+    );
+  }
 
-  const tripIds = (ride.passengers as unknown as Array<{ tripId?: unknown }>)
+  const reassignedRide = await Ride.findOneAndUpdate(
+    {
+      _id: id,
+      status: "matched",
+      driverId: null,
+      $nor: [
+        {
+          _id: { $ne: id },
+          driverId,
+          date: ride.date,
+          status: { $in: ["matched", "confirmed", "active"] },
+          startTime: { $lt: ride.endTime },
+          endTime: { $gt: ride.startTime },
+        },
+      ],
+    },
+    {
+      $set: {
+        driverId,
+        assignedDriver,
+        offeredToDriverIds: [],
+        needsManualAssignment: false,
+        status: "confirmed",
+      },
+    },
+    { returnDocument: "after" },
+  );
+  if (!reassignedRide) {
+    return NextResponse.json(
+      { error: "This ride is no longer available for assignment." },
+      { status: 409 },
+    );
+  }
+
+  const tripIds = (reassignedRide.passengers as unknown as Array<{ tripId?: unknown }>)
     .map((passenger) => passenger.tripId)
     .filter(Boolean);
   await Trip.updateMany(

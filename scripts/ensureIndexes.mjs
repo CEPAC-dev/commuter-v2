@@ -1,6 +1,7 @@
-import { loadEnvConfig } from "@next/env";
+import nextEnv from "@next/env";
 import mongoose from "mongoose";
 
+const { loadEnvConfig } = nextEnv;
 loadEnvConfig(process.cwd());
 
 const TRIP_SHARE_ACTIVE_INDEX = {
@@ -92,6 +93,44 @@ const NO_SHOW_TRIP_NOTIFICATION_UNIQUE_INDEX = {
     name: "no_show_trip_notification_unique",
   },
 };
+const QUERY_PERFORMANCE_INDEXES = [
+  {
+    collection: "trips",
+    keys: { userId: 1, date: 1, cycleIndex: 1 },
+    options: { name: "trip_user_date_cycle_asc" },
+  },
+  {
+    collection: "trips",
+    keys: { driverId: 1, date: 1, cycleIndex: 1 },
+    options: { name: "trip_driver_date_cycle_asc" },
+  },
+  {
+    collection: "trips",
+    keys: { date: -1, pickupTime: -1 },
+    options: { name: "trip_admin_date_pickup_desc" },
+  },
+  {
+    collection: "trips",
+    keys: { requestId: 1, createdAt: 1, _id: 1 },
+    options: {
+      name: "trip_waiting_request_created_asc",
+      partialFilterExpression: { status: "waiting_list" },
+    },
+  },
+  {
+    collection: "requests",
+    keys: { createdAt: 1, _id: 1 },
+    options: {
+      name: "request_waiting_created_asc",
+      partialFilterExpression: { status: "waiting_list" },
+    },
+  },
+  {
+    collection: "rides",
+    keys: { date: -1, startTime: -1 },
+    options: { name: "ride_admin_date_start_desc" },
+  },
+];
 
 const production =
   (process.env.APP_ENV ?? process.env.NODE_ENV ?? "development").toLowerCase() ===
@@ -107,6 +146,7 @@ const dbName = production
   ? process.env.PROD_DB_NAME ?? process.env.DB_NAME
   : process.env.DB_NAME;
 const checkOnly = process.argv.includes("--check");
+const queryPerformanceOnly = process.argv.includes("--query-performance-only");
 
 try {
   await mongoose.connect(uri, dbName ? { dbName } : {});
@@ -120,7 +160,27 @@ try {
   const rideIncidents = database.collection("ride_incidents");
   const notifications = database.collection("notifications");
 
-  if (checkOnly) {
+  if (checkOnly && queryPerformanceOnly) {
+    let allReady = true;
+    for (const spec of QUERY_PERFORMANCE_INDEXES) {
+      const indexes = await database
+        .collection(spec.collection)
+        .listIndexes()
+        .toArray();
+      const ready = indexes.some(
+        (index) =>
+          index.name === spec.options.name &&
+          JSON.stringify(index.key) === JSON.stringify(spec.keys) &&
+          JSON.stringify(index.partialFilterExpression ?? null) ===
+            JSON.stringify(spec.options.partialFilterExpression ?? null),
+      );
+      console.log(
+        `${spec.collection}.${spec.options.name}: ${ready ? "ready" : "missing or mismatched"}`,
+      );
+      allReady &&= ready;
+    }
+    if (!allReady) process.exitCode = 1;
+  } else if (checkOnly) {
     const [duplicate] = await walletTransactions
       .aggregate([
         {
@@ -174,6 +234,21 @@ try {
         ? await database.collection(name).listIndexes().toArray()
         : [];
     };
+    const queryPerformanceIndexReady = [];
+    for (const spec of QUERY_PERFORMANCE_INDEXES) {
+      const indexes = await indexesFor(spec.collection);
+      const ready = indexes.some(
+        (index) =>
+          index.name === spec.options.name &&
+          JSON.stringify(index.key) === JSON.stringify(spec.keys) &&
+          JSON.stringify(index.partialFilterExpression ?? null) ===
+            JSON.stringify(spec.options.partialFilterExpression ?? null),
+      );
+      queryPerformanceIndexReady.push(ready);
+      console.log(
+        `${spec.collection}.${spec.options.name}: ${ready ? "ready" : "missing or mismatched"}`,
+      );
+    }
     const [messageIndexes, chatReportIndexes] = await Promise.all([
       indexesFor("messages"),
       indexesFor("chat_reports"),
@@ -277,9 +352,22 @@ try {
       !rideIncidentUniqueReady ||
       !rideIncidentNotificationUniqueReady ||
       !rideIncidentOutcomeNotificationUniqueReady ||
-      !noShowTripNotificationUniqueReady
+      !noShowTripNotificationUniqueReady ||
+      queryPerformanceIndexReady.some((ready) => !ready)
     ) process.exitCode = 1;
+  } else if (queryPerformanceOnly) {
+    for (const spec of QUERY_PERFORMANCE_INDEXES) {
+      await database
+        .collection(spec.collection)
+        .createIndex(spec.keys, spec.options);
+    }
+    console.log("Query performance indexes ensured.");
   } else {
+    for (const spec of QUERY_PERFORMANCE_INDEXES) {
+      await database
+        .collection(spec.collection)
+        .createIndex(spec.keys, spec.options);
+    }
     await database.collection("trip_spacing_locks").createIndex(
       { updatedAt: 1 },
       {

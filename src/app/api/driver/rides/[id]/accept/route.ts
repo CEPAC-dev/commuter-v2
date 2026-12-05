@@ -16,8 +16,53 @@ export async function POST(
   await connectDB();
 
   const assignedDriver = await buildAssignedDriver(session.userId);
+  const offer = await Ride.findOne({
+    _id: id,
+    driverId: null,
+    status: "matched",
+    offeredToDriverIds: session.userId,
+    rejectedByDriverIds: { $ne: session.userId },
+  }).lean();
+  if (!offer) {
+    return NextResponse.json(
+      { error: "This ride is no longer available." },
+      { status: 409 },
+    );
+  }
+
+  const overlappingRide = await Ride.exists({
+    _id: { $ne: offer._id },
+    driverId: session.userId,
+    date: offer.date,
+    status: { $in: ["matched", "confirmed", "active"] },
+    startTime: { $lt: offer.endTime },
+    endTime: { $gt: offer.startTime },
+  });
+  if (overlappingRide) {
+    return NextResponse.json(
+      { error: "You already have an overlapping ride." },
+      { status: 409 },
+    );
+  }
+
   const ride = await Ride.findOneAndUpdate(
-    { _id: id, driverId: null, status: "matched", offeredToDriverIds: session.userId, rejectedByDriverIds: { $ne: session.userId } },
+    {
+      _id: id,
+      driverId: null,
+      status: "matched",
+      offeredToDriverIds: session.userId,
+      rejectedByDriverIds: { $ne: session.userId },
+      $nor: [
+        {
+          _id: { $ne: id },
+          driverId: session.userId,
+          date: offer.date,
+          status: { $in: ["matched", "confirmed", "active"] },
+          startTime: { $lt: offer.endTime },
+          endTime: { $gt: offer.startTime },
+        },
+      ],
+    },
     { $set: { driverId: session.userId, assignedDriver, status: "confirmed", offeredToDriverIds: [] } },
     { returnDocument: "after" },
   );

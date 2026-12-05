@@ -21,8 +21,15 @@ export async function POST(
   if (!ride) return NextResponse.json({ error: "This ride offer is no longer available." }, { status: 409 });
 
   if (ride.offeredToDriverIds.length === 0) {
-    ride.needsManualAssignment = true;
-    await ride.save();
+    await Ride.updateOne(
+      {
+        _id: ride._id,
+        status: "matched",
+        driverId: null,
+        offeredToDriverIds: { $size: 0 },
+      },
+      { $set: { needsManualAssignment: true } },
+    );
   }
   const passengers = ride.passengers as unknown as Array<{
     tripId: string;

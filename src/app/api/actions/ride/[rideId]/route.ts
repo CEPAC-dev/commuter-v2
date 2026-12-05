@@ -16,6 +16,7 @@ import {
   shouldBlockRideActionForOpenIncident,
 } from "@/lib/rideActionGuards";
 import {
+  areRidePassengersTerminal,
   getCompletableTripIds,
   getNoShowTripIds,
 } from "@/lib/rideTripCompletion";
@@ -92,6 +93,29 @@ function pushRideLog(
   },
 ) {
   rideDoc.logs?.push({ ...entry, createdAt: new Date() });
+}
+
+function parseDriverLocation(value: unknown): RideRouteStop["point"] | null {
+  if (!value || typeof value !== "object") return null;
+  const location = value as Record<string, unknown>;
+  const { lat, lng } = location;
+  if (
+    typeof lat !== "number" ||
+    !Number.isFinite(lat) ||
+    lat < -90 ||
+    lat > 90 ||
+    typeof lng !== "number" ||
+    !Number.isFinite(lng) ||
+    lng < -180 ||
+    lng > 180
+  ) {
+    return null;
+  }
+  const address =
+    typeof location.address === "string" && location.address.trim()
+      ? location.address.trim().slice(0, 500)
+      : "Driver final location";
+  return { lat, lng, address };
 }
 
 function noShowTooEarlyResponse(
@@ -527,6 +551,14 @@ function getNextSharedRideAction(
 ) {
   const route = ride.route as RideRouteStop[];
 
+  if (ride.status === "completed") {
+    return {
+      type: "completed",
+      label: "Ride completed",
+      timestamp: new Date(),
+    };
+  }
+
   // Check if ride hasn't started yet
   if (!lastLog || lastLog.action === "matched") {
     return {
@@ -605,6 +637,14 @@ function getNextPrivateRideAction(
   lastLog?: RideLogLike,
 ) {
   const route = ride.route as RideRouteStop[];
+
+  if (ride.status === "completed") {
+    return {
+      type: "completed",
+      label: "Ride completed",
+      timestamp: new Date(),
+    };
+  }
 
   // Check if ride hasn't started yet
   if (!lastLog || lastLog.action === "matched") {
@@ -1051,7 +1091,9 @@ export async function POST(
     const startLocation =
       action === "start_ride" ? safeMetadata?.currentLocation ?? null : null;
     const endLocation =
-      action === "end_ride" ? safeMetadata?.currentLocation ?? null : null;
+      action === "end_ride"
+        ? parseDriverLocation(safeMetadata?.currentLocation)
+        : null;
     const rideLog =
       action === "start_ride"
         ? {
@@ -1313,6 +1355,8 @@ export async function POST(
           stationIndex: number;
           stationName: string;
         }> = [];
+        let rideCompleted = false;
+        const finalLocation = parseDriverLocation(safeMetadata?.currentLocation);
         if (currentRideDoc) {
           materializeSharedRidePassengers(currentRideDoc);
           const currentPassengers =
@@ -1594,6 +1638,25 @@ export async function POST(
             }
           }
 
+          rideCompleted = areRidePassengersTerminal(currentPassengers);
+          if (rideCompleted) {
+            currentRideDoc.status = "completed";
+            currentRideDoc.completedAt = new Date();
+            if (finalLocation) {
+              currentRideDoc.driverDestination = finalLocation;
+            }
+            pushRideLog(currentRideDoc, {
+              action: "ride_completed",
+              stationIndex,
+              stationName,
+              metadata: {
+                completionTrigger: "final_required_stop",
+                ...(finalLocation ? { currentLocation: finalLocation } : {}),
+              },
+            });
+            updatedPassengers = true;
+          }
+
           if (updatedPassengers) {
             const persisted = await Ride.updateOne(
               {
@@ -1605,6 +1668,15 @@ export async function POST(
                 $set: {
                   passengers: currentRideDoc.passengers,
                   logs: currentRideDoc.logs,
+                  ...(rideCompleted
+                    ? {
+                        status: "completed",
+                        completedAt: currentRideDoc.completedAt,
+                        ...(finalLocation
+                          ? { driverDestination: finalLocation }
+                          : {}),
+                      }
+                    : {}),
                 },
                 $inc: { __v: 1 },
               },
@@ -1671,15 +1743,78 @@ export async function POST(
             }
           }
 
-          remainingStations = getRemainingStations(currentRideDoc.toObject());
+          if (rideCompleted) {
+            const linkedTrips = await Trip.find({ rideId })
+              .select("_id userId status")
+              .lean<
+                {
+                  _id: Types.ObjectId;
+                  userId: Types.ObjectId;
+                  status: string;
+                }[]
+              >();
+            const noShowTripIds = getNoShowTripIds(
+              currentPassengers,
+              linkedTrips,
+            );
+            const markedNoShowTripIds: string[] = [];
+            for (const linkedTrip of linkedTrips) {
+              if (!noShowTripIds.includes(String(linkedTrip._id))) continue;
+              const markedTrip = await Trip.findOneAndUpdate(
+                {
+                  _id: linkedTrip._id,
+                  rideId,
+                  status: { $in: ["matched", "confirmed"] },
+                },
+                { $set: { status: "no_show", noShowAt: new Date() } },
+                { new: true },
+              )
+                .select("_id userId")
+                .lean<{ _id: Types.ObjectId; userId: Types.ObjectId } | null>();
+              if (!markedTrip) continue;
+              markedNoShowTripIds.push(String(markedTrip._id));
+              await Log.create({
+                tripId: markedTrip._id,
+                rideId,
+                userId: markedTrip.userId,
+                driverId,
+                status: "no_show",
+                previousStatus: linkedTrip.status,
+                action: "trip_no_show_marked",
+                description: "Trip marked as no-show at ride completion.",
+                actorType: "driver",
+                actorId: driverId,
+              });
+            }
+
+            const completedTripIds = [...tripsToComplete];
+            if (completedTripIds.length > 0) {
+              await rideActions.logRideCompleted(
+                rideId,
+                completedTripIds,
+                driverId,
+                safeMetadata,
+              );
+            }
+            await notifyPassengersOfNoShowTrips(markedNoShowTripIds);
+            remainingStations = [];
+          } else {
+            remainingStations = getRemainingStations(currentRideDoc.toObject());
+          }
         }
 
         result = {
           success: true,
-          message: `Arrived and confirmed passenger rides at ${stationName}`,
-          action: "station_arrived",
+          message: rideCompleted
+            ? "Final stop confirmed; ride completed"
+            : `Arrived and confirmed passenger rides at ${stationName}`,
+          action: rideCompleted ? "ride_completed" : "station_arrived",
+          rideCompleted,
+          ...(rideCompleted && finalLocation
+            ? { driverDestination: finalLocation }
+            : {}),
           seatAssignments: stationSeatAssignments,
-          nextAction: "boarding_alighting",
+          nextAction: rideCompleted ? "completed" : "boarding_alighting",
           remainingStations,
         };
         break;
