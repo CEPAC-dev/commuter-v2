@@ -128,6 +128,11 @@ function getStatusPill(locale: "en" | "ar") {
       bg: "#00C2A8",
       color: "#fff",
     },
+    pickup_in_progress: {
+      label: translate(locale, "status.pickup_in_progress"),
+      bg: "#00C2A8",
+      color: "#fff",
+    },
     confirmed: {
       label: translate(locale, "status.upcoming"),
       bg: "#E2E8F0",

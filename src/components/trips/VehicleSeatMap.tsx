@@ -56,7 +56,10 @@ interface Props {
   activeStationIndex?: number | null;
   rideStarted?: boolean;
   confirmedStationIndices?: number[];
-  stationSelections?: Record<string, Record<string, "arrived" | "no_show">>;
+  stationSelections?: Record<
+    string,
+    Record<string, "arrived" | "no_show" | "alighted">
+  >;
 }
 
 export function getVehicleChassisStyle(vType: string): {

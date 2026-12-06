@@ -303,7 +303,7 @@ export default async function TripDetailPage({
     !isDriver &&
     Boolean(trip.rideDetails) &&
     trip.rideType === "shared" &&
-    ["confirmed", "active", "completed"].includes(status) &&
+    ["confirmed", "pickup_in_progress", "active", "completed"].includes(status) &&
     assignedSeats.length > 0;
   const parentPaymentStatus = trip.parentPaymentStatus ?? paymentStatus;
   const displayStatus = getDisplayStatus({
@@ -338,7 +338,8 @@ export default async function TripDetailPage({
   const isOngoing =
     !rejectionDisplay.showReasonCard &&
     (displayStatus.key === "status.in_progress" ||
-      displayStatus.key === "status.matched");
+      displayStatus.key === "status.matched" ||
+      status === "pickup_in_progress");
   const distinctPassengers = (trip.passengers ?? []).filter(
     (p) => !p.sameAsMain && p.pickup && p.dropoff,
   );
@@ -736,7 +737,8 @@ export default async function TripDetailPage({
           <div className="trip-detail-primary">
             {/* Route map */}
             <div className="trip-detail-map-card">
-              {isDriver && status === "active" && (
+              {isDriver &&
+                (status === "active" || status === "pickup_in_progress") && (
                 <DriverLocationTracker
                   resourceType="trip"
                   resourceId={trip.id}
@@ -744,7 +746,7 @@ export default async function TripDetailPage({
                   initialLocale={locale}
                 />
               )}
-              {status === "active" ? (
+              {status === "active" || status === "pickup_in_progress" ? (
                 <TripLiveMap
                   key={trip.id}
                   tripId={trip.id}

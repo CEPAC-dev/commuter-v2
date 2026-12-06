@@ -129,7 +129,7 @@ export async function POST(req: NextRequest) {
       tx = await WalletTransaction.findOneAndUpdate(
         { _id: tx._id, userId: session.userId, type: "topup", status: "failed" },
         { $set: { status: "pending" } },
-        { new: true },
+        { returnDocument: "after" },
       ).select("+kashierSessionUrl +kashierSessionExpiresAt");
     }
     if (!tx || tx.status !== "pending") {

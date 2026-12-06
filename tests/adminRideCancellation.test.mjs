@@ -10,6 +10,11 @@ test("admin cancellation resets only unpicked Trips", () => {
   const plan = getAdminRideCancellationPlan([
     { id: "matched", status: "matched", pickupStatus: "waiting" },
     { id: "confirmed", status: "confirmed", pickupStatus: "waiting" },
+    {
+      id: "pickup-in-progress",
+      status: "pickup_in_progress",
+      pickupStatus: "waiting",
+    },
     { id: "active-waiting", status: "active", pickupStatus: "waiting" },
     { id: "boarding", status: "active", pickupStatus: "boarding" },
     { id: "on-board", status: "active", pickupStatus: "on_board" },
@@ -24,6 +29,7 @@ test("admin cancellation resets only unpicked Trips", () => {
   assert.deepEqual(plan.resetTripIds, [
     "matched",
     "confirmed",
+    "pickup-in-progress",
     "active-waiting",
   ]);
   assert.deepEqual(plan.preservedTripIds, [
@@ -56,7 +62,10 @@ test("plain admin cancellation returns preserved Trip IDs and retains notificati
     service,
     /status: "no_show"[\s\S]*?\$set: \{ rideId: null, seatNumbers: \[\] \}/,
   );
-  assert.match(service, /rideId: ride\._id,\s*status: \{ \$in: \["matched", "confirmed", "active"\] \}/);
+  assert.match(
+    service,
+    /rideId: ride\._id,\s*status: \{\s*\$in: \["matched", "confirmed", "pickup_in_progress", "active"\],?\s*\}/,
+  );
   assert.match(service, /notifyRideCancellationPassengers/);
   assert.match(service, /return \{ ride, preservedTripIds \}/);
   assert.match(route, /preservedTripIds: result\.preservedTripIds/);

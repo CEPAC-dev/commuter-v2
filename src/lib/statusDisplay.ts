@@ -92,8 +92,12 @@ export function getTripDetailViewState({
         status === "no_show" &&
         trip?.paymentStatus === "paid" &&
         !trip.noShowReviewRequestedAt,
-      getPickupPin: status === "confirmed" || status === "active",
-      viewLiveLocation: status === "active",
+      getPickupPin:
+        status === "confirmed" ||
+        status === "pickup_in_progress" ||
+        status === "active",
+      viewLiveLocation:
+        status === "pickup_in_progress" || status === "active",
       openChat: true,
       manageLiveShare: liveShareEligible || hasActiveLiveShare,
     },
@@ -199,6 +203,11 @@ export function getDisplayStatus({
         });
       case "confirmed":
         return result("status.confirmed", "info", {
+          ...refundOptions,
+          canCancel: cancellation.kind !== "blocked",
+        });
+      case "pickup_in_progress":
+        return result("status.pickup_in_progress", "info", {
           ...refundOptions,
           canCancel: cancellation.kind !== "blocked",
         });
@@ -323,6 +332,11 @@ export function getDisplayStatus({
       return result("status.matched", "info", { ...refundOptions, canCancel: true });
     case "confirmed":
       return result("status.confirmed", "info", { ...refundOptions, canCancel: true });
+    case "pickup_in_progress":
+      return result("status.pickup_in_progress", "info", {
+        ...refundOptions,
+        canCancel: true,
+      });
     case "active":
       return result("status.in_progress", "success", { ...refundOptions, canCancel: true });
     case "completed":

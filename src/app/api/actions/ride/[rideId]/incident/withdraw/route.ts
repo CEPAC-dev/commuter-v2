@@ -128,7 +128,7 @@ export async function POST(_request: Request, { params }: RouteContext) {
             needsFollowUpTripIds: [],
           },
         },
-        { new: true, session: dbSession },
+        { returnDocument: "after", session: dbSession },
       )
         .lean<IncidentRecord | null>();
       if (!currentIncident) throw new WithdrawConflictError();

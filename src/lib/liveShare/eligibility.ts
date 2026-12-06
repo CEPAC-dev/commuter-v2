@@ -7,6 +7,7 @@ export interface ShareTripState {
 
 export interface ShareRideState {
   status?: string | null;
+  driverId?: unknown;
   updatedAt?: Date | string | null;
 }
 
@@ -27,7 +28,7 @@ export function canShare(
 ): boolean {
   return (
     String(trip.userId) === ownerId &&
-    Boolean(trip.driverId) &&
+    Boolean(trip.driverId || ride?.driverId) &&
     (SHAREABLE_STATUSES.has(trip.status ?? "") ||
       SHAREABLE_STATUSES.has(ride?.status ?? ""))
   );

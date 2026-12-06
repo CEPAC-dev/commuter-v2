@@ -185,7 +185,7 @@ async function createPrivateRideOffer(
             },
           },
         },
-        { new: true, session: dbSession },
+        { returnDocument: "after", session: dbSession },
       ).lean();
 
       if (!offeredTrip) throw new Error(PRIVATE_RIDE_OFFER_CONFLICT);
@@ -352,7 +352,7 @@ export async function PATCH(
         reviewResult.trip = await Trip.findOneAndUpdate(
           buildWaitingListTripTransitionFilter(tripId),
           reviewUpdate,
-          { new: true, session: dbSession },
+          { returnDocument: "after", session: dbSession },
         ).lean<ReviewedTrip | null>();
         if (!reviewResult.trip) throw new Error(WAITING_LIST_TRIP_CONFLICT);
         if (parsed.value.action === "reject") {
@@ -491,7 +491,7 @@ export async function PATCH(
           "request",
           parsed.value.reason,
         ),
-        { new: true, session: dbSession },
+        { returnDocument: "after", session: dbSession },
       ).lean<ReviewedRequest | null>();
 
       if (!reviewResult.request) throw new Error(WAITING_LIST_CONFLICT);

@@ -149,7 +149,7 @@ export async function PATCH(
                 tripIds: remainingTrips.map((item) => item._id),
               },
             },
-            { new: true, session: dbSession },
+            { returnDocument: "after", session: dbSession },
           ).lean();
           if (!updatedParent) throw new Error(PRIVATE_RIDE_OFFER_CONFLICT);
 
@@ -184,7 +184,7 @@ export async function PATCH(
                 reviewedAt: now,
               },
             },
-            { new: true, session: dbSession },
+            { returnDocument: "after", session: dbSession },
           ).lean();
           if (!approvedParent) throw new Error(PRIVATE_RIDE_OFFER_CONFLICT);
           tripStatus = "pending_payment";
@@ -210,7 +210,7 @@ export async function PATCH(
               promoDiscountAmountEgp: 1,
             },
           },
-          { new: true, session: dbSession },
+          { returnDocument: "after", session: dbSession },
         ).lean();
 
         if (!updatedTrip) throw new Error(PRIVATE_RIDE_OFFER_CONFLICT);
@@ -245,7 +245,7 @@ export async function PATCH(
             "privateRideOffer.respondedAt": now,
           },
         },
-        { new: true, session: dbSession },
+        { returnDocument: "after", session: dbSession },
       ).lean();
       if (!cancelledTrip) throw new Error(PRIVATE_RIDE_OFFER_CONFLICT);
 
@@ -266,7 +266,7 @@ export async function PATCH(
               ...(remainingTrips.length === 0 ? { status: "cancelled" } : {}),
             },
           },
-          { new: true, session: dbSession },
+          { returnDocument: "after", session: dbSession },
         ).lean();
         if (!updatedParent) throw new Error(PRIVATE_RIDE_OFFER_CONFLICT);
       }

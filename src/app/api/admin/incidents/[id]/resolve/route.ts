@@ -367,7 +367,7 @@ export async function POST(request: Request, { params }: RouteContext) {
             needsFollowUpTripIds,
           },
         },
-        { new: true, session: dbSession },
+        { returnDocument: "after", session: dbSession },
       );
       if (!updatedIncident) throw decisionError("already_resolved");
 

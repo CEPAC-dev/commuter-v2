@@ -14,6 +14,7 @@ export const HOLDING_TRIP_STATUSES = [
   "submitted",
   "matched",
   "confirmed",
+  "pickup_in_progress",
   "active",
 ] as const;
 

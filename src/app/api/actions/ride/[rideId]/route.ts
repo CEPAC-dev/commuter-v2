@@ -205,7 +205,7 @@ function pickupPinAttemptFilter(trip: PickupPinTrip, rideId: string) {
   const filter: Record<string, unknown> = {
     _id: trip._id,
     rideId,
-    status: { $in: ["confirmed", "active"] },
+    status: { $in: ["confirmed", "pickup_in_progress", "active"] },
     pinLockedUntil: trip.pinLockedUntil ?? null,
   };
   const conditions: Record<string, unknown>[] = [];
@@ -273,7 +273,7 @@ async function recordPickupPinFailure(
       pickupPinAttemptFilter(trip, rideId),
       update,
       {
-      new: true,
+      returnDocument: "after",
       },
     )
       .select("userId status pinVersion pinFailedAttempts pinLockedUntil")
@@ -316,7 +316,7 @@ async function resetPickupPinAttempts(
       $set: { pinFailedAttempts: 0 },
       $unset: { pinLockedUntil: 1 },
     },
-    { new: true },
+    { returnDocument: "after" },
   )
     .select("_id")
     .lean();
@@ -985,7 +985,7 @@ export async function POST(
       const targetTrip = await Trip.findOne({
         _id: targetId,
         rideId: ride._id,
-        status: { $in: ["confirmed", "active"] },
+        status: { $in: ["confirmed", "pickup_in_progress", "active"] },
       })
         .select("userId status pinVersion pinFailedAttempts pinLockedUntil")
         .lean<PickupPinTrip | null>();
@@ -1145,7 +1145,7 @@ export async function POST(
         ...versionFilter,
       },
       rideUpdate,
-      { new: true },
+      { returnDocument: "after" },
     ).lean();
 
     if (!claimedRide) {
@@ -1202,9 +1202,6 @@ export async function POST(
 
     switch (action) {
       case "start_ride":
-        // Log ride start for all trips
-        await rideActions.logRideStarted(rideId, tripIds, driverId, safeMetadata);
-
         const originLoc = startLocation;
         const rideDoc = await Ride.findById(rideId);
         if (rideDoc) {
@@ -1214,11 +1211,25 @@ export async function POST(
             rideDoc.driverOrigin = originLoc;
           }
           for (const passenger of rideDoc.passengers ?? []) {
+            if (
+            !["cancelled", "no_show", "dropped_off", "completed"].includes(
+              getPassengerStatus(passenger),
+            )
+            ) {
             passenger.status = "waiting";
+            }
             passenger.seatNumbers = [];
           }
           await rideDoc.save();
         }
+        await Trip.updateMany(
+          {
+            rideId,
+            status: { $in: ["matched", "confirmed"] },
+          },
+          { $set: { status: "pickup_in_progress" } },
+        );
+        await rideActions.logRideStarted(rideId, tripIds, driverId, safeMetadata);
 
         result = {
           success: true,
@@ -1372,7 +1383,9 @@ export async function POST(
             ? metadata.confirmations.filter(
                 (entry: { tripId?: unknown; status?: string }) =>
                   Boolean(entry?.tripId) &&
-                  (entry.status === "arrived" || entry.status === "no_show"),
+                  (entry.status === "arrived" ||
+                    entry.status === "no_show" ||
+                    entry.status === "alighted"),
               )
             : [];
           const confirmationMap = new Map<string, string>();
@@ -1381,6 +1394,34 @@ export async function POST(
             if (tripId) {
               confirmationMap.set(tripId, entry.status);
             }
+          }
+          const alightingPassengers = currentPassengers.filter(
+            (passenger) =>
+              ["on_board", "picked_up"].includes(
+                getPassengerStatus(passenger),
+              ) &&
+              (stationMatchesPassenger(
+                passenger,
+                stationIndex,
+                stationName,
+                "dropoff",
+              ) ||
+                isLastStation),
+          );
+          if (
+            alightingPassengers.some(
+              (passenger) =>
+                confirmationMap.get(String(passenger.tripId)) !== "alighted",
+            )
+          ) {
+            return NextResponse.json(
+              {
+                success: false,
+                errorCode: "ALIGHTING_CONFIRMATION_REQUIRED",
+                error: "Confirm each passenger has alighted before confirming this stop.",
+              },
+              { status: 400 },
+            );
           }
           for (const [confirmedTripId, confirmationStatus] of confirmationMap) {
             if (confirmationStatus !== "no_show") continue;
@@ -1445,7 +1486,8 @@ export async function POST(
                       stationIndex,
                       stationName,
                       "dropoff",
-                    ) || isLastStation),
+                    ) || isLastStation) &&
+            confirmationMap.get(String(passenger.tripId)) === "alighted",
             )
             .map((passenger) => String(passenger.tripId));
           const seatPlan = planBoardingSeatAssignments({
@@ -1543,7 +1585,7 @@ export async function POST(
                 newStatus: "no_show",
               });
             } else if (confirmationStatus === "arrived") {
-              passenger.status = "boarding";
+              passenger.status = "picked_up";
               const seats = stationSeatAssignments[passengerTripId];
               if (!seats || seats.length !== (passenger.numberOfPassengers ?? 1)) {
                 return NextResponse.json(
@@ -1559,13 +1601,13 @@ export async function POST(
               updatedPassengers = true;
               tripsToActivate.add(passengerTripId);
               pushRideLog(currentRideDoc, {
-                action: "boarding",
+                action: "picked_up",
                 tripId: passenger.tripId,
                 userId: passenger.userId,
                 stationIndex,
                 stationName,
                 previousStatus: "waiting",
-                newStatus: "boarding",
+                newStatus: "picked_up",
                 metadata: { seats },
               });
             }
@@ -1582,6 +1624,7 @@ export async function POST(
 
             if (
               (isDropoff || isLastStation) &&
+              confirmationMap.get(String(passenger.tripId)) === "alighted" &&
               (passenger.status === "on_board" ||
                 passenger.status === "picked_up")
             ) {
@@ -1618,6 +1661,7 @@ export async function POST(
             if (
               userId &&
               droppedOffUserIds.has(userId) &&
+              confirmationMap.get(String(passenger.tripId)) === "alighted" &&
               ["on_board", "picked_up", "boarding"].includes(
                 passenger.status ?? "",
               )
@@ -1764,10 +1808,12 @@ export async function POST(
                 {
                   _id: linkedTrip._id,
                   rideId,
-                  status: { $in: ["matched", "confirmed"] },
+                  status: {
+                    $in: ["matched", "confirmed", "pickup_in_progress"],
+                  },
                 },
                 { $set: { status: "no_show", noShowAt: new Date() } },
-                { new: true },
+                { returnDocument: "after" },
               )
                 .select("_id userId")
                 .lean<{ _id: Types.ObjectId; userId: Types.ObjectId } | null>();
@@ -2040,10 +2086,12 @@ export async function POST(
             {
               _id: trip._id,
               rideId,
-              status: { $in: ["matched", "confirmed"] },
+              status: {
+                $in: ["matched", "confirmed", "pickup_in_progress"],
+              },
             },
             { $set: { status: "no_show", noShowAt } },
-            { new: true },
+            { returnDocument: "after" },
           )
             .select("_id userId")
             .lean<{ _id: Types.ObjectId; userId: Types.ObjectId } | null>();
@@ -2073,7 +2121,7 @@ export async function POST(
           const completedTrip = await Trip.findOneAndUpdate(
             { _id: trip._id, rideId, status: "active" },
             { $set: { status: "completed" } },
-            { new: true },
+            { returnDocument: "after" },
           )
             .select("_id userId")
             .lean<{ _id: Types.ObjectId; userId: Types.ObjectId } | null>();

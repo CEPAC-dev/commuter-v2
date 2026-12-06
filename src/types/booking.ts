@@ -34,6 +34,7 @@ export const TRIP_STATUSES = [
   "matched",
   "nomatch",
   "confirmed",
+  "pickup_in_progress",
   "active",
   "completed",
   "no_show",
