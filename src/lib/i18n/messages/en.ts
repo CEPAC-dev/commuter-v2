@@ -550,6 +550,14 @@ export const en = {
     "That pickup PIN is incorrect. Check the code and try again.",
   "pickup_pin.locked":
     "PIN verification is locked for 10 minutes after too many incorrect attempts.",
+  "pickup_pin.config_error":
+    "Pickup verification is temporarily unavailable. Please contact support.",
+  "pickup_pin.retry":
+    "The trip changed during PIN verification. Refresh the ride and try again.",
+  "pickup_pin.station_mismatch":
+    "This passenger is not scheduled to board at this stop. Refresh the ride and try again.",
+  "pickup_pin.trip_unavailable":
+    "This trip is no longer available for pickup verification. Refresh the ride and try again.",
   "pickup_pin.network_error":
     "Network error while verifying the pickup PIN. Please try again.",
   "my_trips.no_trips_filters": "No trips match these filters.",
