@@ -727,6 +727,7 @@ export async function POST(
   request: NextRequest,
   context: { params: Promise<{ rideId: string }> },
 ) {
+  let actionForLogging = "unknown";
   try {
     const session = await getSession();
     if (!session) {
@@ -768,6 +769,8 @@ export async function POST(
       alightingCount,
       metadata = {},
     } = body;
+    actionForLogging =
+      typeof action === "string" ? action.slice(0, 80) : "unknown";
     const safeMetadata = sanitizePickupPinFields(metadata) as Record<
       string,
       unknown
@@ -2250,10 +2253,21 @@ export async function POST(
         { status: 500 },
       );
     }
-    console.error(
-      "[POST /api/actions/ride/:rideId]",
-      error instanceof Error ? error.name : "UnknownError",
-    );
+    let validationPaths: string[] | undefined;
+    if (
+      error instanceof Error &&
+      error.name === "ValidationError" &&
+      "errors" in error &&
+      typeof error.errors === "object" &&
+      error.errors !== null
+    ) {
+      validationPaths = Object.keys(error.errors);
+    }
+    console.error("[POST /api/actions/ride/:rideId]", {
+      action: actionForLogging,
+      errorName: error instanceof Error ? error.name : "UnknownError",
+      ...(validationPaths ? { validationPaths } : {}),
+    });
     return NextResponse.json(
       {
         success: false,
