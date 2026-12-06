@@ -10,6 +10,7 @@ interface DriverLocationTrackerProps {
   resourceId: string;
   active: boolean;
   compact?: boolean;
+  startOnMount?: boolean;
   initialLocale?: Locale;
   onLocation?: (
     location: {
@@ -53,6 +54,7 @@ export default function DriverLocationTracker({
   resourceId,
   active,
   compact = false,
+  startOnMount = false,
   initialLocale,
   onLocation,
 }: DriverLocationTrackerProps) {
@@ -68,6 +70,7 @@ export default function DriverLocationTracker({
   const lastSentAtRef = useRef(0);
   const lastLocationRef = useRef<{ lat: number; lng: number } | null>(null);
   const lastResponseAtRef = useRef(0);
+  const autoStartAttemptedRef = useRef(false);
 
   const endpoint =
     resourceType === "ride"
@@ -258,6 +261,12 @@ export default function DriverLocationTracker({
   }, [active, handleLocationError, sendPosition, t]);
 
   useEffect(() => {
+    if (!active || !startOnMount || autoStartAttemptedRef.current) return;
+    autoStartAttemptedRef.current = true;
+    startTracking();
+  }, [active, startOnMount, startTracking]);
+
+  useEffect(() => {
     if (!active) return;
     return () => {
       clearWatch();
@@ -291,7 +300,7 @@ export default function DriverLocationTracker({
         }}
         style={{
           position: "absolute",
-          top: 12,
+          bottom: 12,
           left: 12,
           zIndex: 1_000,
           display: "grid",
@@ -329,7 +338,7 @@ export default function DriverLocationTracker({
           role="alert"
           style={{
             position: "absolute",
-            top: 64,
+            bottom: 64,
             left: 12,
             zIndex: 1_000,
             maxWidth: 240,

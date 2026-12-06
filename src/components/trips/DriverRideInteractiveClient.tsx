@@ -112,6 +112,7 @@ export default function DriverRideInteractiveClient({
   const [rideStarted, setRideStarted] = useState(
     ride.status === "active" || ride.status === "completed",
   );
+  const [startLocationSharing, setStartLocationSharing] = useState(false);
   const [isCompleted, setIsCompleted] = useState(ride.status === "completed");
   const [confirmedStationIndices, setConfirmedStationIndices] = useState<
     number[]
@@ -452,33 +453,45 @@ export default function DriverRideInteractiveClient({
   const handleStartRide = async () => {
     setLoadingAction("start");
     setRideActionError(null);
-    let loc: GeoPoint | null = null;
+    let loc: GeoPoint;
     try {
-      if (typeof window !== "undefined" && "geolocation" in navigator) {
-        loc = await new Promise<GeoPoint | null>((resolve) => {
-          navigator.geolocation.getCurrentPosition(
-            async (pos) => {
-              const lat = pos.coords.latitude;
-              const lng = pos.coords.longitude;
-              const address = await fetchLocationName(
-                lat,
-                lng,
-                "Driver Origin",
-              );
-              resolve({ lat, lng, address });
-            },
-            () =>
-              resolve({
-                lat: 30.0444,
-                lng: 31.2357,
-                address: "Cairo Driver Origin",
-              }),
-            { timeout: 6000 },
-          );
-        });
+      if (typeof window === "undefined" || !("geolocation" in navigator)) {
+        throw new Error(t("driver.live_location.unavailable"));
       }
-    } catch {
-      loc = { lat: 30.0444, lng: 31.2357, address: "Cairo Driver Origin" };
+      loc = await new Promise<GeoPoint>((resolve, reject) => {
+        navigator.geolocation.getCurrentPosition(
+          async (position) => {
+            const lat = position.coords.latitude;
+            const lng = position.coords.longitude;
+            const address = await fetchLocationName(
+              lat,
+              lng,
+              "Driver Origin",
+            );
+            resolve({ lat, lng, address });
+          },
+          (locationError) => {
+            reject(
+              new Error(
+                locationError.code === locationError.PERMISSION_DENIED
+                  ? t("driver.live_location.permission_error")
+                  : locationError.code === locationError.POSITION_UNAVAILABLE
+                    ? t("driver.live_location.unavailable")
+                    : t("driver.live_location.timeout"),
+              ),
+            );
+          },
+          { enableHighAccuracy: true, maximumAge: 0, timeout: 15_000 },
+        );
+      });
+    } catch (locationError) {
+      setRideActionError(
+        locationError instanceof Error
+          ? locationError.message
+          : t("driver.live_location.unavailable"),
+      );
+      setLoadingAction(null);
+      return;
     }
 
     try {
@@ -493,7 +506,11 @@ export default function DriverRideInteractiveClient({
       if (!response.ok) {
         const errorData = await response.json().catch(() => null);
         throw new Error(
-          errorData?.errorCode || errorData?.error || t("ride.start_error"),
+          errorData?.errorCode === "DRIVER_LOCATION_REQUIRED"
+            ? t("driver.live_location.required_to_start")
+            : errorData?.errorCode ||
+                errorData?.error ||
+                t("ride.start_error"),
         );
       }
     } catch (err) {
@@ -510,7 +527,8 @@ export default function DriverRideInteractiveClient({
       return;
     }
 
-    if (loc) setDriverOrigin(loc);
+    setDriverOrigin(loc);
+    setStartLocationSharing(true);
     setRideStarted(true);
     setIsCompleted(false);
     setRide((prevRide) => ({
@@ -1149,6 +1167,7 @@ export default function DriverRideInteractiveClient({
                     resourceId={ride.id}
                     active
                     compact
+                    startOnMount={startLocationSharing}
                     initialLocale={locale}
                     onLocation={setDriverLocation}
                   />

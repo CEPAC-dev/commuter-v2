@@ -225,6 +225,8 @@ export const ar: Record<MessageKey, string> = {
   "driver.live_location.paused": "مشاركة الموقع متوقفة.",
   "driver.live_location.start": "ابدأ مشاركة الموقع",
   "driver.live_location.stop": "أوقف مشاركة الموقع",
+  "driver.live_location.required_to_start":
+    "يلزم تحديد موقعك الحالي لبدء الرحلة. اسمح بالوصول إلى الموقع ثم حاول مرة أخرى.",
   "driver.live_location.unavailable": "هذا المتصفح لا يستطيع الوصول إلى موقعك.",
   "driver.live_location.permission_error":
     "تم رفض إذن الموقع. اسمح بالوصول من إعدادات المتصفح ثم حاول مرة أخرى.",

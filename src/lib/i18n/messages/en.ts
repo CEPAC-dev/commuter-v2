@@ -229,6 +229,8 @@ export const en = {
   "driver.live_location.paused": "Location sharing is off.",
   "driver.live_location.start": "Start location sharing",
   "driver.live_location.stop": "Stop location sharing",
+  "driver.live_location.required_to_start":
+    "A current location is required to start the ride. Allow location access and try again.",
   "driver.live_location.unavailable": "This browser cannot access your location.",
   "driver.live_location.permission_error":
     "Location permission was denied. Allow access in your browser settings and try again.",
