@@ -3,10 +3,10 @@
 import { useState } from "react";
 import { ArrowLeft, ArrowRight, Check, Loader2, MapPin, Route, X } from "lucide-react";
 import { useClientLocale } from "@/lib/locale.client";
-import { formatDate, formatDistanceKm, formatEgp, formatTime } from "@/lib/i18n";
+import { formatDate, formatDistanceKm, formatTime } from "@/lib/i18n";
 
 type Stop = { point?: { address?: string; lat?: number; lng?: number }; boardingNumber?: number; alightingNumber?: number };
-type RideOffer = { _id: string; date: string; startTime: string; endTime: string; totalCost: number; route?: Stop[]; passengers?: { numberOfPassengers?: number }[] };
+type RideOffer = { _id: string; date: string; startTime: string; endTime: string; route?: Stop[]; passengers?: { numberOfPassengers?: number }[] };
 
 function routeDistanceKm(route: Stop[] | undefined): number | null {
   if (!route || route.length < 2) return null;
@@ -68,7 +68,7 @@ export default function RideOfferCard({
 
   return (
     <article dir={dir} className="flex h-full flex-col rounded-2xl border border-[#d9eee9] bg-white p-5 text-start shadow-[0_10px_30px_rgba(11,30,61,0.08)] lg:p-6">
-      <div className="mb-5 flex items-start justify-between gap-4"><div><p className="text-xs font-extrabold uppercase tracking-[0.14em] text-[#00a990]">{t("ride_requests.new_ride")}</p><h3 className="mt-1 font-bold text-[#0B1E3D]">{formatDate(locale, ride.date)} · {formatTime(locale, ride.startTime)}</h3></div><span className="shrink-0 rounded-full bg-[#e2f8f4] px-3 py-1 text-sm font-extrabold text-[#008c7b]">{formatEgp(locale, ride.totalCost)}</span></div>
+      <div className="mb-5"><p className="text-xs font-extrabold uppercase tracking-[0.14em] text-[#00a990]">{t("ride_requests.new_ride")}</p><h3 className="mt-1 font-bold text-[#0B1E3D]">{formatDate(locale, ride.date)} · {formatTime(locale, ride.startTime)}</h3></div>
       <div className="grid gap-3 text-sm font-semibold text-[#0B1E3D]"><div className="flex min-w-0 items-center gap-3"><MapPin className="shrink-0 text-[#00c2a8]" size={18} /><span className="truncate">{first}</span></div><div className="flex min-w-0 items-center gap-3 lg:ps-[30px]">{dir === "rtl" ? <ArrowLeft className="shrink-0 text-[#93a0ad]" size={16} /> : <ArrowRight className="shrink-0 text-[#93a0ad]" size={16} />}<span className="truncate">{last}</span></div></div>
       <div className="mt-5 grid grid-cols-2 gap-3 border-t border-[#edf1f4] pt-5 text-center text-xs text-[#5A6A7A] sm:grid-cols-4"><span><strong className="block text-sm text-[#0B1E3D]">{stops}</strong>{t("ride_requests.stops")}</span><span><strong className="block text-sm text-[#0B1E3D]">{formatTime(locale, ride.endTime)}</strong>{t("ride_requests.end_time")}</span><span><strong className="block text-sm text-[#0B1E3D]">{passengers || "—"}</strong>{t("ride_requests.passengers")}</span><span><strong className="flex items-center justify-center gap-1 text-sm text-[#0B1E3D]"><Route size={15} />{distanceKm === null ? "—" : formatDistanceKm(locale, distanceKm)}</strong>{t("ride_requests.total_distance")}</span></div>
       {message && <p className="mt-4 rounded-lg bg-[#ffebee] px-3 py-2 text-sm text-[#c0392b]">{message}</p>}

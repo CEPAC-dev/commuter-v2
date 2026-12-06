@@ -1954,16 +1954,6 @@ export default async function MyTripsPage({
                                           {rideTypeLabel(locale, ride.rideType)}
                                         </span>
                                       </div>
-                                      <span
-                                        style={{
-                                          fontWeight: 800,
-                                          fontSize: 16,
-                                          color: "#00C2A8",
-                                          fontVariantNumeric: "tabular-nums",
-                                        }}
-                                      >
-                                        {formatEgp(locale, ride.totalCost)}
-                                      </span>
                                     </div>
 
                                     <div
@@ -2130,11 +2120,6 @@ export default async function MyTripsPage({
                                                   1
                                                   ? "my_trips.passenger_singular_short"
                                                   : "my_trips.passenger_plural_short",
-                                              )}{" "}
-                                              ·{" "}
-                                              {formatEgp(
-                                                locale,
-                                                passenger.tripCost,
                                               )}
                                             </span>
                                           </div>
@@ -2538,45 +2523,53 @@ export default async function MyTripsPage({
                                       )}
                                     </span>
                                   </div>
-                                  <span
-                                    style={{
-                                      fontWeight: 800,
-                                      fontSize: 16,
-                                      color: "#00C2A8",
-                                      fontVariantNumeric: "tabular-nums",
-                                    }}
-                                  >
-                                    {formatEgp(locale, trip.priceEgp)}
-                                  </span>
+                                  {!isDriver && (
+                                    <span
+                                      style={{
+                                        fontWeight: 800,
+                                        fontSize: 16,
+                                        color: "#00C2A8",
+                                        fontVariantNumeric: "tabular-nums",
+                                      }}
+                                    >
+                                      {formatEgp(locale, trip.priceEgp)}
+                                    </span>
+                                  )}
                                 </div>
 
-                                <div
-                                  style={{
-                                    display: "flex",
-                                    justifyContent: "space-between",
-                                    gap: 8,
-                                    marginBottom: 12,
-                                    fontSize: 12,
-                                    color: "#5A6A7A",
-                                  }}
-                                >
-                                  <span>
-                                    {translate(locale, "my_trips.trip_fare")}
-                                  </span>
-                                  <span
+                                {!isDriver && (
+                                  <div
                                     style={{
-                                      fontWeight: 700,
-                                      color: "#0B1E3D",
-                                      fontVariantNumeric: "tabular-nums",
+                                      display: "flex",
+                                      justifyContent: "space-between",
+                                      gap: 8,
+                                      marginBottom: 12,
+                                      fontSize: 12,
+                                      color: "#5A6A7A",
                                     }}
                                   >
-                                    {translate(
-                                      locale,
-                                      "my_trips.request_total",
-                                    )}
-                                    : {formatEgp(locale, trip.bookingAmountEgp)}
-                                  </span>
-                                </div>
+                                    <span>
+                                      {translate(locale, "my_trips.trip_fare")}
+                                    </span>
+                                    <span
+                                      style={{
+                                        fontWeight: 700,
+                                        color: "#0B1E3D",
+                                        fontVariantNumeric: "tabular-nums",
+                                      }}
+                                    >
+                                      {translate(
+                                        locale,
+                                        "my_trips.request_total",
+                                      )}
+                                      :{" "}
+                                      {formatEgp(
+                                        locale,
+                                        trip.bookingAmountEgp,
+                                      )}
+                                    </span>
+                                  </div>
+                                )}
 
                                 <div
                                   style={{

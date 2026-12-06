@@ -12,7 +12,6 @@ type RideOffer = {
   date: string;
   startTime: string;
   endTime: string;
-  totalCost: number;
   route?: {
     point?: { address?: string; lat?: number; lng?: number };
     boardingNumber?: number;
