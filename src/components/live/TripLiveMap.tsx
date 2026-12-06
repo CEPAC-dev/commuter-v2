@@ -2,6 +2,7 @@
 
 import Ably from "ably";
 import { useEffect, useMemo, useRef, useState } from "react";
+import DriverLocationTracker from "@/components/live/DriverLocationTracker";
 import RouteMap from "@/components/shared/RouteMapOsmLoader";
 import { useClientLocale } from "@/lib/i18n/client";
 import { calculateTripProgress } from "@/lib/liveLocation/progress";
@@ -16,6 +17,7 @@ interface TripLiveMapProps {
   stops?: LatLng[];
   stations?: LatLng[];
   routeCoordinates?: LatLng[] | null;
+  isDriver?: boolean;
 }
 
 const EMPTY_POINTS: LatLng[] = [];
@@ -48,6 +50,7 @@ export default function TripLiveMap({
   stops = EMPTY_POINTS,
   stations = EMPTY_POINTS,
   routeCoordinates,
+  isDriver = false,
 }: TripLiveMapProps) {
   const { t } = useClientLocale();
   const [location, setLocation] = useState<DriverLocationUpdate | null>(null);
@@ -266,15 +269,27 @@ export default function TripLiveMap({
 
   return (
     <div style={{ display: "grid", gap: 10 }}>
-      <RouteMap
-        pickup={pickup}
-        dropoff={dropoff}
-        stops={stops}
-        routeCoordinates={effectiveRoute ?? undefined}
-        driverLocation={driverMarker}
-        height={280}
-        interactive
-      />
+      <div style={{ position: "relative" }}>
+        <RouteMap
+          pickup={pickup}
+          dropoff={dropoff}
+          stops={stops}
+          routeCoordinates={effectiveRoute ?? undefined}
+          driverLocation={driverMarker}
+          showRecenterControl
+          recenterLabel={t("map.recenter")}
+          height={280}
+          interactive
+        />
+        {isDriver && (
+          <DriverLocationTracker
+            resourceType="trip"
+            resourceId={tripId}
+            active
+            compact
+          />
+        )}
+      </div>
       <div
         aria-live="polite"
         style={{

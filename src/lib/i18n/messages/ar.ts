@@ -675,6 +675,7 @@ export const ar: Record<MessageKey, string> = {
   "map.route_preview": "معاينة المسار",
   "map.route_breakdown": "تفاصيل المسار",
   "map.hover_for_details": "مرّر المؤشر لعرض التفاصيل",
+  "map.recenter": "إعادة توسيط الخريطة",
   "rate_trip.button": "قيّم الرحلة",
   "rate_trip.rated": "تم التقييم",
   "rate_trip.title": "قيّم رحلتك",
