@@ -446,6 +446,7 @@ export async function fetchDirections(
   origin: string,
   dest: string,
   waypoints?: string,
+  options: { signal?: AbortSignal } = {},
 ): Promise<DirectionsResult[]> {
   const coordinates = [origin, ...(waypoints ? waypoints.split("|") : []), dest]
     .map((point) => point.trim())
@@ -468,7 +469,10 @@ export async function fetchDirections(
   url.searchParams.set("geometries", "geojson");
   url.searchParams.set("steps", "false");
 
-  const res = await fetch(url, { next: { revalidate: 60 } });
+  const res = await fetch(url, {
+    next: { revalidate: 60 },
+    ...options,
+  });
   if (!res.ok) return [];
 
   const data = (await res.json()) as {

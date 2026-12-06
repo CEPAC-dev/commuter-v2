@@ -9,6 +9,14 @@ import { logLiveShareFailure } from "@/lib/liveShare/errors";
 import { Ride } from "@/models/Ride";
 import { Trip } from "@/models/Trip";
 import { DriverLocation } from "@/models/DriverLocation";
+import { createNotification } from "@/lib/notifications/createNotification";
+import { fetchDirections } from "@/app/api/directions/route";
+import { normalizeSharedRidePassengers } from "@/lib/services/sharedRideManifest";
+import {
+  getNextPickupGroup,
+  isPickupEtaWithinNotificationWindow,
+  type PickupEtaPassenger,
+} from "@/lib/liveLocation/pickupEta";
 import {
   publishTripDriverLocation,
   publishTripDriverLocationStopped,
@@ -16,6 +24,125 @@ import {
 import { saveDriverLocation, type DriverLocationSubject } from "./store";
 
 type ResourceType = "ride" | "trip";
+type PickupEtaRide = Record<string, unknown> & { _id: Types.ObjectId };
+
+const PICKUP_ETA_CHECK_INTERVAL_MS = 60_000;
+
+async function getRoadEtaMinutes(
+  origin: { lat: number; lng: number },
+  destination: { lat: number; lng: number },
+) {
+  const route = await fetchDirections(
+    `${origin.lat},${origin.lng}`,
+    `${destination.lat},${destination.lng}`,
+    undefined,
+    { signal: AbortSignal.timeout(5_000) },
+  );
+  const etaMinutes = route[0]?.duration_minutes;
+  return typeof etaMinutes === "number" && Number.isFinite(etaMinutes)
+    ? etaMinutes
+    : null;
+}
+
+async function maybeNotifyUpcomingPickup(
+  ride: PickupEtaRide,
+  driverId: string,
+  location: { lat: number; lng: number },
+  now: Date,
+) {
+  const rideId = String(ride._id);
+  const claimedCheck = await DriverLocation.updateOne(
+    {
+      subjectType: "ride",
+      subjectId: ride._id,
+      driverId: new Types.ObjectId(driverId),
+      $or: [
+        { pickupEtaCheckedAt: { $exists: false } },
+        { pickupEtaCheckedAt: null },
+        {
+          pickupEtaCheckedAt: {
+            $lte: new Date(now.getTime() - PICKUP_ETA_CHECK_INTERVAL_MS),
+          },
+        },
+      ],
+    },
+    { $set: { pickupEtaCheckedAt: now } },
+  );
+  if (claimedCheck.modifiedCount !== 1) return;
+
+  const passengers = normalizeSharedRidePassengers(
+    ride as Record<string, unknown>,
+  ) as PickupEtaPassenger[];
+  const upcomingPickup = getNextPickupGroup(
+    (Array.isArray(ride.route) ? ride.route : []) as Array<{
+      point?: { lat?: unknown; lng?: unknown } | null;
+    }>,
+    passengers,
+  );
+  if (!upcomingPickup) return;
+
+  const etaMinutes = await getRoadEtaMinutes(location, upcomingPickup.point);
+  if (
+    etaMinutes === null ||
+    !isPickupEtaWithinNotificationWindow(etaMinutes)
+  ) {
+    return;
+  }
+
+  for (const passenger of upcomingPickup.passengers) {
+    if (!Types.ObjectId.isValid(passenger.tripId)) continue;
+    const tripId = new Types.ObjectId(passenger.tripId);
+    const notifiedTrip = await Trip.findOneAndUpdate(
+      {
+        _id: tripId,
+        rideId: ride._id,
+        driverId: new Types.ObjectId(driverId),
+        status: { $in: ["pickup_in_progress", "confirmed"] },
+        pickupEtaNotifiedRideId: { $ne: ride._id },
+      },
+      {
+        $set: {
+          pickupEtaNotifiedRideId: ride._id,
+          pickupEtaNotifiedAt: now,
+        },
+      },
+      { returnDocument: "after" },
+    )
+      .select("_id userId")
+      .lean<{ _id: Types.ObjectId; userId: Types.ObjectId } | null>();
+    if (!notifiedTrip) continue;
+
+    const notification = await createNotification({
+      userId: String(notifiedTrip.userId),
+      type: "pickup_eta_15m",
+      title: "Driver approaching your pickup",
+      body: `The driver is estimated to reach your pickup in about ${etaMinutes} minutes. Follow their live location.`,
+      titleAr: "السائق يقترب من نقطة الالتقاط",
+      bodyAr: `من المتوقع وصول السائق إلى نقطة الالتقاط خلال ${etaMinutes} دقيقة تقريبًا. تابع موقعه المباشر.`,
+      data: {
+        tripId: String(notifiedTrip._id),
+        rideId,
+        etaMinutes,
+        linkUrl: `/my-trips/${notifiedTrip._id}`,
+      },
+    });
+
+    if (!notification) {
+      await Trip.updateOne(
+        {
+          _id: notifiedTrip._id,
+          pickupEtaNotifiedRideId: ride._id,
+        },
+        {
+          $unset: {
+            pickupEtaNotifiedRideId: 1,
+            pickupEtaNotifiedAt: 1,
+          },
+        },
+      );
+    }
+  }
+}
 
 function jsonError(error: string, status: number) {
   return NextResponse.json({ error }, { status });
@@ -58,6 +185,7 @@ export async function ingestDriverLocation(
     let subjectType: DriverLocationSubject;
     let subjectId: string;
     let tripIds: string[];
+    let pickupEtaRide: PickupEtaRide | null = null;
 
     if (resourceType === "ride") {
       const ride = await Ride.findOne({
@@ -65,16 +193,17 @@ export async function ingestDriverLocation(
         driverId: session.userId,
         status: "active",
       })
-        .select("_id")
-        .lean();
+        .select("_id rideType route passengers")
+        .lean<PickupEtaRide | null>();
       if (!ride) return jsonError("Active ride not found.", 404);
 
+      pickupEtaRide = ride;
       subjectType = "ride";
       subjectId = String(ride._id);
       const trips = await Trip.find({
         rideId: ride._id,
         driverId: session.userId,
-        status: "active",
+        status: { $in: ["pickup_in_progress", "active"] },
       })
         .select("_id")
         .lean();
@@ -83,7 +212,7 @@ export async function ingestDriverLocation(
       const trip = await Trip.findOne({
         _id: resourceId,
         driverId: session.userId,
-        status: "active",
+        status: { $in: ["pickup_in_progress", "active"] },
       })
         .select("_id rideId")
         .lean<{ _id: unknown; rideId?: unknown | null }>();
@@ -95,16 +224,17 @@ export async function ingestDriverLocation(
           driverId: session.userId,
           status: "active",
         })
-          .select("_id")
-          .lean();
+          .select("_id rideType route passengers")
+          .lean<PickupEtaRide | null>();
         if (!ride) return jsonError("Active ride not found.", 409);
 
+        pickupEtaRide = ride;
         subjectType = "ride";
         subjectId = String(ride._id);
         const trips = await Trip.find({
           rideId: ride._id,
           driverId: session.userId,
-          status: "active",
+          status: { $in: ["pickup_in_progress", "active"] },
         })
           .select("_id")
           .lean();
@@ -149,6 +279,19 @@ export async function ingestDriverLocation(
     } catch (error) {
       realtimeAvailable = false;
       logLiveShareFailure("[driver location realtime publish]", error);
+    }
+
+    if (pickupEtaRide) {
+      try {
+        await maybeNotifyUpcomingPickup(
+          pickupEtaRide,
+          session.userId,
+          location,
+          now,
+        );
+      } catch (error) {
+        console.error("[driver pickup ETA notification]", error);
+      }
     }
 
     return NextResponse.json({
@@ -199,7 +342,7 @@ export async function stopDriverLocation(
       const trips = await Trip.find({
         rideId: ride._id,
         driverId: session.userId,
-        status: "active",
+        status: { $in: ["pickup_in_progress", "active"] },
       })
         .select("_id")
         .lean();
@@ -208,7 +351,7 @@ export async function stopDriverLocation(
       const trip = await Trip.findOne({
         _id: resourceId,
         driverId: session.userId,
-        status: "active",
+        status: { $in: ["pickup_in_progress", "active"] },
       })
         .select("_id rideId")
         .lean<{ _id: unknown; rideId?: unknown | null }>();
@@ -227,7 +370,7 @@ export async function stopDriverLocation(
         const trips = await Trip.find({
           rideId: ride._id,
           driverId: session.userId,
-          status: "active",
+          status: { $in: ["pickup_in_progress", "active"] },
         })
           .select("_id")
           .lean();
