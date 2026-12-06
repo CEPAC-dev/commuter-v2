@@ -1089,7 +1089,9 @@ export async function POST(
     }
 
     const startLocation =
-      action === "start_ride" ? safeMetadata?.currentLocation ?? null : null;
+      action === "start_ride"
+        ? parseDriverLocation(safeMetadata?.currentLocation)
+        : null;
     const endLocation =
       action === "end_ride"
         ? parseDriverLocation(safeMetadata?.currentLocation)
@@ -1202,6 +1204,16 @@ export async function POST(
 
     switch (action) {
       case "start_ride":
+        if (!startLocation) {
+          return NextResponse.json(
+            {
+              success: false,
+              errorCode: "DRIVER_LOCATION_REQUIRED",
+              error: "A current driver location is required to start the ride.",
+            },
+            { status: 400 },
+          );
+        }
         const originLoc = startLocation;
         const rideDoc = await Ride.findById(rideId);
         if (rideDoc) {
