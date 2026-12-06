@@ -1,4 +1,5 @@
 import { Schema, model, models, Types, type InferSchemaType } from "mongoose";
+import { TRIP_STATUSES } from "@/types/booking";
 
 export const PointSchema = new Schema(
   {
@@ -254,23 +255,7 @@ const TripSchema = new Schema(
       type: String,
       required: true,
       default: "pending_payment",
-      enum: [
-        "pending_payment",
-        "waiting_list",
-        "private_ride_offered",
-        "approved",
-        "rejected",
-        "submitted",
-        "matched",
-        "nomatch",
-        "confirmed",
-        "active",
-        "completed",
-        "no_show",
-        "refunded",
-        "cancelled",
-        "time_out",
-      ],
+      enum: TRIP_STATUSES,
     },
     cancelledBy: {
       type: String,

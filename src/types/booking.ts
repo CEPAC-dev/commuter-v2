@@ -24,22 +24,25 @@ export type BookingStatus =
   | "cancelled"
   | "time_out";
 
-export type TripStatus =
-  | "pending_payment"
-  | "waiting_list"
-  | "private_ride_offered"
-  | "approved"
-  | "rejected"
-  | "submitted"
-  | "matched"
-  | "nomatch"
-  | "confirmed"
-  | "active"
-  | "completed"
-  | "no_show"
-  | "refunded"
-  | "cancelled"
-  | "time_out";
+export const TRIP_STATUSES = [
+  "pending_payment",
+  "waiting_list",
+  "private_ride_offered",
+  "approved",
+  "rejected",
+  "submitted",
+  "matched",
+  "nomatch",
+  "confirmed",
+  "active",
+  "completed",
+  "no_show",
+  "refunded",
+  "cancelled",
+  "time_out",
+] as const;
+
+export type TripStatus = (typeof TRIP_STATUSES)[number];
 
 // ── API / view-model row shapes ───────────────────────────────────────────────
 

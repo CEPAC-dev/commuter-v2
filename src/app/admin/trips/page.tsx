@@ -13,6 +13,8 @@ import {
   ShieldAlert,
   ChevronLeft,
   ChevronRight,
+  ArrowUp,
+  ArrowDown,
 } from "lucide-react";
 import AdminDateRangeCalendar from "@/components/admin/AdminDateRangeCalendar";
 import AdminTripMap, {
@@ -21,6 +23,7 @@ import AdminTripMap, {
 import { AdminPageHeader } from "@/components/admin/layout";
 import { isSharedVehicle } from "@/lib/geo/stations";
 import { useClientLocale } from "@/lib/locale.client";
+import { TRIP_STATUSES, type TripStatus } from "@/types/booking";
 
 interface DriverOption {
   _id: string;
@@ -143,7 +146,78 @@ type PendingDelete = {
   label: string;
 };
 
-type SearchMode = "tripNumber" | "userNumber";
+type SearchMode = "tripNumber" | "userNumber" | "username" | "status";
+type TripSortColumn = "tripNumber" | "date" | "user" | "createdAt";
+type SortDirection = "asc" | "desc";
+
+interface TripSort {
+  column: TripSortColumn;
+  direction: SortDirection;
+}
+
+function SortableHeader({
+  label,
+  column,
+  sort,
+  onSort,
+}: {
+  label: string;
+  column: TripSortColumn;
+  sort: TripSort;
+  onSort: (column: TripSortColumn, direction: SortDirection) => void;
+}) {
+  const activeColumn = sort.column === column;
+
+  return (
+    <th
+      aria-sort={
+        activeColumn
+          ? sort.direction === "asc"
+            ? "ascending"
+            : "descending"
+          : "none"
+      }
+    >
+      <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+        <span>{label}</span>
+        <span style={{ display: "inline-flex", gap: 2 }}>
+          {(["asc", "desc"] as const).map((direction) => {
+            const Icon = direction === "asc" ? ArrowUp : ArrowDown;
+            const isActive =
+              activeColumn && sort.direction === direction;
+
+            return (
+              <button
+                key={direction}
+                type="button"
+                aria-label={`Sort ${label} ${direction === "asc" ? "ascending" : "descending"}`}
+                aria-pressed={isActive}
+                title={`Sort ${label} ${direction === "asc" ? "ascending" : "descending"}`}
+                onClick={() => onSort(column, direction)}
+                style={{
+                  display: "inline-flex",
+                  alignItems: "center",
+                  justifyContent: "center",
+                  minWidth: 28,
+                  minHeight: 28,
+                  padding: 3,
+                  border: 0,
+                  borderRadius: 6,
+                  background: isActive ? "var(--color-secondary-tint)" : "transparent",
+                  color: isActive ? "var(--teal)" : "var(--slate)",
+                  opacity: isActive ? 1 : 0.55,
+                  cursor: "pointer",
+                }}
+              >
+                <Icon size={14} aria-hidden="true" />
+              </button>
+            );
+          })}
+        </span>
+      </div>
+    </th>
+  );
+}
 
 const SEARCH_MODES: {
   value: SearchMode;
@@ -152,6 +226,8 @@ const SEARCH_MODES: {
 }[] = [
   { value: "tripNumber", label: "Trip number", placeholder: "e.g. 1245" },
   { value: "userNumber", label: "User number", placeholder: "e.g. 87" },
+  { value: "username", label: "Username", placeholder: "e.g. Ahmed" },
+  { value: "status", label: "Status", placeholder: "" },
 ];
 
 const PAGE_SIZE = 20;
@@ -213,6 +289,13 @@ function getStatusStyle(status: string) {
       bg: "var(--color-primary-tint)",
       color: "var(--color-muted)",
     }
+  );
+}
+
+function getTripStatusLabel(status: TripStatus) {
+  return (
+    STATUS_STYLES[status]?.label ??
+    status.replace(/_/g, " ").replace(/\b\w/g, (letter) => letter.toUpperCase())
   );
 }
 
@@ -349,10 +432,16 @@ export default function AdminTripsPage() {
 
   const [searchInput, setSearchInput] = useState("");
   const [searchMode, setSearchMode] = useState<SearchMode>("tripNumber");
+  const [statusFilter, setStatusFilter] = useState<TripStatus | "">("");
+  const [sort, setSort] = useState<TripSort>({
+    column: "date",
+    direction: "desc",
+  });
   const [range, setRange] = useState({ dateFrom: "", dateTo: "" });
   const [filters, setFilters] = useState({
     q: "",
     searchBy: "tripNumber" as SearchMode,
+    status: "" as TripStatus | "",
     dateFrom: "",
     dateTo: "",
   });
@@ -391,17 +480,39 @@ export default function AdminTripsPage() {
   useEffect(() => {
     let active = true;
     const params = new URLSearchParams(window.location.search);
-    const query = params.get("q") ?? params.get("tripNumber") ?? "";
+    const rawMode = params.get("searchBy");
     const mode: SearchMode =
-      params.get("searchBy") === "userNumber" ? "userNumber" : "tripNumber";
+      SEARCH_MODES.find((option) => option.value === rawMode)?.value ??
+      (TRIP_STATUSES.some((status) => status === params.get("status"))
+        ? "status"
+        : "tripNumber");
+    const query =
+      mode === "status"
+        ? ""
+        : (params.get("q") ?? params.get("tripNumber") ?? "");
+    const requestedStatus = params.get("status");
+    const status =
+      TRIP_STATUSES.find((candidate) => candidate === requestedStatus) ?? "";
+    const requestedSortColumn = params.get("sortBy");
+    const sortColumn: TripSortColumn =
+      requestedSortColumn === "tripNumber" ||
+      requestedSortColumn === "date" ||
+      requestedSortColumn === "user" ||
+      requestedSortColumn === "createdAt"
+        ? requestedSortColumn
+        : "date";
+    const sortDirection: SortDirection =
+      params.get("sortDirection") === "asc" ? "asc" : "desc";
     const dateFrom = params.get("dateFrom") ?? "";
     const dateTo = params.get("dateTo") ?? "";
     queueMicrotask(() => {
       if (!active) return;
       setSearchInput(query);
       setSearchMode(mode);
+      setStatusFilter(status);
+      setSort({ column: sortColumn, direction: sortDirection });
       setRange({ dateFrom, dateTo });
-      setFilters({ q: query, searchBy: mode, dateFrom, dateTo });
+      setFilters({ q: query, searchBy: mode, status, dateFrom, dateTo });
       setInitialQueryReady(true);
     });
     return () => {
@@ -418,8 +529,12 @@ export default function AdminTripsPage() {
         const params = new URLSearchParams({
           page: String(page),
           limit: String(PAGE_SIZE),
+          sortBy: sort.column,
+          sortDirection: sort.direction,
         });
-        if (filters.q) {
+        if (filters.searchBy === "status" && filters.status) {
+          params.set("status", filters.status);
+        } else if (filters.q) {
           params.set("q", filters.q);
           params.set("searchBy", filters.searchBy);
         }
@@ -456,7 +571,7 @@ export default function AdminTripsPage() {
     return () => {
       active = false;
     };
-  }, [initialQueryReady, page, filters, reloadKey]);
+  }, [initialQueryReady, page, filters, sort, reloadKey]);
 
   const visibleIds = useMemo(() => trips.map((t) => t._id), [trips]);
   const allVisibleSelected =
@@ -483,8 +598,9 @@ export default function AdminTripsPage() {
     setSelectedIds([]);
     setNotice(null);
     setFilters({
-      q: searchInput.trim(),
+      q: searchMode === "status" ? "" : searchInput.trim(),
       searchBy: searchMode,
+      status: searchMode === "status" ? statusFilter : "",
       dateFrom: nextRange.dateFrom,
       dateTo: nextRange.dateTo,
     });
@@ -505,31 +621,60 @@ export default function AdminTripsPage() {
       ...current,
       q: value.trim(),
       searchBy: searchMode,
+      status: "",
     }));
   }
 
   function updateSearchMode(mode: SearchMode) {
     setSearchMode(mode);
+    const switchingFromStatus = searchMode === "status";
+    if (mode === "status" || switchingFromStatus) setSearchInput("");
+    setStatusFilter("");
     setLoading(true);
     setPage(1);
     setSelectedIds([]);
     setNotice(null);
     setFilters((current) => ({
       ...current,
-      q: searchInput.trim(),
+      q: mode === "status" || switchingFromStatus ? "" : searchInput.trim(),
       searchBy: mode,
+      status: "",
     }));
+  }
+
+  function updateStatusFilter(status: TripStatus | "") {
+    setStatusFilter(status);
+    setLoading(true);
+    setPage(1);
+    setSelectedIds([]);
+    setNotice(null);
+    setFilters((current) => ({ ...current, q: "", status }));
+  }
+
+  function updateSort(column: TripSortColumn, direction: SortDirection) {
+    setSort({ column, direction });
+    setLoading(true);
+    setPage(1);
+    setSelectedIds([]);
+    setNotice(null);
   }
 
   function resetFilters() {
     setLoading(true);
     setSearchInput("");
     setSearchMode("tripNumber");
+    setStatusFilter("");
     setRange({ dateFrom: "", dateTo: "" });
     setPage(1);
     setSelectedIds([]);
     setNotice(null);
-    setFilters({ q: "", searchBy: "tripNumber", dateFrom: "", dateTo: "" });
+    setFilters({
+      q: "",
+      searchBy: "tripNumber",
+      status: "",
+      dateFrom: "",
+      dateTo: "",
+    });
   }
 
   function goToPage(next: number) {
@@ -1231,17 +1376,42 @@ export default function AdminTripsPage() {
               ))}
             </select>
           </label>
-          <label className="filter-field" style={{ flex: "1 1 280px" }}>
-            <span>Search value</span>
-            <input
-              value={searchInput}
-              onChange={(e) => updateSearchInput(e.target.value)}
-              inputMode="numeric"
-              placeholder={
-                SEARCH_MODES.find((m) => m.value === searchMode)?.placeholder
-              }
-            />
-          </label>
+          {searchMode !== "status" ? (
+            <label className="filter-field" style={{ flex: "1 1 280px" }}>
+              <span>Search value</span>
+              <input
+                value={searchInput}
+                onChange={(e) => updateSearchInput(e.target.value)}
+                maxLength={100}
+                inputMode={
+                  searchMode === "tripNumber" || searchMode === "userNumber"
+                    ? "numeric"
+                    : undefined
+                }
+                placeholder={
+                  SEARCH_MODES.find((m) => m.value === searchMode)?.placeholder
+                }
+              />
+            </label>
+          ) : null}
+          {searchMode === "status" ? (
+            <label className="filter-field">
+              <span>Trip status</span>
+              <select
+                value={statusFilter}
+                onChange={(e) =>
+                  updateStatusFilter(e.target.value as TripStatus | "")
+                }
+              >
+                <option value="">All statuses</option>
+                {TRIP_STATUSES.map((status) => (
+                  <option key={status} value={status}>
+                    {getTripStatusLabel(status)}
+                  </option>
+                ))}
+              </select>
+            </label>
+          ) : null}
           <div className="filter-field" style={{ minWidth: 0 }}>
             <span>Trip date</span>
             <AdminDateRangeCalendar
@@ -1319,12 +1489,32 @@ export default function AdminTripsPage() {
                       disabled={loading || trips.length === 0}
                     />
                   </th>
-                  <th>Trip #</th>
-                  <th>Trip date</th>
-                  <th>User</th>
+                  <SortableHeader
+                    label="Trip #"
+                    column="tripNumber"
+                    sort={sort}
+                    onSort={updateSort}
+                  />
+                  <SortableHeader
+                    label="Trip date"
+                    column="date"
+                    sort={sort}
+                    onSort={updateSort}
+                  />
+                  <SortableHeader
+                    label="User"
+                    column="user"
+                    sort={sort}
+                    onSort={updateSort}
+                  />
                   <th>Origin</th>
                   <th>Destination</th>
-                  <th>Created</th>
+                  <SortableHeader
+                    label="Created"
+                    column="createdAt"
+                    sort={sort}
+                    onSort={updateSort}
+                  />
                   <th>Pickup time</th>
                   <th>Dropoff time</th>
                   <th>Status</th>
