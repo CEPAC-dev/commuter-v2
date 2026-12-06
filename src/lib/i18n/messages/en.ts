@@ -696,6 +696,7 @@ export const en = {
   "map.route_preview": "Route preview",
   "map.route_breakdown": "Route breakdown",
   "map.hover_for_details": "Hover for details",
+  "map.recenter": "Recenter map",
   "rate_trip.button": "Rate trip",
   "rate_trip.rated": "Rated",
   "rate_trip.title": "Rate your trip",

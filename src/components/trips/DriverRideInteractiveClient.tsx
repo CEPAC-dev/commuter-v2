@@ -826,9 +826,9 @@ export default function DriverRideInteractiveClient({
                   ? t("pickup_pin.required")
                   : errorCode === "ALIGHTING_CONFIRMATION_REQUIRED"
                     ? t("driver.alighting_required")
-                  : err instanceof TypeError
-                    ? t("pickup_pin.network_error")
-                    : t("ride.confirm_station_error", { stationIndex }),
+                    : err instanceof TypeError
+                      ? t("pickup_pin.network_error")
+                      : t("ride.confirm_station_error", { stationIndex }),
       );
     } finally {
       setLoadingAction(null);
@@ -1350,9 +1350,7 @@ export default function DriverRideInteractiveClient({
                 {steps.map((step, index) => {
                   const isLast = index === steps.length - 1;
                   const badgeBg =
-                    step.type === "origin"
-                      ? "#00C2A8"
-                      : "#5A6A7A";
+                    step.type === "origin" ? "#00C2A8" : "#5A6A7A";
 
                   const isActiveStation =
                     activeStationIndex === step.stationIndex;
@@ -1993,7 +1991,9 @@ export default function DriverRideInteractiveClient({
                                       ) : isAlightingPassenger ? (
                                         <button
                                           type="button"
-                                          aria-pressed={selectedStatus === "alighted"}
+                                          aria-pressed={
+                                            selectedStatus === "alighted"
+                                          }
                                           onClick={() =>
                                             setStationSelections((prev) => ({
                                               ...prev,
@@ -2173,13 +2173,11 @@ export default function DriverRideInteractiveClient({
                               {t("driver.confirmed_station")}
                             </div>
                           )}
-                        mj
                       </div>
                     </div>
                   );
                 })}
               </div>
-
             </div>
           </div>
 

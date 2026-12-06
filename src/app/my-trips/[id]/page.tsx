@@ -31,7 +31,6 @@ import VehicleSeatMap from "@/components/trips/VehicleSeatMap";
 import MatchedTripCountdown from "@/components/trips/MatchedTripCountdown";
 import LiveShareControl from "@/components/trips/LiveShareControl";
 import PickupPinCard from "@/components/trips/PickupPinCard";
-import DriverLocationTracker from "@/components/live/DriverLocationTracker";
 import TripLiveMap from "@/components/live/TripLiveMap";
 import { getOrCreateWallet } from "@/lib/wallet/wallet";
 import { getDisplayStatus, getRejectionDisplay } from "@/lib/statusDisplay.ts";
@@ -737,19 +736,11 @@ export default async function TripDetailPage({
           <div className="trip-detail-primary">
             {/* Route map */}
             <div className="trip-detail-map-card">
-              {isDriver &&
-                (status === "active" || status === "pickup_in_progress") && (
-                <DriverLocationTracker
-                  resourceType="trip"
-                  resourceId={trip.id}
-                  active
-                  initialLocale={locale}
-                />
-              )}
               {status === "active" || status === "pickup_in_progress" ? (
                 <TripLiveMap
                   key={trip.id}
                   tripId={trip.id}
+                  isDriver={isDriver}
                   pickup={
                     isDriver && trip.rideType === "shared"
                       ? (trip.pickupStation ?? trip.pickup)

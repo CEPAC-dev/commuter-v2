@@ -1,6 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
+import { MapPin } from "lucide-react";
 import { useClientLocale } from "@/lib/i18n/client";
 import type { Locale } from "@/lib/i18n/config";
 
@@ -8,6 +9,7 @@ interface DriverLocationTrackerProps {
   resourceType: "ride" | "trip";
   resourceId: string;
   active: boolean;
+  compact?: boolean;
   initialLocale?: Locale;
   onLocation?: (
     location: {
@@ -50,11 +52,13 @@ export default function DriverLocationTracker({
   resourceType,
   resourceId,
   active,
+  compact = false,
   initialLocale,
   onLocation,
 }: DriverLocationTrackerProps) {
   const { t } = useClientLocale(initialLocale);
   const [state, setState] = useState<TrackerState>("idle");
+  const [sharingActive, setSharingActive] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const watchIdRef = useRef<number | null>(null);
   const heartbeatTimerRef = useRef<number | null>(null);
@@ -69,7 +73,7 @@ export default function DriverLocationTracker({
     resourceType === "ride"
       ? `/api/driver/rides/${encodeURIComponent(resourceId)}/location`
       : `/api/driver/trips/${encodeURIComponent(resourceId)}/location`;
-  const isSharing = state === "sharing";
+  const isSharing = sharingActive;
 
   const clearWatch = useCallback(() => {
     sharingRequestedRef.current = false;
@@ -142,6 +146,7 @@ export default function DriverLocationTracker({
           if (!sharingRequestedRef.current) return;
           if (response.status === 404 || response.status === 409) {
             clearWatch();
+            setSharingActive(false);
             setError(t("driver.live_location.trip_ended"));
             setState("error");
             return;
@@ -181,7 +186,10 @@ export default function DriverLocationTracker({
 
   const handleLocationError = useCallback(
     (locationError: GeolocationPositionError, stopWatching: boolean) => {
-      if (stopWatching) clearWatch();
+      if (stopWatching) {
+        clearWatch();
+        setSharingActive(false);
+      }
       const message =
         locationError.code === locationError.PERMISSION_DENIED
           ? t("driver.live_location.permission_error")
@@ -196,6 +204,7 @@ export default function DriverLocationTracker({
 
   const stopSharing = useCallback(async () => {
     clearWatch();
+    setSharingActive(false);
     setState("idle");
     try {
       await requestCompleteRef.current;
@@ -224,11 +233,13 @@ export default function DriverLocationTracker({
     }
     if (watchIdRef.current !== null) {
       setError(null);
+      setSharingActive(true);
       setState("sharing");
       return;
     }
 
     setError(null);
+    setSharingActive(true);
     setState("sharing");
     sharingRequestedRef.current = true;
     watchIdRef.current = navigator.geolocation.watchPosition(
@@ -257,6 +268,88 @@ export default function DriverLocationTracker({
 
   if (!active) return null;
 
+  if (compact) {
+    return (
+      <>
+      <button
+        type="button"
+        aria-label={t(
+          isSharing ? "driver.live_location.stop" : "driver.live_location.start",
+        )}
+        aria-pressed={isSharing}
+        title={
+          error ??
+          t(
+            isSharing
+              ? "driver.live_location.sharing"
+              : "driver.live_location.paused",
+          )
+        }
+        onClick={() => {
+          if (isSharing) void stopSharing();
+          else startTracking();
+        }}
+        style={{
+          position: "absolute",
+          top: 12,
+          left: 12,
+          zIndex: 1_000,
+          display: "grid",
+          placeItems: "center",
+          width: 44,
+          height: 44,
+          padding: 0,
+          border: isSharing ? "1px solid #00806E" : "1px solid #D9E2EC",
+          borderRadius: 12,
+          background: isSharing ? "#00C2A8" : "#fff",
+          color: isSharing ? "#0B1E3D" : "#526262",
+          boxShadow: "0 2px 8px rgba(11,30,61,.16)",
+          cursor: "pointer",
+        }}
+      >
+        <MapPin size={20} aria-hidden="true" />
+        {isSharing && (
+          <span
+            aria-hidden="true"
+            style={{
+              position: "absolute",
+              top: 7,
+              right: 7,
+              width: 8,
+              height: 8,
+              borderRadius: "50%",
+              background: "#0B1E3D",
+              boxShadow: "0 0 0 2px #fff",
+            }}
+          />
+        )}
+      </button>
+      {error && (
+        <span
+          role="alert"
+          style={{
+            position: "absolute",
+            top: 64,
+            left: 12,
+            zIndex: 1_000,
+            maxWidth: 240,
+            padding: "7px 10px",
+            border: "1px solid #F3C6C6",
+            borderRadius: 8,
+            background: "#fff",
+            color: "#9B1C1C",
+            boxShadow: "0 2px 8px rgba(11,30,61,.12)",
+            fontSize: 12,
+            lineHeight: 1.4,
+          }}
+        >
+          {error}
+        </span>
+      )}
+      </>
+    );
+  }
+
   return (
     <section
       aria-live="polite"
@@ -277,10 +370,10 @@ export default function DriverLocationTracker({
         {t("driver.live_location.privacy")}
       </p>
       <p style={{ margin: 0, color: "#526262", fontSize: 12 }}>
-        {isSharing
-          ? t("driver.live_location.sharing")
-          : state === "error"
-            ? error
+        {state === "error"
+          ? error
+          : isSharing
+            ? t("driver.live_location.sharing")
             : t("driver.live_location.paused")}
       </p>
       <button

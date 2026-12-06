@@ -20,6 +20,8 @@ interface Props {
   stops?: LatLng[];
   stations?: LatLng[];
   routeCoordinates?: LatLng[];
+  showRecenterControl?: boolean;
+  recenterLabel?: string;
   driverLocation?: LatLng & {
     heading?: number | null;
     stale?: boolean;
@@ -84,20 +86,36 @@ export default function RouteMapOsm({
   stops,
   stations,
   routeCoordinates,
+  showRecenterControl = false,
+  recenterLabel = "Recenter map",
   driverLocation,
 }: Props) {
   const [map, setMap] = useState<L.Map | null>(null);
   const [path, setPath] = useState<LatLng[] | null>(null);
   const driverMarkerRef = useRef<L.Marker | null>(null);
+  const routeBoundsRef = useRef<L.LatLngBounds | null>(null);
+  const userInteractedRef = useRef(false);
+  const includedInitialDriverRef = useRef(false);
   const driverLat = driverLocation?.lat;
   const driverLng = driverLocation?.lng;
   const driverHeading = driverLocation?.heading;
   const driverStale = driverLocation?.stale;
+  const driverPositionRef = useRef<LatLng | null>(null);
   const ok = valid(pickup) && valid(dropoff);
   const waypointQuery = [...(stops ?? []), ...(stations ?? [])]
     .filter(valid)
     .map((point) => `${point.lat},${point.lng}`)
     .join("|");
+
+  useEffect(() => {
+    driverPositionRef.current =
+      typeof driverLat === "number" &&
+      typeof driverLng === "number" &&
+      Number.isFinite(driverLat) &&
+      Number.isFinite(driverLng)
+        ? { lat: driverLat, lng: driverLng }
+        : null;
+  }, [driverLat, driverLng]);
 
   useEffect(() => {
     if (routeCoordinates && routeCoordinates.length > 1) {
@@ -164,15 +182,124 @@ export default function RouteMapOsm({
         L.marker([point.lat, point.lng], { icon: STATION_ICON }).addTo(layers),
       );
     layers.addTo(map);
-    fitPoints(map, [
+    const points = [
+      pickup,
+      dropoff,
       ...route,
       ...(stops ?? []).filter(valid),
       ...(stations ?? []).filter(valid),
-    ]);
+    ];
+    const bounds = L.latLngBounds(
+      points.map((point) => [point.lat, point.lng] as L.LatLngTuple),
+    );
+    routeBoundsRef.current = bounds;
+    if (!userInteractedRef.current) {
+      const pointsToFit = [...points];
+      const driverPosition = driverPositionRef.current;
+      if (driverPosition) {
+        pointsToFit.push(driverPosition);
+        includedInitialDriverRef.current = true;
+      }
+      fitPoints(map, pointsToFit);
+    }
     return () => {
       layers.remove();
     };
-  }, [map, ok, pickup, dropoff, path, routeCoordinates, stops, stations]);
+  }, [
+    map,
+    ok,
+    pickup,
+    dropoff,
+    path,
+    routeCoordinates,
+    stops,
+    stations,
+  ]);
+
+  useEffect(() => {
+    if (!map) return;
+    const container = map.getContainer();
+    const markUserInteraction = (event: Event) => {
+      const target = event.target;
+      if (
+        target instanceof Element &&
+        target.closest(".trip-map-recenter-control")
+      ) {
+        return;
+      }
+      userInteractedRef.current = true;
+    };
+    container.addEventListener("pointerdown", markUserInteraction, true);
+    container.addEventListener("wheel", markUserInteraction, {
+      capture: true,
+      passive: true,
+    });
+    container.addEventListener("keydown", markUserInteraction, true);
+    return () => {
+      container.removeEventListener("pointerdown", markUserInteraction, true);
+      container.removeEventListener("wheel", markUserInteraction, true);
+      container.removeEventListener("keydown", markUserInteraction, true);
+    };
+  }, [map]);
+
+  useEffect(() => {
+    if (!map || !showRecenterControl) return;
+    const recenter = () => {
+      const currentBounds = routeBoundsRef.current;
+      if (!currentBounds) return;
+      const bounds = L.latLngBounds(
+        currentBounds.getSouthWest(),
+        currentBounds.getNorthEast(),
+      );
+      const driverPosition = driverPositionRef.current;
+      if (driverPosition) bounds.extend([driverPosition.lat, driverPosition.lng]);
+      map.fitBounds(bounds, { padding: [48, 48] });
+    };
+    const RecenterControl = L.Control.extend({
+      onAdd() {
+        const container = L.DomUtil.create(
+          "div",
+          "trip-map-recenter-control",
+        );
+        const button = L.DomUtil.create(
+          "button",
+          "",
+          container,
+        ) as HTMLButtonElement;
+        button.type = "button";
+        button.setAttribute("aria-label", recenterLabel);
+        button.title = recenterLabel;
+        button.innerHTML =
+          '<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="8"/><path d="M12 2v3m0 14v3M2 12h3m14 0h3"/></svg>';
+        Object.assign(button.style, {
+          background: "#fff",
+          border: "1px solid #D9E2EC",
+          borderRadius: "10px",
+          width: "44px",
+          height: "44px",
+          display: "grid",
+          placeItems: "center",
+          cursor: "pointer",
+          boxShadow: "0 2px 8px rgba(11,30,61,.16)",
+          color: "#0B1E3D",
+          padding: "0",
+        });
+        L.DomEvent.disableClickPropagation(container);
+        L.DomEvent.disableScrollPropagation(container);
+        return container;
+      },
+    });
+    const control = new RecenterControl({ position: "topright" });
+    control.addTo(map);
+    const button = control
+      .getContainer()
+      ?.querySelector<HTMLButtonElement>("button");
+    button?.addEventListener("click", recenter);
+    return () => {
+      button?.removeEventListener("click", recenter);
+      control.remove();
+    };
+  }, [map, showRecenterControl, recenterLabel]);
 
   useEffect(() => {
     if (!map) return;
@@ -212,6 +339,19 @@ export default function RouteMapOsm({
         .setLatLng([driverLat, driverLng])
         .setIcon(icon);
     }
+    if (
+      !includedInitialDriverRef.current &&
+      !userInteractedRef.current &&
+      routeBoundsRef.current
+    ) {
+      const bounds = L.latLngBounds(
+        routeBoundsRef.current.getSouthWest(),
+        routeBoundsRef.current.getNorthEast(),
+      );
+      bounds.extend([driverLat, driverLng]);
+      map.fitBounds(bounds, { padding: [48, 48] });
+      includedInitialDriverRef.current = true;
+    }
   }, [
     map,
     driverLat,
@@ -224,6 +364,7 @@ export default function RouteMapOsm({
     () => () => {
       driverMarkerRef.current?.remove();
       driverMarkerRef.current = null;
+      routeBoundsRef.current = null;
     },
     [],
   );
