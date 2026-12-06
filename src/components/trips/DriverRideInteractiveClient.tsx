@@ -1142,27 +1142,30 @@ export default function DriverRideInteractiveClient({
           <div className="trip-detail-primary">
             {/* Route map */}
             <div className="trip-detail-map-card">
-              {rideStarted && !isCompleted && (
-                <DriverLocationTracker
-                  resourceType="ride"
-                  resourceId={ride.id}
-                  active
-                  initialLocale={locale}
-                  onLocation={setDriverLocation}
+              <div style={{ position: "relative" }}>
+                {rideStarted && !isCompleted && (
+                  <DriverLocationTracker
+                    resourceType="ride"
+                    resourceId={ride.id}
+                    active
+                    compact
+                    initialLocale={locale}
+                    onLocation={setDriverLocation}
+                  />
+                )}
+                <RouteMap
+                  pickup={stationPoints[0] ?? null}
+                  dropoff={stationPoints[stationPoints.length - 1] ?? null}
+                  stations={
+                    stationPoints.length > 2 ? stationPoints.slice(1, -1) : []
+                  }
+                  stationIconsOnly
+                  routeCoordinates={ride.routeCoordinates}
+                  driverLocation={driverLocation ?? undefined}
+                  height={280}
+                  interactive
                 />
-              )}
-              <RouteMap
-                pickup={stationPoints[0] ?? null}
-                dropoff={stationPoints[stationPoints.length - 1] ?? null}
-                stations={
-                  stationPoints.length > 2 ? stationPoints.slice(1, -1) : []
-                }
-                stationIconsOnly
-                routeCoordinates={ride.routeCoordinates}
-                driverLocation={driverLocation ?? undefined}
-                height={280}
-                interactive
-              />
+              </div>
             </div>
 
             {/* Route timeline (matching passenger page structure) */}
