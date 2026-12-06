@@ -175,7 +175,7 @@ export async function POST(
             ...versionFilter,
           },
           { $set: { hasOpenIncident: true }, $inc: { __v: 1 } },
-          { new: true, session: dbSession },
+          { returnDocument: "after", session: dbSession },
         ).lean();
         if (!updatedRide) throw new IncidentConflictError();
 

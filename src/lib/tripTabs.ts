@@ -69,6 +69,7 @@ export function getTripTab({
       return pastPickup ? "history" : "upcoming";
     }
     if (childStatus === "active") return "ongoing";
+    if (childStatus === "pickup_in_progress") return "ongoing";
     if (
       ["submitted", "matched", "confirmed", "nomatch"].includes(
         childStatus ?? "",

@@ -155,7 +155,8 @@ export default function NextTripCard({
             </p>
           </div>
         </div>
-        {trip.status === "matched" && (
+        {(trip.status === "matched" ||
+          trip.status === "pickup_in_progress") && (
           <div className="next-trip-driver">
             <Car size={15} aria-hidden="true" />
             <span>{trip.assignedDriver?.name || translate(locale, "my_trips.driver_fallback")}</span>

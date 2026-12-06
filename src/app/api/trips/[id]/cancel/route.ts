@@ -241,7 +241,7 @@ export async function POST(
               noShowReviewRequestedAt: null,
             },
             { $set: { noShowReviewRequestedAt: requestTime } },
-            { new: true, session: dbSession },
+            { returnDocument: "after", session: dbSession },
           );
           if (!claimedTrip) return;
           await RefundRequest.create(
@@ -424,7 +424,7 @@ export async function POST(
                       cancellation,
                     },
                   },
-                  { new: true, session: dbSession },
+                  { returnDocument: "after", session: dbSession },
                 );
                 if (updatedTrip) {
                   const activePayments = await Payment.find({
@@ -533,7 +533,7 @@ export async function POST(
                       cancellation,
                     },
                   },
-                  { new: true, session: dbSession },
+                  { returnDocument: "after", session: dbSession },
                 );
                 if (!updatedTrip) return;
                 if (paidEvaluation.refundAmount > 0) {

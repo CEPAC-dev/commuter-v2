@@ -117,7 +117,7 @@ export default function DriverRideInteractiveClient({
     number[]
   >([]);
   const [stationSelections, setStationSelections] = useState<
-    Record<string, Record<string, "arrived" | "no_show">>
+    Record<string, Record<string, "arrived" | "no_show" | "alighted">>
   >({});
   const [pickupPins, setPickupPins] = useState<Record<string, string>>({});
   const [driverOrigin, setDriverOrigin] = useState<GeoPoint | null>(
@@ -537,6 +537,10 @@ export default function DriverRideInteractiveClient({
   ) => {
     const stationKey = String(stationIndex);
     const selections = stationSelections[stationKey] ?? {};
+    const isLastStation =
+      visibleRouteStops.length > 0 &&
+      stationIndex ===
+        visibleRouteStops[visibleRouteStops.length - 1].stationIndex;
     const passengersForStation = ride.passengers.filter((passenger) => {
       const normalizedStatus = passenger.status?.toLowerCase?.() ?? "";
       if (["dropped_off", "no_show", "cancelled"].includes(normalizedStatus)) {
@@ -558,6 +562,11 @@ export default function DriverRideInteractiveClient({
         passenger.status === "waiting" &&
         (passenger.pickupOrder ?? 0) === stationIndex,
     );
+    const alightingPassengersForStation = passengersForStation.filter(
+      (passenger) =>
+        ["picked_up", "on_board"].includes(passenger.status ?? "") &&
+        ((passenger.dropoffOrder ?? 0) === stationIndex || isLastStation),
+    );
     const requiresPassengerSelections = boardingPassengersForStation.length > 0;
     const missingSelection =
       requiresPassengerSelections &&
@@ -565,6 +574,14 @@ export default function DriverRideInteractiveClient({
         (passenger) => !selections[passenger.tripId],
       );
     if (missingSelection) return;
+    if (
+      alightingPassengersForStation.some(
+        (passenger) => selections[passenger.tripId] !== "alighted",
+      )
+    ) {
+      setRideActionError(t("driver.alighting_required"));
+      return;
+    }
     const missingPin = boardingPassengersForStation.some(
       (passenger) =>
         selections[passenger.tripId] === "arrived" &&
@@ -577,13 +594,23 @@ export default function DriverRideInteractiveClient({
 
     setLoadingAction(`confirm-${stationIndex}`);
     try {
-      const confirmations = boardingPassengersForStation.map((passenger) => ({
-        tripId: passenger.tripId,
-        status: selections[passenger.tripId],
-        ...(selections[passenger.tripId] === "arrived"
-          ? { pin: pickupPins[passenger.tripId] }
-          : {}),
-      }));
+      const confirmations: Array<{
+        tripId: string;
+        status: "arrived" | "no_show" | "alighted";
+        pin?: string;
+      }> = [
+        ...boardingPassengersForStation.map((passenger) => ({
+          tripId: passenger.tripId,
+          status: selections[passenger.tripId]!,
+          ...(selections[passenger.tripId] === "arrived"
+            ? { pin: pickupPins[passenger.tripId] }
+            : {}),
+        })),
+        ...alightingPassengersForStation.map((passenger) => ({
+          tripId: passenger.tripId,
+          status: "alighted" as const,
+        })),
+      ];
       setRideActionError(null);
       const arrivalConfirmations = confirmations.filter(
         (confirmation) => confirmation.status === "arrived",
@@ -647,11 +674,6 @@ export default function DriverRideInteractiveClient({
       const seatAssignments = responseData?.seatAssignments as
         | Record<string, number[]>
         | undefined;
-
-      const isLastStation =
-        visibleRouteStops.length > 0 &&
-        stationIndex ===
-          visibleRouteStops[visibleRouteStops.length - 1].stationIndex;
 
       // A rider's duplicate trip record should alight alongside the one that matched this stop.
       const droppedOffUserIdsAtThisStation = new Set(
@@ -722,7 +744,7 @@ export default function DriverRideInteractiveClient({
           nextStatus = "no_show";
           nextSeatNumbers = [];
         } else if (isPickupStation && confirmationStatus === "arrived") {
-          nextStatus = "boarding";
+          nextStatus = "picked_up";
           nextSeatNumbers =
             seatAssignments?.[passenger.tripId] ?? nextSeatNumbers ?? [];
         }
@@ -730,6 +752,7 @@ export default function DriverRideInteractiveClient({
         // 4. Anyone on board reaching their dropoff (or the ride's last stop) alights here.
         if (
           (isDropoffStation || isLastStation) &&
+          confirmationStatus === "alighted" &&
           ["on_board", "picked_up"].includes(nextStatus ?? "")
         ) {
           nextStatus = "dropped_off";
@@ -739,7 +762,8 @@ export default function DriverRideInteractiveClient({
         if (
           passenger.userId &&
           droppedOffUserIdsAtThisStation.has(passenger.userId) &&
-          ["on_board", "picked_up", "boarding"].includes(nextStatus ?? "")
+          ["on_board", "picked_up", "boarding"].includes(nextStatus ?? "") &&
+          confirmationStatus === "alighted"
         ) {
           nextStatus = "dropped_off";
         }
@@ -800,6 +824,8 @@ export default function DriverRideInteractiveClient({
                 ? t("pickup_pin.locked")
                 : errorCode === "PICKUP_PIN_REQUIRED"
                   ? t("pickup_pin.required")
+                  : errorCode === "ALIGHTING_CONFIRMATION_REQUIRED"
+                    ? t("driver.alighting_required")
                   : err instanceof TypeError
                     ? t("pickup_pin.network_error")
                     : t("ride.confirm_station_error", { stationIndex }),
@@ -1332,6 +1358,11 @@ export default function DriverRideInteractiveClient({
                     activeStationIndex === step.stationIndex;
                   const isCurrentStep =
                     rideStarted && !isCompleted && activeStepIndex === index;
+                  const isLastRouteStation =
+                    visibleRouteStops.length > 0 &&
+                    step.stationIndex ===
+                      visibleRouteStops[visibleRouteStops.length - 1]
+                        .stationIndex;
                   const isConfirmedStep =
                     step.type === "station" &&
                     confirmedStationIndices.includes(step.stationIndex);
@@ -1368,7 +1399,11 @@ export default function DriverRideInteractiveClient({
                               step.stationIndex,
                               step.name,
                               "dropoff",
-                            )
+                            ) ||
+                            (isLastRouteStation &&
+                              ["boarding", "on_board", "picked_up"].includes(
+                                normalizedStatus,
+                              ))
                           );
                         })
                       : [];
@@ -1388,15 +1423,16 @@ export default function DriverRideInteractiveClient({
                   const alightingPassengersForStation =
                     passengersForStation.filter(
                       (passenger) =>
-                        ["picked_up", "on_board", "boarding"].includes(
+                        ["picked_up", "on_board"].includes(
                           passenger.status ?? "",
                         ) &&
-                        stationMatchesPassenger(
+                        (stationMatchesPassenger(
                           passenger,
                           step.stationIndex,
                           step.name,
                           "dropoff",
-                        ),
+                        ) ||
+                          isLastRouteStation),
                     );
                   const noShowPassengersForStation =
                     step.type === "station"
@@ -1898,7 +1934,7 @@ export default function DriverRideInteractiveClient({
                                               cursor: "pointer",
                                             }}
                                           >
-                                            {t("driver.arrived")}
+                                            {t("driver.picked_up")}
                                           </button>
                                           <button
                                             type="button"
@@ -1954,6 +1990,46 @@ export default function DriverRideInteractiveClient({
                                             {t("driver.no_show")}
                                           </button>
                                         </div>
+                                      ) : isAlightingPassenger ? (
+                                        <button
+                                          type="button"
+                                          aria-pressed={selectedStatus === "alighted"}
+                                          onClick={() =>
+                                            setStationSelections((prev) => ({
+                                              ...prev,
+                                              [String(step.stationIndex)]: {
+                                                ...(prev[
+                                                  String(step.stationIndex)
+                                                ] ?? {}),
+                                                [passenger.tripId]: "alighted",
+                                              },
+                                            }))
+                                          }
+                                          style={{
+                                            minHeight: 44,
+                                            padding: "8px 12px",
+                                            borderRadius: 8,
+                                            border:
+                                              selectedStatus === "alighted"
+                                                ? "1px solid #27AE60"
+                                                : "1px solid #dbe2e8",
+                                            background:
+                                              selectedStatus === "alighted"
+                                                ? "#E8F8F5"
+                                                : "#fff",
+                                            color:
+                                              selectedStatus === "alighted"
+                                                ? "#196F3D"
+                                                : "#5A6A7A",
+                                            fontWeight: 700,
+                                            fontSize: 12,
+                                            cursor: "pointer",
+                                          }}
+                                        >
+                                          {selectedStatus === "alighted"
+                                            ? t("driver.alighted")
+                                            : t("driver.confirm_alighted")}
+                                        </button>
                                       ) : (
                                         <span
                                           style={{

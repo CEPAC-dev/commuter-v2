@@ -56,7 +56,7 @@ export async function GET(
         403,
       );
     }
-    if (!["confirmed", "active"].includes(trip.status)) {
+    if (!["confirmed", "pickup_in_progress", "active"].includes(trip.status)) {
       return json(
         {
           errorCode: "TRIP_NOT_ELIGIBLE",

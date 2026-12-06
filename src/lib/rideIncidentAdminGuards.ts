@@ -77,7 +77,12 @@ const PICKED_UP_OR_FINISHED_PICKUP_STATES = new Set([
   "picked_up",
   "dropped_off",
 ]);
-const RESETTABLE_TRIP_STATUSES = new Set(["matched", "confirmed", "active"]);
+const RESETTABLE_TRIP_STATUSES = new Set([
+  "matched",
+  "confirmed",
+  "pickup_in_progress",
+  "active",
+]);
 
 export function shouldResetTripForIncidentCancellation(
   tripStatus: string,

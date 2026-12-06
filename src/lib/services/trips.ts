@@ -193,7 +193,7 @@ const STATUS_GROUPS = {
     "approved",
   ],
   upcoming: ["submitted", "confirmed", "matched", "nomatch"],
-  ongoing: ["active", "matched"],
+  ongoing: ["active", "pickup_in_progress", "matched"],
   previous: ["completed", "no_show", "cancelled", "time_out", "nomatch"],
 } satisfies Record<StatusGroup, TripStatus[]>;
 

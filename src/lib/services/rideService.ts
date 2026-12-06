@@ -189,7 +189,9 @@ async function createRide(matchResult: MatchResult) {
       const conflictingRide = await Ride.exists({
         driverId: matchResult.driverId,
         date: matchResult.date,
-        status: { $in: ["matched", "confirmed", "active"] },
+        status: {
+          $in: ["matched", "confirmed", "pickup_in_progress", "active"],
+        },
         startTime: { $lt: matchResult.endTime },
         endTime: { $gt: matchResult.startTime },
       }).session(session);
@@ -1086,7 +1088,7 @@ async function addPassengerToRide(
         rideId: null,
       },
       { $set: { rideId: ride._id, status: "matched" } },
-      { session, new: true },
+      { session, returnDocument: "after" },
     )
       .select("pickupStation dropoffStation")
       .session(session)
@@ -1269,7 +1271,9 @@ async function cancelRide(rideId: string | Types.ObjectId, _reason?: string) {
         {
           _id: { $in: cancellationPlan.resetTripIds },
           rideId: ride._id,
-          status: { $in: ["matched", "confirmed", "active"] },
+          status: {
+            $in: ["matched", "confirmed", "pickup_in_progress", "active"],
+          },
         },
         {
           $set: {

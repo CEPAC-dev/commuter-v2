@@ -163,7 +163,7 @@ export async function PATCH(
   const updatedDriver = await Driver.findByIdAndUpdate(
     id,
     { verificationStatus },
-    { new: true },
+    { returnDocument: "after" },
   );
   if (!updatedDriver) {
     return NextResponse.json({ error: "Driver not found" }, { status: 404 });
