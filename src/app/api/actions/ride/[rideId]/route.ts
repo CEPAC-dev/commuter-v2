@@ -11,6 +11,7 @@ import { creditReferralBonusIfEligible } from "@/lib/referral";
 import { normalizeSharedRidePassengers } from "@/lib/services/sharedRideManifest";
 import { notifyAdminsOfCompletedPaidTrip } from "@/lib/notifications/adminActivity";
 import { notifyPassengersOfNoShowTrips } from "@/lib/notifications/noShowTrip";
+import { createNotification } from "@/lib/notifications/createNotification";
 import {
   getRideActionStatusDecision,
   shouldBlockRideActionForOpenIncident,
@@ -1234,12 +1235,35 @@ export async function POST(
           }
           await rideDoc.save();
         }
+        const tripsToNotify = await Trip.find({
+          rideId,
+          status: { $in: ["matched", "confirmed", "pickup_in_progress"] },
+        })
+          .select("_id userId")
+          .lean<{ _id: Types.ObjectId; userId: Types.ObjectId }[]>();
         await Trip.updateMany(
           {
             rideId,
             status: { $in: ["matched", "confirmed"] },
           },
           { $set: { status: "pickup_in_progress" } },
+        );
+        await Promise.all(
+          tripsToNotify.map((trip) =>
+            createNotification({
+              userId: String(trip.userId),
+              type: "driver_en_route",
+              title: "Driver en route to pickup",
+              body: "Your ride has started. Follow the driver's live location as they head to your pickup.",
+              titleAr: "السائق في الطريق إلى نقطة الالتقاط",
+              bodyAr: "بدأت رحلتك. يمكنك متابعة موقع السائق المباشر في طريقه إليك.",
+              data: {
+                tripId: String(trip._id),
+                rideId: String(rideId),
+                linkUrl: `/my-trips/${trip._id}`,
+              },
+            }),
+          ),
         );
         await rideActions.logRideStarted(rideId, tripIds, driverId, safeMetadata);
 
@@ -1770,9 +1794,41 @@ export async function POST(
             stationName,
             safeMetadata,
           );
+          const activatedTrips = (
+            await Promise.all(
+              [...tripsToActivate].map((activeTripId) =>
+                Trip.findOneAndUpdate(
+                  {
+                    _id: activeTripId,
+                    rideId,
+                    status: { $in: ["pickup_in_progress", "confirmed"] },
+                  },
+                  { $set: { status: "active" } },
+                  { returnDocument: "after" },
+                )
+                  .select("_id userId")
+                  .lean<{ _id: Types.ObjectId; userId: Types.ObjectId } | null>(),
+              ),
+            )
+          ).filter(
+            (trip): trip is { _id: Types.ObjectId; userId: Types.ObjectId } =>
+              Boolean(trip),
+          );
           await Promise.all(
-            [...tripsToActivate].map((activeTripId) =>
-              Trip.findByIdAndUpdate(activeTripId, { status: "active" }),
+            activatedTrips.map((trip) =>
+              createNotification({
+                userId: String(trip.userId),
+                type: "trip_active",
+                title: "Your ride is now active",
+                body: "The driver has picked you up. You can continue tracking the ride.",
+                titleAr: "بدأت رحلتك الآن",
+                bodyAr: "أكد السائق صعودك. يمكنك متابعة الرحلة مباشرة.",
+                data: {
+                  tripId: String(trip._id),
+                  rideId: String(rideId),
+                  linkUrl: `/my-trips/${trip._id}`,
+                },
+              }),
             ),
           );
           await Promise.all(

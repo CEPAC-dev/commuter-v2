@@ -26,6 +26,9 @@ const NOTIFICATION_TYPES = [
   "ride_incident",
   "ride_incident_resolution",
   "no_show_trip",
+  "driver_en_route",
+  "trip_active",
+  "pickup_eta_15m",
 ] as const;
 
 const NotificationSchema = new Schema(
