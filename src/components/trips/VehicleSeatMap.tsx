@@ -715,7 +715,7 @@ export default function VehicleSeatMap({
                 <div
                   style={{
                     display: "grid",
-                    gridTemplateColumns: "1fr 1fr",
+                    gridTemplateColumns: isDriver ? "1fr" : "1fr 1fr",
                     gap: 10,
                   }}
                 >
@@ -742,29 +742,37 @@ export default function VehicleSeatMap({
                       {selectedPassenger.numberOfPassengers} {t("my_trips.passenger_singular_short")}
                     </span>
                   </div>
-                  <div
-                    style={{
-                      background: "#F8FAFC",
-                      padding: "10px 12px",
-                      borderRadius: 10,
-                      border: "1px solid #E2E8F0",
-                    }}
-                  >
-                    <span
+                  {!isDriver && (
+                    <div
                       style={{
-                        fontSize: 10,
-                        fontWeight: 700,
-                        color: "#64748B",
-                        textTransform: "uppercase",
-                        display: "block",
+                        background: "#F8FAFC",
+                        padding: "10px 12px",
+                        borderRadius: 10,
+                        border: "1px solid #E2E8F0",
                       }}
                     >
-                      {t("vehicle_seating.trip_fare")}
-                    </span>
-                    <span style={{ fontSize: 13, fontWeight: 700, color: "#0B1E3D" }}>
-                      {formatEgp(locale, selectedPassenger.tripCost)}
-                    </span>
-                  </div>
+                      <span
+                        style={{
+                          fontSize: 10,
+                          fontWeight: 700,
+                          color: "#64748B",
+                          textTransform: "uppercase",
+                          display: "block",
+                        }}
+                      >
+                        {t("vehicle_seating.trip_fare")}
+                      </span>
+                      <span
+                        style={{
+                          fontSize: 13,
+                          fontWeight: 700,
+                          color: "#0B1E3D",
+                        }}
+                      >
+                        {formatEgp(locale, selectedPassenger.tripCost)}
+                      </span>
+                    </div>
+                  )}
                 </div>
               </div>
             ) : (

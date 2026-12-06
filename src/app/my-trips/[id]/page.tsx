@@ -698,15 +698,17 @@ export default async function TripDetailPage({
                   }[displayStatus.tone]
                 }
               />
-              <strong
-                style={{
-                  fontSize: 14,
-                  color: "#0B1E3D",
-                  fontVariantNumeric: "tabular-nums",
-                }}
-              >
-                {formatEgp(locale, trip.priceEgp)}
-              </strong>
+              {!isDriver && (
+                <strong
+                  style={{
+                    fontSize: 14,
+                    color: "#0B1E3D",
+                    fontVariantNumeric: "tabular-nums",
+                  }}
+                >
+                  {formatEgp(locale, trip.priceEgp)}
+                </strong>
+              )}
             </div>
             {!rejectionDisplay.showReasonCard &&
               (displayStatus.secondaryKey || displayStatus.secondaryText) && (
@@ -1128,48 +1130,55 @@ export default async function TripDetailPage({
                 />
               )}
 
-              <div>
-                <p className="trip-summary-label">
-                  {translate(locale, "trip_detail.trip_price")}
-                </p>
-                <p className="trip-summary-price">
-                  {formatEgp(locale, trip.priceEgp)}
-                </p>
-                {trip.requestAmountEgp !== undefined &&
-                  trip.requestAmountEgp !== trip.priceEgp && (
-                    <p
-                      style={{
-                        margin: "4px 0 0",
-                        color: "#526262",
-                        fontSize: 12,
-                      }}
-                    >
-                      {translate(locale, "my_trips.request_total")}:{" "}
-                      {formatEgp(locale, trip.requestAmountEgp)}
+              {!isDriver && (
+                <>
+                  <div>
+                    <p className="trip-summary-label">
+                      {translate(locale, "trip_detail.trip_price")}
                     </p>
-                  )}
-              </div>
+                    <p className="trip-summary-price">
+                      {formatEgp(locale, trip.priceEgp)}
+                    </p>
+                    {trip.requestAmountEgp !== undefined &&
+                      trip.requestAmountEgp !== trip.priceEgp && (
+                        <p
+                          style={{
+                            margin: "4px 0 0",
+                            color: "#526262",
+                            fontSize: 12,
+                          }}
+                        >
+                          {translate(locale, "my_trips.request_total")}:{" "}
+                          {formatEgp(locale, trip.requestAmountEgp)}
+                        </p>
+                      )}
+                  </div>
 
-              <details className="trip-price-breakdown">
-                <summary>
-                  {translate(locale, "trip_detail.price_breakdown")}
-                </summary>
-                <div className="trip-price-line">
-                  <span>{translate(locale, "my_trips.trip_fare")}</span>
-                  <strong>{formatEgp(locale, trip.priceEgp)}</strong>
-                </div>
-                {trip.requestAmountEgp !== undefined &&
-                  trip.requestAmountEgp !== trip.priceEgp && (
+                  <details className="trip-price-breakdown">
+                    <summary>
+                      {translate(locale, "trip_detail.price_breakdown")}
+                    </summary>
                     <div className="trip-price-line">
-                      <span>{translate(locale, "my_trips.request_total")}</span>
-                      <strong>
-                        {formatEgp(locale, trip.requestAmountEgp)}
-                      </strong>
+                      <span>{translate(locale, "my_trips.trip_fare")}</span>
+                      <strong>{formatEgp(locale, trip.priceEgp)}</strong>
                     </div>
-                  )}
-              </details>
+                    {trip.requestAmountEgp !== undefined &&
+                      trip.requestAmountEgp !== trip.priceEgp && (
+                        <div className="trip-price-line">
+                          <span>
+                            {translate(locale, "my_trips.request_total")}
+                          </span>
+                          <strong>
+                            {formatEgp(locale, trip.requestAmountEgp)}
+                          </strong>
+                        </div>
+                      )}
+                  </details>
+                </>
+              )}
 
-              {paymentBreakdown &&
+              {!isDriver &&
+                paymentBreakdown &&
                 (paymentBreakdown.walletAmountEgp > 0 ||
                   paymentBreakdown.gatewayAmountEgp > 0) && (
                   <div
@@ -1218,7 +1227,7 @@ export default async function TripDetailPage({
                   </div>
                 )}
 
-              {showRefundBadge && cancellation && (
+              {!isDriver && showRefundBadge && cancellation && (
                 <div
                   role="status"
                   style={{

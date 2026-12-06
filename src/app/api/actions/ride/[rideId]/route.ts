@@ -723,6 +723,28 @@ function getNextPrivateRideAction(
  *   - pickupConfirmation?: 'picked_up' | 'no_show'
  *   - metadata?: object
  */
+function stripDriverRidePrices(value: unknown): unknown {
+  if (Array.isArray(value)) {
+    return value.map(stripDriverRidePrices);
+  }
+  if (
+    !value ||
+    typeof value !== "object" ||
+    value instanceof Date ||
+    value instanceof Types.ObjectId
+  ) {
+    return value;
+  }
+
+  const sanitized: Record<string, unknown> = {};
+  for (const [key, nestedValue] of Object.entries(value)) {
+    if (key !== "totalCost" && key !== "tripCost") {
+      sanitized[key] = stripDriverRidePrices(nestedValue);
+    }
+  }
+  return sanitized;
+}
+
 export async function POST(
   request: NextRequest,
   context: { params: Promise<{ rideId: string }> },
@@ -801,7 +823,7 @@ export async function POST(
         success: true,
         message: action === "start_ride" ? "Ride already started" : "Ride already completed",
         action: action === "start_ride" ? "ride_started" : "ride_completed",
-        data: ride,
+        data: stripDriverRidePrices(ride),
       });
     }
     if (statusDecision.kind === "incident_open") {
@@ -1179,7 +1201,7 @@ export async function POST(
           success: true,
           message: action === "start_ride" ? "Ride already started" : "Ride already completed",
           action: action === "start_ride" ? "ride_started" : "ride_completed",
-          data: currentRide,
+          data: stripDriverRidePrices(currentRide),
         });
       }
       if (currentDecision.kind === "incident_open") {

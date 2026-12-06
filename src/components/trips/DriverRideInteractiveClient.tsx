@@ -12,7 +12,7 @@ import {
   LogOut,
 } from "lucide-react";
 import { useClientLocale } from "@/lib/i18n/client";
-import { formatDate, formatTime, formatEgp } from "@/lib/i18n";
+import { formatDate, formatTime } from "@/lib/i18n";
 import AppHeader from "@/components/layout/AppHeader";
 import TripChat from "@/components/shared/TripChat";
 import RouteMap from "@/components/shared/RouteMap";
@@ -1161,15 +1161,6 @@ export default function DriverRideInteractiveClient({
                     ? t("driver.ongoing")
                     : t("driver.upcoming")}
               </span>
-              <strong
-                style={{
-                  fontSize: 14,
-                  color: "#0B1E3D",
-                  fontVariantNumeric: "tabular-nums",
-                }}
-              >
-                {formatEgp(locale, ride.totalCost)}
-              </strong>
             </div>
           </div>
         </div>
@@ -2302,15 +2293,6 @@ export default function DriverRideInteractiveClient({
                     aria-hidden="true"
                   />
                   {ride.passengerCount}
-                </p>
-              </div>
-
-              <div style={{ marginTop: 14 }}>
-                <p className="trip-summary-label">
-                  {t("trip_detail.trip_price")}
-                </p>
-                <p className="trip-summary-price">
-                  {formatEgp(locale, ride.totalCost)}
                 </p>
               </div>
 

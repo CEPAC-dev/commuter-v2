@@ -1025,7 +1025,7 @@ async function listDriverRideOffers(driverId: string | Types.ObjectId) {
     status: "matched",
   })
     .select(
-      "_id date startTime endTime totalCost route.point route.boardingNumber route.alightingNumber passengers.numberOfPassengers",
+      "_id date startTime endTime route.point route.boardingNumber route.alightingNumber passengers.numberOfPassengers",
     )
     .sort({ date: 1, startTime: 1 })
     .lean();
