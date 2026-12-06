@@ -611,6 +611,7 @@ export default function DriverRideInteractiveClient({
     }
 
     setLoadingAction(`confirm-${stationIndex}`);
+    let serverErrorMessage: string | null = null;
     try {
       const confirmations: Array<{
         tripId: string;
@@ -683,9 +684,13 @@ export default function DriverRideInteractiveClient({
           );
           return;
         }
+        serverErrorMessage =
+          typeof responseData?.error === "string"
+            ? responseData.error
+            : null;
         throw new Error(
           responseData?.errorCode ||
-            responseData?.error ||
+            serverErrorMessage ||
             t("ride.confirm_station_error", { stationIndex }),
         );
       }
@@ -831,22 +836,36 @@ export default function DriverRideInteractiveClient({
       }
     } catch (err) {
       const errorCode = err instanceof Error ? err.message : "";
+      let errorMessage = serverErrorMessage;
+      if (errorCode === "INCIDENT_OPEN") {
+        errorMessage = t("driver.incident.paused");
+      } else if (errorCode === "SEATS_UNAVAILABLE") {
+        errorMessage = t("ride.seats_unavailable");
+      } else if (errorCode === "PICKUP_PIN_INVALID") {
+        errorMessage = t("pickup_pin.invalid");
+      } else if (errorCode === "PICKUP_PIN_LOCKED") {
+        errorMessage = t("pickup_pin.locked");
+      } else if (errorCode === "PICKUP_PIN_REQUIRED") {
+        errorMessage = t("pickup_pin.required");
+      } else if (errorCode.startsWith("PICKUP_PIN_SECRET_")) {
+        errorMessage = t("pickup_pin.config_error");
+      } else if (errorCode === "PICKUP_PIN_RETRY") {
+        errorMessage = t("pickup_pin.retry");
+      } else if (errorCode === "TRIP_NOT_PICKING_UP_HERE") {
+        errorMessage = t("pickup_pin.station_mismatch");
+      } else if (
+        errorCode === "TRIP_NOT_ELIGIBLE" ||
+        errorCode === "TRIP_NOT_IN_RIDE"
+      ) {
+        errorMessage = t("pickup_pin.trip_unavailable");
+      } else if (errorCode === "ALIGHTING_CONFIRMATION_REQUIRED") {
+        errorMessage = t("driver.alighting_required");
+      } else if (err instanceof TypeError) {
+        errorMessage = t("pickup_pin.network_error");
+      }
+
       setRideActionError(
-        errorCode === "INCIDENT_OPEN"
-          ? t("driver.incident.paused")
-          : errorCode === "SEATS_UNAVAILABLE"
-            ? t("ride.seats_unavailable")
-            : errorCode === "PICKUP_PIN_INVALID"
-              ? t("pickup_pin.invalid")
-              : errorCode === "PICKUP_PIN_LOCKED"
-                ? t("pickup_pin.locked")
-                : errorCode === "PICKUP_PIN_REQUIRED"
-                  ? t("pickup_pin.required")
-                  : errorCode === "ALIGHTING_CONFIRMATION_REQUIRED"
-                    ? t("driver.alighting_required")
-                    : err instanceof TypeError
-                      ? t("pickup_pin.network_error")
-                      : t("ride.confirm_station_error", { stationIndex }),
+        errorMessage ?? t("ride.confirm_station_error", { stationIndex }),
       );
     } finally {
       setLoadingAction(null);
