@@ -6,6 +6,8 @@ import "@/models/Request";
 import "@/models/Ride";
 import { Trip } from "@/models/Trip";
 import { User } from "@/models/User";
+import { TRIP_STATUSES } from "@/types/booking";
+import { escapeRegexLiteral } from "@/lib/admin/transactionDescriptionFilters";
 
 function isValidDate(value: string) {
   return /^\d{4}-\d{2}-\d{2}$/.test(value);
@@ -45,6 +47,8 @@ const POPULATE_TRIP_REFERENCES = [
   { path: "rideId" },
 ];
 
+const TRIP_SORT_COLUMNS = ["tripNumber", "date", "user", "createdAt"] as const;
+
 export async function GET(req: NextRequest) {
   const auth = await adminAuth();
   if (!auth.authorized) return auth.response;
@@ -59,6 +63,22 @@ export async function GET(req: NextRequest) {
     Number.isFinite(limit) && limit > 0 ? Math.min(limit, 100) : 20;
   const skip = (safePage - 1) * safeLimit;
   const query: Record<string, unknown> = {};
+  const requestedSortBy = searchParams.get("sortBy");
+  const sortBy =
+    requestedSortBy === null
+      ? "date"
+      : TRIP_SORT_COLUMNS.find((column) => column === requestedSortBy);
+  if (!sortBy) {
+    return NextResponse.json({ error: "Invalid sort column." }, { status: 400 });
+  }
+  const sortDirection = searchParams.get("sortDirection") ?? "desc";
+  if (sortDirection !== "asc" && sortDirection !== "desc") {
+    return NextResponse.json(
+      { error: "Sort direction must be asc or desc." },
+      { status: 400 },
+    );
+  }
+  const sortOrder = sortDirection === "asc" ? 1 : -1;
 
   for (const field of [
     "userId",
@@ -69,7 +89,6 @@ export async function GET(req: NextRequest) {
     "vehicleType",
     "rideType",
     "paymentStatus",
-    "status",
   ]) {
     const value = searchParams.get(field);
     if (value) query[field] = value;
@@ -87,9 +106,16 @@ export async function GET(req: NextRequest) {
     query.tripNumber = parsedTripNumber;
   }
 
-  // Search box accepts a trip id, a user id, or a trip number.
+  // Search by trip number, user number, or username.
   const search = searchParams.get("q")?.trim();
   if (search) {
+    if (search.length > 100) {
+      return NextResponse.json(
+        { error: "Search value must be 100 characters or fewer." },
+        { status: 400 },
+      );
+    }
+
     const empty = NextResponse.json({
       trips: [],
       totalCount: 0,
@@ -97,18 +123,49 @@ export async function GET(req: NextRequest) {
       limit: safeLimit,
     });
     const searchBy = searchParams.get("searchBy") ?? "tripNumber";
-    const asNumber = /^\d+$/.test(search) ? Number.parseInt(search, 10) : null;
-    if (asNumber === null) return empty;
-
-    if (searchBy === "userNumber") {
-      const user = await User.findOne({ userNumber: asNumber })
-        .select("_id")
-        .lean<{ _id: unknown }>();
-      if (!user) return empty;
-      query.userId = user._id;
-    } else {
-      query.tripNumber = asNumber;
+    if (!["tripNumber", "userNumber", "username"].includes(searchBy)) {
+      return NextResponse.json(
+        { error: "searchBy must be tripNumber, userNumber, or username." },
+        { status: 400 },
+      );
     }
+
+    if (searchBy === "username") {
+      const users = await User.find({
+        name: {
+          $regex: escapeRegexLiteral(search),
+          $options: "i",
+        },
+      })
+        .select("_id")
+        .lean<{ _id: unknown }[]>();
+      if (users.length === 0) return empty;
+      query.userId = { $in: users.map((user) => user._id) };
+    } else {
+      const asNumber = /^\d+$/.test(search) ? Number.parseInt(search, 10) : null;
+      if (asNumber === null) return empty;
+
+      if (searchBy === "userNumber") {
+        const user = await User.findOne({ userNumber: asNumber })
+          .select("_id")
+          .lean<{ _id: unknown }>();
+        if (!user) return empty;
+        query.userId = user._id;
+      } else {
+        query.tripNumber = asNumber;
+      }
+    }
+  }
+
+  const requestedStatus = searchParams.get("status");
+  if (requestedStatus) {
+    if (!TRIP_STATUSES.some((status) => status === requestedStatus)) {
+      return NextResponse.json(
+        { error: "Invalid trip status." },
+        { status: 400 },
+      );
+    }
+    query.status = requestedStatus;
   }
 
   const dateFrom = searchParams.get("dateFrom")?.trim();
@@ -133,13 +190,44 @@ export async function GET(req: NextRequest) {
     };
   }
 
+  const tripsPromise =
+    sortBy === "user"
+      ? Trip.aggregate([
+          { $match: query },
+          {
+            $lookup: {
+              from: User.collection.name,
+              localField: "userId",
+              foreignField: "_id",
+              as: "_sortUser",
+            },
+          },
+          {
+            $unwind: {
+              path: "$_sortUser",
+              preserveNullAndEmptyArrays: true,
+            },
+          },
+          { $sort: { "_sortUser.name": sortOrder, _id: 1 } },
+          { $skip: skip },
+          { $limit: safeLimit },
+          { $project: { _sortUser: 0 } },
+        ])
+          .exec()
+          .then((rows) => Trip.populate(rows, POPULATE_TRIP_REFERENCES))
+      : Trip.find(query)
+          .sort({
+            [sortBy]: sortOrder,
+            ...(sortBy === "date" ? { pickupTime: sortOrder } : {}),
+            _id: 1,
+          })
+          .skip(skip)
+          .limit(safeLimit)
+          .populate(POPULATE_TRIP_REFERENCES)
+          .lean();
+
   const [trips, totalCount] = await Promise.all([
-    Trip.find(query)
-      .sort({ date: -1, pickupTime: -1 })
-      .skip(skip)
-      .limit(safeLimit)
-      .populate(POPULATE_TRIP_REFERENCES)
-      .lean(),
+    tripsPromise,
     Trip.countDocuments(query),
   ]);
 

@@ -1,5 +1,5 @@
 import "server-only";
-import webPush from "web-push";
+import { sendNotification, setVapidDetails } from "web-push";
 import { connectDB } from "@/lib/db/mongoose";
 import { Notification } from "@/models/Notification";
 import { PushSubscription } from "@/models/PushSubscription";
@@ -14,7 +14,7 @@ function configureWebPush() {
   const privateKey = process.env.VAPID_PRIVATE_KEY;
   if (!publicKey || !privateKey) return false;
   try {
-    webPush.setVapidDetails(
+    setVapidDetails(
       process.env.VAPID_SUBJECT || "mailto:support@commuter.site",
       publicKey,
       privateKey,
@@ -59,7 +59,7 @@ export async function sendPushPayloadToUser(
     await Promise.all(
       subscriptions.map(async (subscription) => {
         try {
-          await webPush.sendNotification(
+          await sendNotification(
             {
               endpoint: subscription.endpoint,
               expirationTime: subscription.expirationTime ?? null,
