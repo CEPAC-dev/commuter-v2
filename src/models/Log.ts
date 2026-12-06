@@ -1,4 +1,6 @@
-import { Schema, model, models, Types, type InferSchemaType } from "mongoose";
+import mongoose, { type InferSchemaType } from "mongoose";
+
+const { Schema, model, models, Types } = mongoose;
 
 export const LogSchema = new Schema(
   {
@@ -41,6 +43,7 @@ export const LogSchema = new Schema(
         "rejected",
         "nomatch",
         "confirmed",
+        "pickup_in_progress",
         "active",
         "completed",
         "no_show",
@@ -62,6 +65,7 @@ export const LogSchema = new Schema(
         "rejected",
         "nomatch",
         "confirmed",
+        "pickup_in_progress",
         "active",
         "completed",
         "no_show",
