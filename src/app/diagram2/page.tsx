@@ -1,13 +1,99 @@
-import {
-  Card,
-  CardBody,
-  CardHeader,
-  H1,
-  H2,
-  Stack,
-  Text,
-  useHostTheme,
-} from "cursor/canvas";
+import type { CSSProperties, ReactNode } from "react";
+
+const theme = {
+  text: {
+    primary: "#1f2937",
+    secondary: "#4b5563",
+    tertiary: "#6b7280",
+  },
+  bg: { editor: "#f9fafb" },
+  fill: { tertiary: "#ffffff" },
+  stroke: { primary: "#d1d5db", secondary: "#9ca3af" },
+  accent: { primary: "#2563eb" },
+};
+
+function Stack({
+  children,
+  gap = 0,
+  style,
+}: {
+  children: ReactNode;
+  gap?: number;
+  style?: CSSProperties;
+}) {
+  return (
+    <div style={{ display: "flex", flexDirection: "column", gap, ...style }}>
+      {children}
+    </div>
+  );
+}
+
+function Card({ children }: { children: ReactNode }) {
+  return (
+    <section
+      style={{
+        border: `1px solid ${theme.stroke.primary}`,
+        borderRadius: 10,
+        overflow: "hidden",
+      }}
+    >
+      {children}
+    </section>
+  );
+}
+
+function CardHeader({ children }: { children: ReactNode }) {
+  return <div style={{ padding: "12px 14px", fontWeight: 600 }}>{children}</div>;
+}
+
+function CardBody({
+  children,
+  style,
+}: {
+  children: ReactNode;
+  style?: CSSProperties;
+}) {
+  return <div style={style}>{children}</div>;
+}
+
+function H1({ children }: { children: ReactNode }) {
+  return <h1 style={{ margin: "0 0 8px", fontSize: 28 }}>{children}</h1>;
+}
+
+function H2({ children }: { children: ReactNode }) {
+  return <h2 style={{ margin: 0, fontSize: 21 }}>{children}</h2>;
+}
+
+function Text({
+  children,
+  tone,
+  size,
+  as: Tag = "p",
+  weight,
+}: {
+  children: ReactNode;
+  tone?: "secondary" | "tertiary";
+  size?: "small";
+  as?: "p" | "span";
+  weight?: "semibold";
+}) {
+  return (
+    <Tag
+      style={{
+        margin: size === "small" ? "8px 0 0" : 0,
+        color: tone ? theme.text[tone] : theme.text.primary,
+        fontSize: size === "small" ? 12 : undefined,
+        fontWeight: weight === "semibold" ? 600 : undefined,
+      }}
+    >
+      {children}
+    </Tag>
+  );
+}
+
+function useHostTheme() {
+  return theme;
+}
 
 const journey = [
   { x: 80, y: 155, label: "For businesses", sub: "Discover" },
