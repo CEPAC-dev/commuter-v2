@@ -247,7 +247,8 @@ export const en = {
   "driver.origin_label": "Driver origin",
   "driver.destination_label": "Driver destination",
   "driver.station_label": "Station",
-  "driver.go_to_location": "Go to Location",
+  "driver.go_to_location":
+    "Open navigation to the active station in Google Maps (opens in a new tab or app)",
   "driver.confirming": "Confirming...",
   "driver.confirm_arrivals": "Confirm arrivals",
   "driver.confirm_stop": "Confirm stop",
