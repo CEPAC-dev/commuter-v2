@@ -431,8 +431,8 @@ export async function GET(req: NextRequest) {
       tripNumber: number;
       userId: unknown;
       regionCode?: string | null;
-      pickupStation?: { id: number };
-      dropoffStation?: { id: number };
+      pickup?: { address: string; lat: number; lng: number };
+      dropoff?: { address: string; lat: number; lng: number };
       pickupTime: string;
       arrivalTime: string;
       vehicleType: string;
@@ -488,6 +488,7 @@ export async function GET(req: NextRequest) {
   const syntheticStationKeyToId = new Map<string, number>();
   const syntheticStationCoordinateToId = new Map<string, number>();
   const stopStationIdRef = { current: 5000 };
+  const sharedStationIdRef = { current: 6000 };
   const privateStationIdRef = { current: 7000 };
   const availabilityStationIdRef = { current: 8000 };
 
@@ -625,30 +626,7 @@ export async function GET(req: NextRequest) {
     return row;
   });
 
-  const sharedRows: SharedRow[] = sharedTrips.map((trip) => ({
-    Ride_ID: trip.tripNumber,
-    Pass_ID: userNumberMap.get(String(trip.userId)) ?? null,
-    Origin_Reg_ID: trip.pickupStation?.id ?? null,
-    Dest_Reg_ID: trip.dropoffStation?.id ?? null,
-    readyFrom: trip.pickupTime,
-    shouldArrivebefore: trip.arrivalTime,
-    Ride_Type:
-      VEHICLES[trip.vehicleType as keyof typeof VEHICLES]?.trip_type ?? 0,
-    Origin_Boarding: trip.extraPassengers + 1,
-  }));
-
-  const existingStationIds = Array.from(
-    new Set(
-      sharedRows
-        .flatMap((row) => [row.Origin_Reg_ID, row.Dest_Reg_ID])
-        .filter(
-          (id): id is number => typeof id === "number" && Number.isFinite(id),
-        ),
-    ),
-  );
-
   const existingStations = await Station.find({
-    objectId: { $in: existingStationIds },
     regionCode: auth.region.code,
     cityCode: auth.region.cityCode,
   })
@@ -661,11 +639,12 @@ export async function GET(req: NextRequest) {
     ]),
   );
 
-  function resolveAvailabilityStationNo(
+  function resolveCoordinateStationNo(
     point:
       | { lat: number; lng: number; address?: string | null }
       | null
       | undefined,
+    nextIdRef: { current: number },
   ) {
     if (point?.lat == null || point?.lng == null) return null;
 
@@ -676,15 +655,31 @@ export async function GET(req: NextRequest) {
 
     if (existingStationId != null) return existingStationId;
 
-    return addSyntheticStation(point, availabilityStationIdRef);
+    return addSyntheticStation(point, nextIdRef);
   }
+
+  const sharedRows: SharedRow[] = sharedTrips.map((trip) => ({
+    Ride_ID: trip.tripNumber,
+    Pass_ID: userNumberMap.get(String(trip.userId)) ?? null,
+    Origin_Reg_ID: resolveCoordinateStationNo(trip.pickup, sharedStationIdRef),
+    Dest_Reg_ID: resolveCoordinateStationNo(trip.dropoff, sharedStationIdRef),
+    readyFrom: trip.pickupTime,
+    shouldArrivebefore: trip.arrivalTime,
+    Ride_Type:
+      VEHICLES[trip.vehicleType as keyof typeof VEHICLES]?.trip_type ?? 0,
+    Origin_Boarding: trip.extraPassengers + 1,
+  }));
 
   const availabilityRows: AvailabilityRow[] = availabilities.map(
     (availability) => {
       const carType = carTypeMap.get(String(availability.driverId));
-      const startStationNo = resolveAvailabilityStationNo(availability.origin);
-      const endStationNo = resolveAvailabilityStationNo(
+      const startStationNo = resolveCoordinateStationNo(
+        availability.origin,
+        availabilityStationIdRef,
+      );
+      const endStationNo = resolveCoordinateStationNo(
         availability.destination,
+        availabilityStationIdRef,
       );
       return {
         driverId: userNumberMap.get(String(availability.driverId)) ?? null,
