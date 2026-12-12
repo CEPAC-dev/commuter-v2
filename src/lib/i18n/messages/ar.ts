@@ -242,7 +242,8 @@ export const ar: Record<MessageKey, string> = {
   "driver.origin_label": "موقع السائق",
   "driver.destination_label": "وجهة السائق",
   "driver.station_label": "محطة",
-  "driver.go_to_location": "التوجه إلى الموقع",
+  "driver.go_to_location":
+    "افتح التنقل إلى المحطة الحالية في خرائط Google (يفتح في تبويب أو تطبيق جديد)",
   "driver.confirming": "جارٍ التأكيد...",
   "driver.confirm_arrivals": "تأكيد الوصول",
   "driver.confirm_stop": "تأكيد التوقف",

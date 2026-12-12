@@ -10,6 +10,7 @@ import {
   Flag,
   LogIn,
   LogOut,
+  Navigation,
 } from "lucide-react";
 import { useClientLocale } from "@/lib/i18n/client";
 import { formatDate, formatTime } from "@/lib/i18n";
@@ -19,6 +20,7 @@ import RouteMap from "@/components/shared/RouteMap";
 import DriverLocationTracker from "@/components/live/DriverLocationTracker";
 import VehicleSeatMap from "@/components/trips/VehicleSeatMap";
 import { VEHICLES, type VehicleKey } from "@/lib/config/vehicles";
+import { createGoogleMapsNavigationUrl } from "@/lib/googleMapsNavigation";
 import type { GeoPoint } from "@/types/geo";
 import type { RideDetailView, RideRouteStopDetail } from "@/types/booking";
 
@@ -144,9 +146,6 @@ export default function DriverRideInteractiveClient({
       : label;
   };
   const [loadingAction, setLoadingAction] = useState<string | null>(null);
-  const [navigationErrorByStation, setNavigationErrorByStation] = useState<
-    Record<number, string>
-  >({});
   const [rideActionError, setRideActionError] = useState<string | null>(null);
   const [reportDialogOpen, setReportDialogOpen] = useState(false);
   const [reportType, setReportType] = useState("vehicle_breakdown");
@@ -167,62 +166,6 @@ export default function DriverRideInteractiveClient({
       window.clearInterval(interval);
     };
   }, []);
-
-  const handleGoToLocation = async (step: StepItem) => {
-    setNavigationErrorByStation((prev) => ({
-      ...prev,
-      [step.stationIndex]: "",
-    }));
-
-    const lat = step.point?.lat;
-    const lng = step.point?.lng;
-
-    if (
-      typeof lat !== "number" ||
-      !Number.isFinite(lat) ||
-      typeof lng !== "number" ||
-      !Number.isFinite(lng)
-    ) {
-      setNavigationErrorByStation((prev) => ({
-        ...prev,
-        [step.stationIndex]: t("navigation.location_unavailable"),
-      }));
-      return;
-    }
-
-    if (typeof window === "undefined" || !("geolocation" in navigator)) {
-      setNavigationErrorByStation((prev) => ({
-        ...prev,
-        [step.stationIndex]: t("navigation.unable_access_location"),
-      }));
-      return;
-    }
-
-    try {
-      const position = await new Promise<GeolocationPosition>(
-        (resolve, reject) => {
-          navigator.geolocation.getCurrentPosition(resolve, reject, {
-            timeout: 8000,
-          });
-        },
-      );
-
-      const originLat = position.coords.latitude;
-      const originLng = position.coords.longitude;
-      const destination = `${lat},${lng}`;
-      const origin = `${originLat},${originLng}`;
-      const mapsUrl = `https://www.google.com/maps/dir/?api=1&origin=${encodeURIComponent(
-        origin,
-      )}&destination=${encodeURIComponent(destination)}&travelmode=driving`;
-
-      window.open(mapsUrl, "_blank");
-    } catch {
-      setNavigationErrorByStation((prev) => ({
-        ...prev,
-        [step.stationIndex]: t("navigation.unable_get_location"),
-      }));
-    }
-  };
 
   const vLabel =
     VEHICLES[ride.vehicleType as VehicleKey]?.label ?? ride.vehicleType;
@@ -543,10 +486,6 @@ export default function DriverRideInteractiveClient({
     setConfirmedStationIndices([]);
     setStationSelections({});
     setLoadingAction(null);
-
-    // Auto-navigate to the first actionable station as soon as the ride starts.
-    const firstStationStep = actionableStationSteps[0];
-    if (firstStationStep) await handleGoToLocation(firstStationStep);
   };
 
   const handleConfirmStation = async (
@@ -825,15 +764,6 @@ export default function DriverRideInteractiveClient({
       setConfirmedStationIndices((prev) =>
         prev.includes(stationIndex) ? prev : [...prev, stationIndex],
       );
-
-      // Confirming a stop also starts navigation to the next actionable station,
-      // skipping any stop that has nothing to do (e.g. emptied by a no-show).
-      const nextStationStep = actionableStationSteps.find(
-        (step) => step.stationIndex > stationIndex && step.point,
-      );
-      if (!rideCompleted && nextStationStep) {
-        await handleGoToLocation(nextStationStep);
-      }
     } catch (err) {
       const errorCode = err instanceof Error ? err.message : "";
       let errorMessage = serverErrorMessage;
@@ -1388,6 +1318,10 @@ export default function DriverRideInteractiveClient({
                     activeStationIndex === step.stationIndex;
                   const isCurrentStep =
                     rideStarted && !isCompleted && activeStepIndex === index;
+                  const navigationUrl =
+                    step.type === "station"
+                      ? createGoogleMapsNavigationUrl(step.point)
+                      : null;
                   const isLastRouteStation =
                     visibleRouteStops.length > 0 &&
                     step.stationIndex ===
@@ -1608,6 +1542,58 @@ export default function DriverRideInteractiveClient({
                           {!isRideTerminal &&
                             !isCompleted &&
                             step.type === "station" &&
+                            isCurrentStep &&
+                            (navigationUrl ? (
+                              <a
+                                href={navigationUrl}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                aria-label={t("driver.go_to_location")}
+                                title={t("driver.go_to_location")}
+                                style={{
+                                  width: 44,
+                                  height: 44,
+                                  display: "inline-flex",
+                                  alignItems: "center",
+                                  justifyContent: "center",
+                                  borderRadius: 8,
+                                  border: "1px solid #00C2A8",
+                                  background: "#E8F8F5",
+                                  color: "#006D60",
+                                  flexShrink: 0,
+                                }}
+                              >
+                                <Navigation size={17} aria-hidden="true" />
+                              </a>
+                            ) : (
+                              <button
+                                type="button"
+                                disabled
+                                aria-label={t(
+                                  "navigation.location_unavailable",
+                                )}
+                                title={t("navigation.location_unavailable")}
+                                style={{
+                                  width: 44,
+                                  height: 44,
+                                  display: "inline-flex",
+                                  alignItems: "center",
+                                  justifyContent: "center",
+                                  borderRadius: 8,
+                                  border: "1px solid #D9E1E0",
+                                  background: "#F4F6F6",
+                                  color: "#879493",
+                                  cursor: "not-allowed",
+                                  flexShrink: 0,
+                                }}
+                              >
+                                <Navigation size={17} aria-hidden="true" />
+                              </button>
+                            ))}
+
+                          {!isRideTerminal &&
+                            !isCompleted &&
+                            step.type === "station" &&
                             isCurrentStep && (
                               <>
                                 <button
@@ -1677,21 +1663,6 @@ export default function DriverRideInteractiveClient({
                               </>
                             )}
                         </div>
-                        {navigationErrorByStation[step.stationIndex] ? (
-                          <div
-                            style={{
-                              marginTop: 10,
-                              fontSize: 12,
-                              color: "#C0392B",
-                              background: "#FFEBEE",
-                              padding: "8px 10px",
-                              borderRadius: 10,
-                              border: "1px solid #F5C6CB",
-                            }}
-                          >
-                            {navigationErrorByStation[step.stationIndex]}
-                          </div>
-                        ) : null}
                         <div
                           style={{
                             display: "flex",
