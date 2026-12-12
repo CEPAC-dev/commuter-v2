@@ -423,7 +423,9 @@ export async function GET(req: NextRequest) {
     cityCode: auth.region.cityCode,
     status: "submitted",
     paymentStatus: "paid",
-    vehicleType: { $in: ["taxi_shared", "van_shared", "microbus_shared"] },
+    vehicleType: {
+      $in: ["shared_car", "taxi_shared", "van_shared", "microbus_shared"],
+    },
   }).lean<
     {
       tripNumber: number;
@@ -440,8 +442,8 @@ export async function GET(req: NextRequest) {
 
   const availabilities = targetAvailabilityWeekday
     ? await Availability.find({
-      regionCode: auth.region.code,
-      cityCode: auth.region.cityCode,
+        regionCode: auth.region.code,
+        cityCode: auth.region.cityCode,
         dayOfWeek: targetAvailabilityWeekday,
         active: true,
       }).lean<
