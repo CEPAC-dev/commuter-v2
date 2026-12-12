@@ -114,7 +114,9 @@ export default function DriverRideInteractiveClient({
   const [rideStarted, setRideStarted] = useState(
     ride.status === "active" || ride.status === "completed",
   );
-  const [startLocationSharing, setStartLocationSharing] = useState(false);
+  const [startLocationSharing, setStartLocationSharing] = useState(
+    ride.status === "active",
+  );
   const [isCompleted, setIsCompleted] = useState(ride.status === "completed");
   const [confirmedStationIndices, setConfirmedStationIndices] = useState<
     number[]
