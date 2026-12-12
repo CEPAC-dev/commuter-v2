@@ -433,6 +433,8 @@ export async function GET(req: NextRequest) {
       regionCode?: string | null;
       pickup?: { address: string; lat: number; lng: number };
       dropoff?: { address: string; lat: number; lng: number };
+      pickupStation?: { id?: number | null };
+      dropoffStation?: { id?: number | null };
       pickupTime: string;
       arrivalTime: string;
       vehicleType: string;
@@ -658,11 +660,25 @@ export async function GET(req: NextRequest) {
     return addSyntheticStation(point, nextIdRef);
   }
 
+  function resolveSharedStationNo(
+    stationId: number | null | undefined,
+    point:
+      | { lat: number; lng: number; address?: string | null }
+      | null
+      | undefined,
+  ) {
+    if (typeof stationId === "number" && Number.isFinite(stationId)) {
+      return stationId;
+    }
+
+    return resolveCoordinateStationNo(point, sharedStationIdRef);
+  }
+
   const sharedRows: SharedRow[] = sharedTrips.map((trip) => ({
     Ride_ID: trip.tripNumber,
     Pass_ID: userNumberMap.get(String(trip.userId)) ?? null,
-    Origin_Reg_ID: resolveCoordinateStationNo(trip.pickup, sharedStationIdRef),
-    Dest_Reg_ID: resolveCoordinateStationNo(trip.dropoff, sharedStationIdRef),
+    Origin_Reg_ID: resolveSharedStationNo(trip.pickupStation?.id, trip.pickup),
+    Dest_Reg_ID: resolveSharedStationNo(trip.dropoffStation?.id, trip.dropoff),
     readyFrom: trip.pickupTime,
     shouldArrivebefore: trip.arrivalTime,
     Ride_Type:
