@@ -19,6 +19,7 @@ export async function logRideStarted(
   const promises = tripIds.map((tripId) =>
     createLog({
       tripId,
+      rideId,
       userId: null,
       driverId,
       status: "active",

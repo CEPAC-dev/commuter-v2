@@ -7,6 +7,7 @@ import { validateMutationRequest } from "@/lib/security/request";
 import { enforceRateLimitByIdentity } from "@/lib/security/rateLimit";
 import { logLiveShareFailure } from "@/lib/liveShare/errors";
 import { Ride } from "@/models/Ride";
+import { RideLocationSample } from "@/models/RideLocationSample";
 import { Trip } from "@/models/Trip";
 import { DriverLocation } from "@/models/DriverLocation";
 import { createNotification } from "@/lib/notifications/createNotification";
@@ -27,6 +28,7 @@ type ResourceType = "ride" | "trip";
 type PickupEtaRide = Record<string, unknown> & { _id: Types.ObjectId };
 
 const PICKUP_ETA_CHECK_INTERVAL_MS = 60_000;
+const RIDE_LOCATION_HISTORY_RETENTION_MS = 90 * 24 * 60 * 60 * 1_000;
 
 async function getRoadEtaMinutes(
   origin: { lat: number; lng: number },
@@ -82,10 +84,7 @@ async function maybeNotifyUpcomingPickup(
   if (!upcomingPickup) return;
 
   const etaMinutes = await getRoadEtaMinutes(location, upcomingPickup.point);
-  if (
-    etaMinutes === null ||
-    !isPickupEtaWithinNotificationWindow(etaMinutes)
-  ) {
+  if (etaMinutes === null || !isPickupEtaWithinNotificationWindow(etaMinutes)) {
     return;
   }
 
@@ -174,7 +173,10 @@ export async function ingestDriverLocation(
   const validation = validateLocationInput(body);
   if (!validation.valid) {
     return NextResponse.json(
-      { error: validation.reason, ...(validation.errorCode ? { errorCode: validation.errorCode } : {}) },
+      {
+        error: validation.reason,
+        ...(validation.errorCode ? { errorCode: validation.errorCode } : {}),
+      },
       { status: 400 },
     );
   }
@@ -265,6 +267,14 @@ export async function ingestDriverLocation(
       location,
       now,
     });
+    if (subjectType === "ride") {
+      await RideLocationSample.create({
+        rideId: new Types.ObjectId(subjectId),
+        driverId: new Types.ObjectId(session.userId),
+        ...location,
+        expiresAt: new Date(now.getTime() + RIDE_LOCATION_HISTORY_RETENTION_MS),
+      });
+    }
     let realtimeAvailable = true;
     try {
       await publishTripDriverLocation(tripIds, {
@@ -393,10 +403,7 @@ export async function stopDriverLocation(
     await DriverLocation.deleteOne({ subjectType, subjectId });
     let realtimeAvailable = true;
     try {
-      await publishTripDriverLocationStopped(
-        tripIds,
-        new Date().toISOString(),
-      );
+      await publishTripDriverLocationStopped(tripIds, new Date().toISOString());
     } catch (error) {
       realtimeAvailable = false;
       logLiveShareFailure("[driver location stop realtime publish]", error);

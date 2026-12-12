@@ -5,6 +5,7 @@ import type { Types } from "mongoose";
 
 export interface CreateLogInput {
   tripId: Types.ObjectId | string;
+  rideId?: Types.ObjectId | string | null;
   userId: Types.ObjectId | string | null;
   driverId?: Types.ObjectId | string | null;
   status: string;
@@ -30,12 +31,17 @@ export async function createLog(input: CreateLogInput) {
 
     const {
       tripId,
+      rideId = null,
       userId,
       driverId = null,
       status,
       previousStatus = null,
       action,
       description,
+      stationIndex = null,
+      stationName = null,
+      boardingCount = null,
+      alightingCount = null,
       metadata = {},
       actorType = "system",
       actorId = null,
@@ -50,12 +56,17 @@ export async function createLog(input: CreateLogInput) {
     // Create log
     const log = await Log.create({
       tripId,
-      userId,
+      rideId,
+      userId: userId ?? trip.userId,
       driverId,
       status,
       previousStatus,
       action,
       description,
+      stationIndex,
+      stationName,
+      boardingCount,
+      alightingCount,
       metadata,
       actorType,
       actorId,

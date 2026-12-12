@@ -224,14 +224,15 @@ export const en = {
   "driver.route_details_desc": "Driver route and station breakdown",
   "driver.live_location.title": "Live driver location",
   "driver.live_location.privacy":
-    "While this trip is active, your location is shown to the passenger and anyone with their active tracking link. Keep this page open for updates.",
+    "While this ride is active, your location is shared with the passenger and anyone with their active tracking link. Ride location samples are retained for up to 90 days for authorized operations analysis. Keep this page open for updates.",
   "driver.live_location.sharing": "Your live location is being shared.",
   "driver.live_location.paused": "Location sharing is off.",
   "driver.live_location.start": "Start location sharing",
   "driver.live_location.stop": "Stop location sharing",
   "driver.live_location.required_to_start":
     "A current location is required to start the ride. Allow location access and try again.",
-  "driver.live_location.unavailable": "This browser cannot access your location.",
+  "driver.live_location.unavailable":
+    "This browser cannot access your location.",
   "driver.live_location.permission_error":
     "Location permission was denied. Allow access in your browser settings and try again.",
   "driver.live_location.timeout": "Location lookup timed out. Try again.",
@@ -269,7 +270,8 @@ export const en = {
   "driver.picked_up": "Picked up",
   "driver.alighted": "Alighted",
   "driver.confirm_alighted": "Confirm alighted",
-  "driver.alighting_required": "Confirm that each passenger has alighted before proceeding.",
+  "driver.alighting_required":
+    "Confirm that each passenger has alighted before proceeding.",
   "driver.no_show": "No show",
   "driver.confirm_arrival_for_wait": "Confirm arrival to start no-show wait",
   "driver.no_show_wait_countdown": "No-show wait remaining: {time}",
@@ -399,7 +401,7 @@ export const en = {
   "live_share.consent_bullet_driver_location":
     "your driver's live location while the trip is active, if they enable it",
   "live_share.consent_body":
-    "The link works for up to 24 hours and stops showing your location when your trip ends or you tap Stop sharing. We keep only your latest location, not a history. It is removed when you stop sharing, and in any case within about 48 hours of creating the link. Share the link only with people you trust, because anyone who has it can open it. Keep your browser open so your phone can keep sending your location.",
+    "The link works for up to 24 hours and stops showing your location when your trip ends or you tap Stop sharing. We keep only your own latest shared location, not its history; it is removed when you stop sharing and within about 48 hours of creating the link. If your driver's phone shares location during the active ride, ride-linked driver samples may be retained for up to 90 days for authorized operations analysis; link viewers see only the latest driver position. Share the link only with people you trust, because anyone who has it can open it. Keep your browser open so your phone can keep sending your location.",
   "live_share.consent_checkbox":
     "I understand and agree to share my live location through this link.",
   "live_share.share_message":
@@ -407,16 +409,16 @@ export const en = {
   "live_share.confirm": "Start sharing",
   "live_share.cancel": "Cancel",
   "privacy.notice": "Privacy notice",
-  "privacy.title": "Privacy notice: live location sharing",
+  "privacy.title": "Privacy notice: location and ride history",
   "privacy.collect_heading": "What we collect:",
   "privacy.collect_body":
-    "When you turn sharing on, your phone's browser sends your location every few seconds. If your driver enables live tracking for an active trip, their latest position is also relayed to viewers. We store only the latest positions (coordinates, accuracy, direction and time), not a travel history.",
+    "When you turn sharing on, your phone's browser sends your location every few seconds. During an active ride, the driver's phone also sends periodic location samples (coordinates, accuracy, direction, speed when available, and timestamps). Driver samples are retained for up to 90 days for authorized operations analysis; only the latest driver position is shown to tracking-link viewers. Your own shared location is stored as the latest point only.",
   "privacy.visibility_heading": "Who can see it:",
   "privacy.visibility_body":
-    "Anyone who has your link, without logging in: your live location while you share it, and your driver's live location while the trip is active if the driver enables it, plus your pickup and drop-off points and the driver's vehicle details. They cannot see your name, phone number or payment details.",
+    "Anyone who has your link, without logging in, can see your live location while you share it, your driver's latest live location while the ride is active if tracking is enabled, your pickup and drop-off points, and the driver's vehicle details. Retained driver location history is not available through the link and is restricted to authorized operations administrators. Link viewers cannot see your name, phone number or payment details.",
   "privacy.retention_heading": "How long:",
   "privacy.retention_body":
-    "The link works for up to 24 hours and stops showing location when the trip ends or you tap Stop sharing. Driver location is retained only as the latest point and stops being shown five minutes after the last update; automatic cleanup may take longer. Your passenger share record is deleted automatically about 48 hours after link creation (automatic cleanup can lag slightly).",
+    "The link works for up to 24 hours and stops showing location when the trip ends or you tap Stop sharing. The latest driver location stops being shown five minutes after the last update. Ride-linked driver location samples are automatically deleted after 90 days; database cleanup can lag. Your passenger share record is deleted automatically about 48 hours after link creation (cleanup can also lag).",
   "privacy.providers_heading": "Service providers:",
   "privacy.providers_body":
     "The map is loaded from {MAP_PROVIDER_NAME} by the browser of whoever opens the link, so that provider can see their IP address and the area they view. The route is calculated by {ROUTING_PROVIDER_NAME}, which receives the pickup and drop-off coordinates. Live location updates are relayed through Ably, which receives the coordinates needed to deliver them.",
@@ -1279,7 +1281,8 @@ export const en = {
     "Pick one or more days — trips repeat on each selected date.",
   "create.pick_one_day_note": "Choose one date for this trip.",
   "create.booking_dates_loading": "Loading available dates...",
-  "create.booking_dates_load_failed": "Could not load available dates. Refresh and try again.",
+  "create.booking_dates_load_failed":
+    "Could not load available dates. Refresh and try again.",
   "create.booking_create_failed": "Failed to create booking. Please try again.",
   "create.wallet_payment_failed": "Wallet payment failed. Please try again.",
   "create.payment_init_failed": "Failed to initiate payment. Please try again.",
