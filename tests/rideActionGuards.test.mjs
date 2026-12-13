@@ -35,6 +35,13 @@ test("repeated start on an active ride is idempotent", () => {
   });
 });
 
+test("assigned matched rides can be started by their driver", () => {
+  assert.deepEqual(getRideActionStatusDecision("start_ride", "matched"), {
+    kind: "allowed",
+    expectedStatus: "matched",
+  });
+});
+
 test("repeated end on a completed ride is idempotent", () => {
   assert.deepEqual(getRideActionStatusDecision("end_ride", "completed"), {
     kind: "idempotent",
@@ -45,63 +52,61 @@ test("unknown ride actions are rejected", () => {
   assert.deepEqual(getRideActionStatusDecision("unknown", "active"), {
     kind: "unknown_action",
   });
+});
 
-  test("an open incident blocks ride start and pickup actions", () => {
-    for (const action of [
-      "start_ride",
-      "pickup_arrived",
-      "passenger_picked_up",
-    ]) {
-      assert.equal(
-        getRideActionStatusDecision(action, action === "start_ride" ? "confirmed" : "active", true)
-          .kind,
-        "incident_open",
-      );
-    }
-  });
-
-  test("an open incident blocks boarding transitions but not alighting", () => {
+test("an open incident blocks ride start and pickup actions", () => {
+  for (const action of ["start_ride", "pickup_arrived", "passenger_picked_up"]) {
     assert.equal(
-      getRideActionStatusDecision("boarding_alighting", "active", true, true).kind,
+      getRideActionStatusDecision(
+        action,
+        action === "start_ride" ? "matched" : "active",
+        true,
+      ).kind,
       "incident_open",
     );
+  }
+  assert.equal(
+    getRideActionStatusDecision("start_ride", "confirmed", true).kind,
+    "incident_open",
+  );
+});
+
+test("an open incident blocks boarding transitions but not alighting", () => {
+  assert.equal(
+    getRideActionStatusDecision("boarding_alighting", "active", true, true).kind,
+    "incident_open",
+  );
+  assert.equal(
+    getRideActionStatusDecision("boarding_alighting", "active", true, false).kind,
+    "allowed",
+  );
+  assert.equal(
+    getRideActionStatusDecision("station_arrived", "active", true, true).kind,
+    "incident_open",
+  );
+  assert.equal(
+    getRideActionStatusDecision("station_arrived", "active", true, false).kind,
+    "allowed",
+  );
+});
+
+test("no-show, alighting-only station actions, and ending remain allowed", () => {
+  for (const action of ["no_show", "station_arrived", "end_ride"]) {
     assert.equal(
-      getRideActionStatusDecision("boarding_alighting", "active", true, false).kind,
+      getRideActionStatusDecision(action, "active", true, false).kind,
       "allowed",
     );
-    assert.equal(
-      getRideActionStatusDecision("station_arrived", "active", true, true).kind,
-      "incident_open",
-    );
-    assert.equal(
-      getRideActionStatusDecision("station_arrived", "active", true, false).kind,
-      "allowed",
-    );
-  });
+  }
+});
 
-  test("no-show, alighting-only station actions, and ending remain allowed", () => {
-    for (const action of ["no_show", "station_arrived", "end_ride"]) {
-      assert.equal(
-        getRideActionStatusDecision(
-          action,
-          action === "end_ride" ? "active" : "active",
-          true,
-          false,
-        ).kind,
-        "allowed",
-      );
-    }
-  });
-
-  test("pickup intent helper only blocks pickup transitions", () => {
-    assert.equal(
-      shouldBlockRideActionForOpenIncident("station_arrived", true, true),
-      true,
-    );
-    assert.equal(
-      shouldBlockRideActionForOpenIncident("station_arrived", true, false),
-      false,
-    );
-    assert.equal(shouldBlockRideActionForOpenIncident("end_ride", true), false);
-  });
+test("pickup intent helper only blocks pickup transitions", () => {
+  assert.equal(
+    shouldBlockRideActionForOpenIncident("station_arrived", true, true),
+    true,
+  );
+  assert.equal(
+    shouldBlockRideActionForOpenIncident("station_arrived", true, false),
+    false,
+  );
+  assert.equal(shouldBlockRideActionForOpenIncident("end_ride", true), false);
 });

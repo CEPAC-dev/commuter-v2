@@ -1,5 +1,5 @@
 export const RIDE_ACTION_ALLOWED_STATUSES = {
-  start_ride: ["confirmed"],
+  start_ride: ["matched", "confirmed"],
   station_arrived: ["active"],
   boarding_alighting: ["active"],
   pickup_arrived: ["active"],
