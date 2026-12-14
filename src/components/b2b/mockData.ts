@@ -56,6 +56,7 @@ export const moduleTables: Record<string, { headers: string[]; rows: string[][] 
   contracts: { headers: ["Contract", "Provider", "Term", "Value", "State"], rows: [["CTR-2026-11", "Riyadh Mobility Services", "Jan–Dec 2026", "SAR 1.2M", "Active"], ["CTR-2026-08", "Executive Transport Co.", "Apr–Sep 2026", "SAR 480K", "Active"], ["CTR-2026-05", "Airport Transfer Network", "Jul–Dec 2026", "SAR 320K", "Renewal"]] },
   pricing: { headers: ["Tariff", "Vehicle category", "Per km", "Base fare", "State"], rows: [["Standard business", "Sedan", "SAR 3.60", "SAR 12", "Active"], ["Shared route", "Van", "SAR 2.20", "SAR 8", "Active"], ["Executive", "Premium SUV", "SAR 6.50", "SAR 28", "Draft"]] },
   coverage: { headers: ["Point / area", "Type", "Daily demand", "Service window", "State"], rows: [["KAFD Metro Station", "Meeting point", "86 requests", "05:30–23:30", "Active"], ["Al Olaya business district", "Coverage zone", "142 requests", "24 hours", "Active"], ["King Khalid Airport T5", "Meeting point", "38 requests", "06:00–22:00", "Review"]] },
+  support: { headers: ["Ticket", "Passenger / trip", "Category", "Assigned to", "Resolution"], rows: [["SUP-662", "Noura Al-Qahtani · TRP-58290", "Pickup delay", "Huda Al-Qahtani", "Open"], ["SUP-658", "Faisal Al-Harbi · TRP-58261", "No-show review", "Mazen Al-Salem", "Investigating"], ["SUP-649", "Sara Al-Mutairi · TRP-58244", "Driver rating", "Huda Al-Qahtani", "Resolved"]] },
 };
 
 export const nav = {
