@@ -6,10 +6,12 @@ export type Employee = {
   phone: string; budget: number; spent: number; eligible: boolean; category: string;
 };
 
+export type TripPoint = { lat: number; lng: number };
+
 export type Trip = {
   id: string; employee: string; employeeAr: string; driver: string; vehicle: string;
   pickup: string; pickupAr: string; dropoff: string; dropoffAr: string; status: "completed" | "ongoing" | "scheduled" | "delayed" | "cancelled";
-  fare: number; time: string; distance: string;
+  fare: number; time: string; distance: string; pickupCoordinates?: TripPoint; dropoffCoordinates?: TripPoint;
 };
 
 export const employees: Employee[] = [
@@ -21,12 +23,24 @@ export const employees: Employee[] = [
 ];
 
 export const trips: Trip[] = [
-  { id: "TRP-58291", employee: "Faisal Al-Harbi", employeeAr: "فيصل الحربي", driver: "Mohammed Al-Zahrani", vehicle: "Toyota Camry · RYD 4821", pickup: "KAFD Metro Station", pickupAr: "محطة مترو كافد", dropoff: "Al Olaya", dropoffAr: "العليا", status: "ongoing", fare: 42.5, time: "08:20", distance: "11.8 km" },
-  { id: "TRP-58290", employee: "Noura Al-Qahtani", employeeAr: "نورة القحطاني", driver: "Ahmed Al-Ghamdi", vehicle: "Hyundai Staria · RYD 9284", pickup: "Al Sulaymaniyah", pickupAr: "السليمانية", dropoff: "King Khalid Airport", dropoffAr: "مطار الملك خالد", status: "scheduled", fare: 86, time: "09:00", distance: "27.1 km" },
-  { id: "TRP-58286", employee: "Sara Al-Mutairi", employeeAr: "سارة المطيري", driver: "Yousef Al-Anazi", vehicle: "Toyota Camry · RYD 1704", pickup: "Al Malqa", pickupAr: "الملقا", dropoff: "Al Nakheel", dropoffAr: "النخيل", status: "completed", fare: 38, time: "07:35", distance: "9.4 km" },
-  { id: "TRP-58277", employee: "Khalid Al-Otaibi", employeeAr: "خالد العتيبي", driver: "Sultan Al-Mutairi", vehicle: "Hyundai H1 · RYD 6619", pickup: "Al Narjis", pickupAr: "النرجس", dropoff: "Al Rawdah", dropoffAr: "الروضة", status: "delayed", fare: 59, time: "07:10", distance: "18.6 km" },
-  { id: "TRP-58270", employee: "Omar Al-Dosari", employeeAr: "عمر الدوسري", driver: "—", vehicle: "—", pickup: "Al Malaz", pickupAr: "الملز", dropoff: "Al Sahafah", dropoffAr: "الصحافة", status: "cancelled", fare: 0, time: "06:55", distance: "—" },
+  { id: "TRP-58291", employee: "Faisal Al-Harbi", employeeAr: "فيصل الحربي", driver: "Mohammed Al-Zahrani", vehicle: "Toyota Camry · RYD 4821", pickup: "KAFD Metro Station", pickupAr: "محطة مترو كافد", dropoff: "Al Olaya", dropoffAr: "العليا", status: "ongoing", fare: 42.5, time: "08:20", distance: "11.8 km", pickupCoordinates: { lat: 24.7673, lng: 46.6437 }, dropoffCoordinates: { lat: 24.7116, lng: 46.6743 } },
+  { id: "TRP-58290", employee: "Noura Al-Qahtani", employeeAr: "نورة القحطاني", driver: "Ahmed Al-Ghamdi", vehicle: "Hyundai Staria · RYD 9284", pickup: "Al Sulaymaniyah", pickupAr: "السليمانية", dropoff: "King Khalid Airport", dropoffAr: "مطار الملك خالد", status: "scheduled", fare: 86, time: "09:00", distance: "27.1 km", pickupCoordinates: { lat: 24.7009, lng: 46.6933 }, dropoffCoordinates: { lat: 24.9578, lng: 46.6989 } },
+  { id: "TRP-58286", employee: "Sara Al-Mutairi", employeeAr: "سارة المطيري", driver: "Yousef Al-Anazi", vehicle: "Toyota Camry · RYD 1704", pickup: "Al Malqa", pickupAr: "الملقا", dropoff: "Al Nakheel", dropoffAr: "النخيل", status: "completed", fare: 38, time: "07:35", distance: "9.4 km", pickupCoordinates: { lat: 24.8072, lng: 46.6125 }, dropoffCoordinates: { lat: 24.7557, lng: 46.6278 } },
+  { id: "TRP-58277", employee: "Khalid Al-Otaibi", employeeAr: "خالد العتيبي", driver: "Sultan Al-Mutairi", vehicle: "Hyundai H1 · RYD 6619", pickup: "Al Narjis", pickupAr: "النرجس", dropoff: "Al Rawdah", dropoffAr: "الروضة", status: "delayed", fare: 59, time: "07:10", distance: "18.6 km", pickupCoordinates: { lat: 24.871, lng: 46.65 }, dropoffCoordinates: { lat: 24.7184, lng: 46.7578 } },
+  { id: "TRP-58270", employee: "Omar Al-Dosari", employeeAr: "عمر الدوسري", driver: "—", vehicle: "—", pickup: "Al Malaz", pickupAr: "الملز", dropoff: "Al Sahafah", dropoffAr: "الصحافة", status: "cancelled", fare: 0, time: "06:55", distance: "—", pickupCoordinates: { lat: 24.6735, lng: 46.7388 }, dropoffCoordinates: { lat: 24.7994, lng: 46.6429 } },
 ];
+
+export function getTripPoints(trip: Trip): {
+  pickup: TripPoint;
+  dropoff: TripPoint;
+} {
+  const seededTrip = trips.find((candidate) => candidate.id === trip.id);
+  const center = { lat: 24.7136, lng: 46.6753 };
+  return {
+    pickup: trip.pickupCoordinates ?? seededTrip?.pickupCoordinates ?? center,
+    dropoff: trip.dropoffCoordinates ?? seededTrip?.dropoffCoordinates ?? center,
+  };
+}
 
 export const vehicles = [
   ["RYD 4821", "Toyota Camry", "Sedan", "Available", "Mohammed Al-Zahrani"],
