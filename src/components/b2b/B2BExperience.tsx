@@ -52,11 +52,14 @@ import {
   drivers,
   moduleTables,
   nav,
+  getTripPoints,
   type B2BLang,
   type B2BRole,
   type Employee,
   type Trip,
 } from "./mockData";
+import RouteMapOsm from "@/components/shared/RouteMapOsmLoader";
+import LiveFleetMap from "./B2BMaps";
 import { Badge as UiBadge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -68,8 +71,18 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table";
+import {
+  Dialog as UiDialog,
+  DialogContent,
+  DialogDescription,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
 
-type Key = (typeof nav.corporate)[number] | (typeof nav.operations)[number];
+export type B2BSection =
+  | (typeof nav.corporate)[number]
+  | (typeof nav.operations)[number];
+type Key = B2BSection;
 
 const copy: Record<B2BLang, Record<string, string>> = {
   ar: {
@@ -133,6 +146,10 @@ const copy: Record<B2BLang, Record<string, string>> = {
     amount: "المبلغ",
     status: "الحالة",
     action: "إجراء",
+    id: "المعرف",
+    route: "المسار",
+    time: "الوقت",
+    distance: "المسافة",
     department: "الإدارة",
     employee: "الموظف",
     driver: "السائق",
@@ -203,6 +220,10 @@ const copy: Record<B2BLang, Record<string, string>> = {
     amount: "Amount",
     status: "Status",
     action: "Action",
+    id: "ID",
+    route: "Route",
+    time: "Time",
+    distance: "Distance",
     department: "Department",
     employee: "Employee",
     driver: "Driver",
@@ -244,6 +265,11 @@ const monthly = [
   { m: "Jun", trips: 720, spent: 55 },
 ];
 
+function b2bUrl(role: B2BRole, section: Key, lang: B2BLang) {
+  const portal = role === "operations" ? "operations" : "authority";
+  return `/b2b/${portal}/${section}?lang=${lang}`;
+}
+
 function sar(value: number, lang: B2BLang) {
   return lang === "ar"
     ? `${value.toLocaleString("ar-SA")} ر.س`
@@ -263,11 +289,19 @@ function statusTone(status: string) {
       : "bg-amber-50 text-amber-700";
 }
 
-export default function B2BExperience({ initialSection = "overview" }: { initialSection?: Key }) {
+export default function B2BExperience({
+  initialSection = "overview",
+  initialRole = "corporate",
+  initialLang = "ar",
+}: {
+  initialSection?: Key;
+  initialRole?: B2BRole;
+  initialLang?: B2BLang;
+}) {
   const router = useRouter();
-  const [lang, setLang] = useState<B2BLang>("ar");
-  const [role, setRole] = useState<B2BRole>("corporate");
-  const [section, setSection] = useState<Key>(initialSection);
+  const lang = initialLang;
+  const role = initialRole;
+  const section = initialSection;
   const [collapsed, setCollapsed] = useState(false);
   const [search, setSearch] = useState("");
   const [employees, setEmployees] = useState<Employee[]>(initialEmployees);
@@ -301,14 +335,21 @@ export default function B2BExperience({ initialSection = "overview" }: { initial
     const id = window.setTimeout(() => setToast(""), 2600);
     return () => window.clearTimeout(id);
   }, [toast]);
-  useEffect(() => { const id = window.setTimeout(() => setSection(initialSection), 0); return () => window.clearTimeout(id); }, [initialSection]);
   const setDemo = (message: string) => setToast(message);
   const navItems = nav[role];
   const title = t(section);
   const sectionKey = (key: Key) => {
-    setSection(key);
     setSearch("");
-    router.push(key === "overview" ? "/b2b" : `/b2b/${key}`);
+    router.push(b2bUrl(role, key, lang), { scroll: false });
+  };
+  const switchPortal = () => {
+    const nextRole = role === "corporate" ? "operations" : "corporate";
+    setSearch("");
+    router.push(b2bUrl(nextRole, "overview", lang), { scroll: false });
+  };
+  const switchLanguage = () => {
+    const nextLang = lang === "ar" ? "en" : "ar";
+    router.replace(b2bUrl(role, section, nextLang), { scroll: false });
   };
   return (
     <div
@@ -374,9 +415,7 @@ export default function B2BExperience({ initialSection = "overview" }: { initial
             })}
           </nav>
           <button
-            onClick={() =>
-              setRole(role === "corporate" ? "operations" : "corporate")
-            }
+            onClick={switchPortal}
             className="flex items-center gap-3 rounded-xl border border-[#cde9e4] bg-white px-3 py-3 text-sm font-bold text-[#087d70] hover:bg-[#e7f5f3]"
           >
             <Building2 size={18} />
@@ -411,7 +450,7 @@ export default function B2BExperience({ initialSection = "overview" }: { initial
             </div>
             <div className="flex items-center gap-2">
               <button
-                onClick={() => setLang(lang === "ar" ? "en" : "ar")}
+                onClick={switchLanguage}
                 className="inline-flex items-center gap-2 rounded-2xl bg-white/75 px-3 py-2 text-xs font-bold shadow-sm hover:bg-white"
               >
                 <Globe2 size={16} />
@@ -739,24 +778,48 @@ function TripRows({
   trips,
   lang,
   t,
+  showHeaders = false,
+  onShowDetails,
 }: {
   trips: Trip[];
   lang: B2BLang;
   t: (x: string) => string;
+  showHeaders?: boolean;
+  onShowDetails?: (trip: Trip) => void;
 }) {
   return (
-    <Table className="min-w-[620px] text-right">
+    <Table
+      className={`${showHeaders ? "min-w-[980px]" : "min-w-[760px]"} text-right`}
+    >
+      {showHeaders && (
+        <TableHeader className="text-xs text-slate-500">
+          <TableRow>
+            <TableHead className="p-4 text-right">{t("id")}</TableHead>
+            <TableHead className="p-4 text-right">{t("employee")}</TableHead>
+            <TableHead className="p-4 text-right">{t("route")}</TableHead>
+            <TableHead className="p-4 text-right">{t("time")}</TableHead>
+            <TableHead className="p-4 text-right">{t("distance")}</TableHead>
+            <TableHead className="p-4 text-right">{t("status")}</TableHead>
+            <TableHead className="p-4 text-right">{t("amount")}</TableHead>
+            {onShowDetails && (
+              <TableHead className="p-4 text-right">{t("details")}</TableHead>
+            )}
+          </TableRow>
+        </TableHeader>
+      )}
       <TableBody>
         {trips.map((trip) => (
           <TableRow
             key={trip.id}
             className="border-t border-b-0 border-slate-100"
           >
+            <TableCell className="p-4 font-mono text-xs font-bold text-slate-500">
+              {trip.id}
+            </TableCell>
             <TableCell className="p-4">
               <p className="font-bold">
                 {lang === "ar" ? trip.employeeAr : trip.employee}
               </p>
-              <p className="mt-1 text-xs text-slate-400">{trip.id}</p>
             </TableCell>
             <TableCell className="p-4">
               <p className="font-semibold">
@@ -768,7 +831,8 @@ function TripRows({
             </TableCell>
             <TableCell className="p-4 text-xs text-slate-500">
               {trip.time}
-              <br />
+            </TableCell>
+            <TableCell className="p-4 text-xs text-slate-500">
               {trip.distance}
             </TableCell>
             <TableCell className="p-4">
@@ -777,6 +841,18 @@ function TripRows({
             <TableCell className="p-4 font-bold">
               {sar(trip.fare, lang)}
             </TableCell>
+            {onShowDetails && (
+              <TableCell className="p-4">
+                <Button
+                  type="button"
+                  variant="link"
+                  onClick={() => onShowDetails(trip)}
+                  className="h-auto p-0 text-xs font-bold text-[#087d70] underline decoration-[#087d70]/40 underline-offset-4 hover:bg-transparent hover:text-[#06685f]"
+                >
+                  {t("details")}
+                </Button>
+              </TableCell>
+            )}
           </TableRow>
         ))}
       </TableBody>
@@ -948,6 +1024,7 @@ function Trips({
         .toLowerCase()
         .includes(search.toLowerCase()),
   );
+  const selectedPoints = selected ? getTripPoints(selected) : null;
   const labelFor = (value: string) =>
     value === "all"
       ? t("all")
@@ -970,8 +1047,13 @@ function Trips({
           </button>
         ))}
       </div>
-      <TripRows trips={list} lang={lang} t={t} />
-      <div className="flex flex-wrap gap-2 px-5 pb-2">{list.map((trip) => <button type="button" key={trip.id} onClick={() => setSelected(trip)} className="rounded-full bg-[#e7f5f3] px-3 py-1.5 text-xs font-bold text-[#087d70]">{trip.id} · {t("details")}</button>)}</div>
+      <TripRows
+        trips={list}
+        lang={lang}
+        t={t}
+        showHeaders={kind === "trips"}
+        onShowDetails={kind === "trips" ? setSelected : undefined}
+      />
       {list.length === 0 && (
         <p className="p-10 text-center text-sm text-slate-400">
           {t("noResults")}
@@ -985,7 +1067,78 @@ function Trips({
           {t("dispatch")}
         </button>
       </div>
-      {selected && <section className="mx-5 mb-5 grid overflow-hidden rounded-2xl bg-[#f3f8f7] lg:grid-cols-[1.1fr_.9fr]"><div className="relative min-h-[250px] bg-[#dcebea] p-5"><button type="button" onClick={() => setSelected(null)} className="absolute end-4 top-4 z-10 rounded-lg bg-white/90 p-2 text-slate-500"><X size={17}/></button><div className="absolute inset-0 opacity-50 [background-image:linear-gradient(45deg,transparent_48%,#fff_49%,#fff_51%,transparent_52%)] [background-size:75px_75px]"/><div className="absolute left-[18%] top-[58%] h-1 w-[55%] rotate-[-18deg] bg-[#087d70]"/><span className="absolute left-[15%] top-[59%] grid h-9 w-9 place-items-center rounded-full bg-[#00C2A8] text-xs font-black text-white">1</span><span className="absolute left-[68%] top-[34%] grid h-9 w-9 place-items-center rounded-full bg-[#0B1E3D] text-xs font-black text-white">2</span><p className="relative text-xs font-bold text-[#087d70]">{lang === "ar" ? "المسار الفعلي · متابعة تجريبية" : "Actual route · demo tracking"}</p></div><div className="p-5"><div className="flex items-start justify-between"><div><p className="text-xs font-bold text-[#087d70]">{selected.id}</p><h3 className="mt-1 text-lg font-extrabold">{lang === "ar" ? selected.pickupAr : selected.pickup} → {lang === "ar" ? selected.dropoffAr : selected.dropoff}</h3></div><Badge value={selected.status} lang={lang} t={t}/></div><div className="mt-5 grid grid-cols-2 gap-3 text-sm"><div><p className="text-xs text-slate-500">{t("employee")}</p><p className="font-bold">{lang === "ar" ? selected.employeeAr : selected.employee}</p></div><div><p className="text-xs text-slate-500">{t("driver")}</p><p className="font-bold">{selected.driver}</p></div><div><p className="text-xs text-slate-500">{t("vehicle")}</p><p className="font-bold">{selected.vehicle}</p></div><div><p className="text-xs text-slate-500">{lang === "ar" ? "المسافة · الوقت · التكلفة" : "Distance · ETA · cost"}</p><p className="font-bold">{selected.distance} · 24 min · {sar(selected.fare, lang)}</p></div></div></div></section>}
+      <UiDialog
+        open={selected !== null}
+        onOpenChange={(open) => {
+          if (!open) setSelected(null);
+        }}
+      >
+        {selected && selectedPoints && (
+          <DialogContent className="max-h-[90vh] max-w-[calc(100%-1rem)] overflow-y-auto p-0 sm:max-w-5xl">
+            <DialogHeader className="border-b border-slate-100 p-5 pe-14">
+              <DialogTitle className="text-lg font-extrabold">
+                {lang === "ar" ? "تفاصيل الرحلة" : "Trip details"} · {selected.id}
+              </DialogTitle>
+              <DialogDescription>
+                {lang === "ar"
+                  ? `${selected.pickupAr} إلى ${selected.dropoffAr}`
+                  : `${selected.pickup} to ${selected.dropoff}`}
+              </DialogDescription>
+            </DialogHeader>
+            <div className="grid gap-5 p-5 lg:grid-cols-[1.25fr_.75fr]">
+              <div className="h-[320px] overflow-hidden rounded-xl border border-slate-200 sm:h-[390px]">
+                <RouteMapOsm
+                  pickup={selectedPoints.pickup}
+                  dropoff={selectedPoints.dropoff}
+                  height={390}
+                  rounded={12}
+                  interactive
+                />
+              </div>
+              <div className="space-y-4">
+                <div className="flex items-center justify-between gap-3">
+                  <p className="text-sm font-extrabold">
+                    {lang === "ar" ? "بيانات الرحلة" : "Ride information"}
+                  </p>
+                  <Badge value={selected.status} lang={lang} t={t} />
+                </div>
+                <div className="space-y-3 rounded-xl bg-[#f6fffd] p-4 text-sm">
+                  <div>
+                    <p className="text-xs text-slate-500">{t("employee")}</p>
+                    <p className="mt-1 font-bold">
+                      {lang === "ar"
+                        ? selected.employeeAr
+                        : selected.employee}
+                    </p>
+                  </div>
+                  <div>
+                    <p className="text-xs text-slate-500">{t("driver")}</p>
+                    <p className="mt-1 font-bold">{selected.driver}</p>
+                  </div>
+                  <div>
+                    <p className="text-xs text-slate-500">{t("vehicle")}</p>
+                    <p className="mt-1 font-bold">{selected.vehicle}</p>
+                  </div>
+                  <div className="grid grid-cols-2 gap-3">
+                    <div>
+                      <p className="text-xs text-slate-500">{t("time")}</p>
+                      <p className="mt-1 font-bold">{selected.time}</p>
+                    </div>
+                    <div>
+                      <p className="text-xs text-slate-500">{t("distance")}</p>
+                      <p className="mt-1 font-bold">{selected.distance}</p>
+                    </div>
+                  </div>
+                  <div>
+                    <p className="text-xs text-slate-500">{t("amount")}</p>
+                    <p className="mt-1 font-bold">{sar(selected.fare, lang)}</p>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </DialogContent>
+        )}
+      </UiDialog>
     </section>
   );
 }
@@ -1039,41 +1192,7 @@ function LiveDispatch({
         </div>
         <div className="mt-4 rounded-xl bg-[#fff3d9] p-3"><p className="text-xs font-extrabold text-[#8a5a00]">{lang === "ar" ? "اقتراح التوزيع" : "Dispatch suggestion"}</p><p className="mt-1 text-xs text-slate-600">{lang === "ar" ? "انقل RYD 1704 إلى منطقة العليا؛ الطلب المتوقع +22% خلال 30 دقيقة." : "Move RYD 1704 to Al Olaya; expected demand +22% in the next 30 min."}</p><Button onClick={onDispatch} size="sm" className="mt-3 rounded-lg bg-[#087d70] text-xs text-white hover:bg-[#06685f]">{lang === "ar" ? "تطبيق الاقتراح" : "Apply suggestion"}</Button></div>
       </section>
-      <section className="relative min-h-[580px] overflow-hidden rounded-2xl bg-[#dae5e8] shadow-inner">
-        <div className="absolute inset-0 opacity-60 [background-image:linear-gradient(30deg,transparent_49%,#fff_50%,transparent_51%),linear-gradient(115deg,transparent_49%,#fff_50%,transparent_51%),linear-gradient(0deg,transparent_49%,#fff_50%,transparent_51%)] [background-size:180px_150px,210px_180px,140px_115px]" />
-        <div className="absolute left-[15%] top-[12%] h-[68%] w-[68%] rounded-[40%] border-[5px] border-[#00a986] border-dashed opacity-80" />
-        <div className="absolute left-[28%] top-[32%] h-[4px] w-[50%] rotate-[22deg] bg-[#0B1E3D]" />
-        <div className="absolute left-[34%] top-[34%] rounded-full bg-[#00C2A8] px-2 py-1 text-[10px] font-black text-white">
-          KAFD
-        </div>
-        <div className="absolute left-[68%] top-[49%] rounded-full bg-[#f5a623] px-2 py-1 text-[10px] font-black text-white">
-          العليا
-        </div>
-        {[
-          ["20%", "56%", "#00C2A8", "RYD 4821"],
-          ["52%", "24%", "#2d6cdf", "RYD 9284"],
-          ["65%", "68%", "#f5a623", "RYD 1704"],
-          ["37%", "74%", "#ec4964", "RYD 6619"],
-        ].map(([left, top, color, label]) => (
-          <div
-            key={label}
-            style={{ left, top, background: color }}
-            className="absolute grid h-10 w-10 place-items-center rounded-full border-4 border-white text-[9px] font-black text-white shadow-lg"
-          >
-            <Car size={16} />
-            <span className="absolute top-11 whitespace-nowrap rounded bg-white px-2 py-1 text-[9px] text-[#0B1E3D] shadow">
-              {label}
-            </span>
-          </div>
-        ))}
-        <div className="absolute bottom-5 right-5 rounded-xl bg-white/95 p-3 shadow">
-          <p className="text-xs font-black">Riyadh live network</p>
-          <p className="mt-1 text-[11px] text-slate-500">
-            42 vehicles · updated now
-          </p>
-        </div>
-        <div className="absolute left-5 top-5 rounded-xl bg-white/95 p-3 shadow"><p className="text-[11px] font-black">{lang === "ar" ? "خريطة الطلب الحراري" : "Demand heatmap"}</p><div className="mt-2 grid grid-cols-3 gap-1">{["bg-[#00c2a8]/30", "bg-[#f5a623]/50", "bg-[#ec4964]/70", "bg-[#00c2a8]/50", "bg-[#f5a623]/75", "bg-[#00c2a8]/20"].map((color, index) => <i key={index} className={`h-4 w-4 rounded-sm ${color}`}/>)}</div></div>
-      </section>
+      <LiveFleetMap trips={trips} lang={lang} />
       <section className="order-3 rounded-2xl border border-slate-100 bg-white p-5 shadow-sm">
         <h2 className="font-extrabold">{t("liveVehicles")}</h2>
         <p className="mt-1 text-xs text-slate-500">
