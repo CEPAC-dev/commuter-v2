@@ -5,19 +5,39 @@ import type { LayerGroup, Map as LeafletMap } from "leaflet";
 import { Activity, Car, Flame, Layers3, Pause, Play } from "lucide-react";
 import OsmMapCanvas, { type OsmPoint } from "@/components/map/OsmMapCanvas";
 import { Button } from "@/components/ui/button";
-import {
-  getTripPoints,
-  type B2BLang,
-  type Trip,
-} from "./mockData";
+import { getTripPoints, type B2BLang, type Trip } from "./mockData";
 
 const RIYADH = { lat: 24.7136, lng: 46.6753 };
 
 const demandZones = [
-  { label: "KAFD", labelAr: "كافد", point: { lat: 24.7673, lng: 46.6437 }, count: 42, level: "high" },
-  { label: "Al Olaya", labelAr: "العليا", point: { lat: 24.7116, lng: 46.6743 }, count: 35, level: "high" },
-  { label: "King Abdullah Financial District", labelAr: "حي السفارات", point: { lat: 24.6851, lng: 46.6264 }, count: 23, level: "medium" },
-  { label: "Al Malqa", labelAr: "الملقا", point: { lat: 24.8072, lng: 46.6125 }, count: 16, level: "low" },
+  {
+    label: "KAFD",
+    labelAr: "كافد",
+    point: { lat: 24.7673, lng: 46.6437 },
+    count: 42,
+    level: "high",
+  },
+  {
+    label: "Al Olaya",
+    labelAr: "العليا",
+    point: { lat: 24.7116, lng: 46.6743 },
+    count: 35,
+    level: "high",
+  },
+  {
+    label: "King Abdullah Financial District",
+    labelAr: "حي السفارات",
+    point: { lat: 24.6851, lng: 46.6264 },
+    count: 23,
+    level: "medium",
+  },
+  {
+    label: "Al Malqa",
+    labelAr: "الملقا",
+    point: { lat: 24.8072, lng: 46.6125 },
+    count: 16,
+    level: "low",
+  },
 ] as const;
 
 const SERVICE_ZONE: [number, number][] = [
@@ -155,7 +175,9 @@ export default function LiveFleetMap({
         fillColor: "#00c2a8",
         fillOpacity: 0.035,
       })
-        .bindTooltip(lang === "ar" ? "نطاق التغطية التجريبي" : "Demo service coverage")
+        .bindTooltip(
+          lang === "ar" ? "نطاق التغطية التجريبي" : "Demo service coverage",
+        )
         .addTo(coverage);
 
       const animatedMarkers: {
@@ -183,12 +205,10 @@ export default function LiveFleetMap({
             dashArray: moving ? undefined : "5 7",
           },
         ).addTo(vehicleLayer);
-        const destination =
-          lang === "ar" ? trip.dropoffAr : trip.dropoff;
-        const direction =
-          moving
-            ? `${lang === "ar" ? "متجه إلى" : "Heading to"} ${escapeHtml(destination)}`
-            : translatedStatus(trip.status, lang);
+        const destination = lang === "ar" ? trip.dropoffAr : trip.dropoff;
+        const direction = moving
+          ? `${lang === "ar" ? "متجه إلى" : "Heading to"} ${escapeHtml(destination)}`
+          : translatedStatus(trip.status, lang);
         const tooltip = `<div style="min-width:160px"><strong>${escapeHtml(trip.vehicle)}</strong><br>${escapeHtml(trip.driver)}<br>${direction}</div>`;
         const icon = L.divIcon({
           className: "",
@@ -368,7 +388,7 @@ export default function LiveFleetMap({
           className="absolute inset-0"
           onReady={onReady}
         />
-        <div className="pointer-events-none absolute start-3 top-3 z-[1000] rounded-xl border border-white/80 bg-white/95 px-3 py-2 shadow-lg backdrop-blur">
+        <div className="pointer-events-none absolute start-3 top-3 z-[10] rounded-xl border border-white/80 bg-white/95 px-3 py-2 shadow-lg backdrop-blur">
           <p className="text-xs font-extrabold text-[#0B1E3D]">
             Riyadh · OpenStreetMap
           </p>
