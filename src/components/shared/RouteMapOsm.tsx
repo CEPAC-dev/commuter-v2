@@ -26,6 +26,8 @@ interface Props {
     heading?: number | null;
     stale?: boolean;
   };
+  simulateDriver?: boolean;
+  simulationLabel?: string;
 }
 
 const PICKUP_ICON = svgIcon(
@@ -89,10 +91,13 @@ export default function RouteMapOsm({
   showRecenterControl = false,
   recenterLabel = "Recenter map",
   driverLocation,
+  simulateDriver = false,
+  simulationLabel = "Active driver · live simulation",
 }: Props) {
   const [map, setMap] = useState<L.Map | null>(null);
   const [path, setPath] = useState<LatLng[] | null>(null);
   const driverMarkerRef = useRef<L.Marker | null>(null);
+  const simulatedDriverMarkerRef = useRef<L.Marker | null>(null);
   const routeBoundsRef = useRef<L.LatLngBounds | null>(null);
   const userInteractedRef = useRef(false);
   const includedInitialDriverRef = useRef(false);
@@ -360,10 +365,79 @@ export default function RouteMapOsm({
     driverStale,
   ]);
 
+  useEffect(() => {
+    if (!map || !simulateDriver || !ok) {
+      simulatedDriverMarkerRef.current?.remove();
+      simulatedDriverMarkerRef.current = null;
+      return;
+    }
+
+    const route =
+      routeCoordinates && routeCoordinates.length > 1
+        ? routeCoordinates
+        : path?.length
+          ? path
+          : [pickup, dropoff];
+    const icon = L.divIcon({
+      className: "",
+      html: '<div style="display:grid;place-items:center;width:36px;height:36px;border:3px solid #fff;border-radius:50%;background:#087d70;box-shadow:0 2px 10px rgba(11,30,61,.35)"><svg xmlns="http://www.w3.org/2000/svg" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 17h14l1.5-6-2-5h-13l-2 5z"/><path d="M4 11h16M7 17v2m10-2v2"/><circle cx="7.5" cy="17" r="1"/><circle cx="16.5" cy="17" r="1"/></svg></div>',
+      iconSize: [36, 36],
+      iconAnchor: [18, 18],
+    });
+    const marker = L.marker([pickup.lat, pickup.lng], {
+      icon,
+      keyboard: false,
+      zIndexOffset: 1_100,
+      title: "Simulated active driver",
+    })
+      .bindTooltip(simulationLabel, {
+        direction: "top",
+        offset: [0, -16],
+      })
+      .addTo(map);
+    simulatedDriverMarkerRef.current = marker;
+
+    const frameDurationMs = 24_000;
+    const startedAt = performance.now();
+    const intervalId = window.setInterval(() => {
+      const progress = ((performance.now() - startedAt) % frameDurationMs) /
+        frameDurationMs;
+      const scaled = progress * (route.length - 1);
+      const startIndex = Math.floor(scaled);
+      const endIndex = Math.min(route.length - 1, startIndex + 1);
+      const fraction = scaled - startIndex;
+      const start = route[startIndex];
+      const end = route[endIndex];
+      marker.setLatLng([
+        start.lat + (end.lat - start.lat) * fraction,
+        start.lng + (end.lng - start.lng) * fraction,
+      ]);
+    }, 120);
+
+    return () => {
+      window.clearInterval(intervalId);
+      marker.remove();
+      if (simulatedDriverMarkerRef.current === marker) {
+        simulatedDriverMarkerRef.current = null;
+      }
+    };
+  }, [
+    map,
+    ok,
+    path,
+    pickup,
+    dropoff,
+    routeCoordinates,
+    simulateDriver,
+    simulationLabel,
+  ]);
+
   useEffect(
     () => () => {
       driverMarkerRef.current?.remove();
       driverMarkerRef.current = null;
+      simulatedDriverMarkerRef.current?.remove();
+      simulatedDriverMarkerRef.current = null;
       routeBoundsRef.current = null;
     },
     [],

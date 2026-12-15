@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { useRouter } from "next/navigation";
 import Image from "next/image";
 import {
@@ -40,6 +40,9 @@ import {
   CartesianGrid,
   Line,
   LineChart,
+  Cell,
+  Pie,
+  PieChart,
   ResponsiveContainer,
   Tooltip,
   XAxis,
@@ -60,6 +63,7 @@ import {
 } from "./mockData";
 import RouteMapOsm from "@/components/shared/RouteMapOsmLoader";
 import LiveFleetMap from "./B2BMaps";
+import B2BTripLogMap, { type TripLogWaypoint } from "./B2BTripLogMap";
 import { Badge as UiBadge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -275,6 +279,222 @@ function sar(value: number, lang: B2BLang) {
     ? `${value.toLocaleString("ar-SA")} ر.س`
     : `SAR ${value.toLocaleString("en-SA")}`;
 }
+
+const arabicDashboardTerms: Record<string, string> = {
+  Reference: "المرجع",
+  Transaction: "المعاملة",
+  Amount: "المبلغ",
+  State: "الحالة",
+  Description: "الوصف",
+  "Purchase order": "أمر الشراء",
+  Provider: "مقدم الخدمة",
+  Value: "القيمة",
+  Approval: "الاعتماد",
+  Model: "الطراز",
+  Phone: "الهاتف",
+  Report: "التقرير",
+  Coverage: "النطاق",
+  Generated: "تاريخ الإنشاء",
+  Format: "التنسيق",
+  Term: "المدة",
+  "Per km": "لكل كيلومتر",
+  "Base fare": "الأجرة الأساسية",
+  Tariff: "التعرفة",
+  Category: "الفئة",
+  "Passenger / trip": "الراكب / الرحلة",
+  "Assigned to": "المسؤول عن المعالجة",
+  "Point / area": "النقطة / المنطقة",
+  "Vehicle category": "فئة المركبة",
+  "Service window": "ساعات الخدمة",
+  Ticket: "التذكرة",
+  Subject: "الموضوع",
+  Owner: "المسؤول",
+  Resolution: "المعالجة",
+  User: "المستخدم",
+  Role: "الدور",
+  "Last access": "آخر دخول",
+  Access: "الصلاحية",
+  Policy: "السياسة",
+  Scope: "النطاق",
+  "Last updated": "آخر تحديث",
+  Registration: "رقم التسجيل",
+  Vehicle: "المركبة",
+  Capacity: "السعة",
+  Availability: "التوفر",
+  "Assigned driver": "السائق المعيّن",
+  Driver: "السائق",
+  Mobile: "رقم الجوال",
+  Shift: "الوردية",
+  Rating: "التقييم",
+  Window: "الفترة",
+  Drivers: "السائقون",
+  "Meeting point": "نقطة تجمع",
+  Type: "النوع",
+  "Daily demand": "الطلب اليومي",
+  "Monthly allocation": "تخصيص شهري",
+  "Authority allocation · June": "تخصيص الهيئة · يونيو",
+  "Trip service claim": "مطالبة خدمة رحلة",
+  "Completed trip claim": "مطالبة رحلة مكتملة",
+  "Reserved trips": "رحلات محجوزة",
+  "Reserved scheduled trips": "رحلات مجدولة محجوزة",
+  "Riyadh Mobility Services": "خدمات الرياض للتنقل",
+  "Executive transport": "النقل التنفيذي",
+  "Executive Transport Co.": "شركة النقل التنفيذي",
+  "Airport transfers": "النقل من وإلى المطار",
+  "Airport Transfer Network": "شبكة النقل من وإلى المطار",
+  "Monthly mobility": "التنقل الشهري",
+  "Department spend": "إنفاق الإدارات",
+  "Service quality": "جودة الخدمة",
+  XLSX: "إكسل",
+  "May 2026": "مايو 2026",
+  "Q2 2026": "الربع الثاني 2026",
+  "Today, 08:30": "اليوم، 08:30",
+  "12 Jun, 10:15": "12 يونيو، 10:15",
+  "01 Jun 2026": "01 يونيو 2026",
+  "Late pickup · Al Olaya": "تأخر الالتقاط · العليا",
+  "Driver conduct": "سلوك السائق",
+  "Route deviation": "انحراف عن المسار",
+  "Authority administrator": "مسؤول الهيئة",
+  "Finance approver": "معتمد الشؤون المالية",
+  "Department manager": "مدير الإدارة",
+  "Yesterday, 15:42": "أمس، 15:42",
+  "Monthly employee cap": "الحد الشهري للموظف",
+  "All departments": "جميع الإدارات",
+  "Airport travel exception": "استثناء رحلات المطار",
+  Leadership: "القيادات",
+  "Shared route policy": "سياسة المسارات المشتركة",
+  "Digital Services": "الخدمات الرقمية",
+  "Morning core": "الوردية الصباحية الأساسية",
+  "Midday flex": "الوردية المرنة منتصف اليوم",
+  "Evening core": "الوردية المسائية الأساسية",
+  "Standard business": "أعمال اعتيادية",
+  "Shared route": "مسار مشترك",
+  Executive: "تنفيذي",
+  Sedan: "سيدان",
+  Van: "فان",
+  "Premium SUV": "مركبة رياضية فاخرة",
+  "KAFD Metro Station": "محطة مترو كافد",
+  "Al Olaya business district": "حي الأعمال في العليا",
+  "King Khalid Airport T5": "مطار الملك خالد - الصالة 5",
+  "Pickup delay": "تأخر الالتقاط",
+  "No-show review": "مراجعة عدم الحضور",
+  "Driver rating": "تقييم السائق",
+  "Huda Al-Qahtani": "هدى القحطاني",
+  "Mazen Al-Salem": "مازن السالم",
+  "Noura Al-Qahtani": "نورة القحطاني",
+  "Faisal Al-Harbi": "فيصل الحربي",
+  "Sara Al-Mutairi": "سارة المطيري",
+  "Fahad Al-Rashid": "فهد الراشد",
+  "Mohammed Al-Zahrani": "محمد الزهراني",
+  "Ahmed Al-Ghamdi": "أحمد الغامدي",
+  "Yousef Al-Anazi": "يوسف العنزي",
+  "Sultan Al-Mutairi": "سلطان المطيري",
+  "Toyota Camry": "تويوتا كامري",
+  "Hyundai Staria": "هيونداي ستاريا",
+  "Hyundai H1": "هيونداي H1",
+  "GMC Yukon": "جي إم سي يوكن",
+  "4 seats": "4 مقاعد",
+  "7 seats": "7 مقاعد",
+  "10 seats": "10 مقاعد",
+  "On trip": "في رحلة",
+  Available: "متاح",
+  Maintenance: "صيانة",
+  Online: "متصل",
+  Offline: "غير متصل",
+  Active: "نشط",
+  Inactive: "غير نشط",
+  Approved: "معتمد",
+  Paid: "مدفوع",
+  Pending: "قيد الانتظار",
+  Completed: "مكتمل",
+  Resolved: "تم الحل",
+  Live: "مباشر",
+  Draft: "مسودة",
+  "In review": "قيد المراجعة",
+  Investigating: "قيد التحقيق",
+  Open: "مفتوح",
+  Suspended: "معلّق",
+  Planned: "مجدول",
+  Renewal: "تجديد",
+  Review: "مراجعة",
+  "North Riyadh": "شمال الرياض",
+  "Central Riyadh": "وسط الرياض",
+  "All zones": "جميع المناطق",
+  "24 hours": "24 ساعة",
+  "SAR": "ر.س",
+  SLA: "مستوى الخدمة",
+  "days": "أيام",
+  "requests": "طلبات",
+  "drivers": "سائقون",
+  "trips": "رحلات",
+  "min": "دقيقة",
+};
+
+function dashboardText(value: string, lang: B2BLang, identifier = false) {
+  if (lang === "en") return value;
+  if (identifier) return value;
+
+  const identifiers: string[] = [];
+  const protectedValue = value.replace(
+    /\b(?:TXN|PO|CTR|SUP|CMP|TRP|EMP)-\d+(?:-\d+)?\b/g,
+    (match) => {
+      identifiers.push(match);
+      return `@@REF_${String.fromCharCode(65 + identifiers.length - 1)}@@`;
+    },
+  );
+  const translated =
+    arabicDashboardTerms[protectedValue] ??
+    Object.entries(arabicDashboardTerms)
+      .filter(([term]) => term.length > 2)
+      .sort(([a], [b]) => b.length - a.length)
+      .reduce(
+        (text, [term, translation]) =>
+          text.replace(new RegExp(term.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "g"), translation),
+        protectedValue,
+      );
+  const localized = translated
+    .replace(/\bSAR\b/g, "ر.س")
+    .replace(/\bSLA\b/g, "مستوى الخدمة")
+    .replace(/\b(today|Today)\b/g, "اليوم")
+    .replace(/\b(yesterday|Yesterday)\b/g, "أمس")
+    .replace(/\b(Jan|January)\b/g, "يناير")
+    .replace(/\b(Feb|February)\b/g, "فبراير")
+    .replace(/\b(Mar|March)\b/g, "مارس")
+    .replace(/\b(Apr|April)\b/g, "أبريل")
+    .replace(/\b(May)\b/g, "مايو")
+    .replace(/\b(Jun|June)\b/g, "يونيو")
+    .replace(/\b(Jul|July)\b/g, "يوليو")
+    .replace(/\b(Aug|August)\b/g, "أغسطس")
+    .replace(/\b(Sep|September)\b/g, "سبتمبر")
+    .replace(/\b(Oct|October)\b/g, "أكتوبر")
+    .replace(/\b(Nov|November)\b/g, "نوفمبر")
+    .replace(/\b(Dec|December)\b/g, "ديسمبر")
+    .replace(/[0-9]/g, (digit) => "٠١٢٣٤٥٦٧٨٩"[Number(digit)])
+    .replace(/([٠-٩]+(?:[.,][٠-٩]+)?)M\b/g, "$1 مليون")
+    .replace(/([٠-٩]+(?:[.,][٠-٩]+)?)K\b/g, "$1 ألف")
+    .replace(/([٠-٩])h\b/g, "$1 س");
+
+  return localized.replace(/@@REF_([A-Z])@@/g, (_match, token: string) => {
+    const index = token.charCodeAt(0) - 65;
+    return identifiers[index] ?? "";
+  });
+}
+
+function isReferenceColumn(header: string) {
+  return [
+    "Reference",
+    "ID",
+    "Purchase order",
+    "Contract",
+    "Ticket",
+    "المرجع",
+    "المعرف",
+    "أمر الشراء",
+    "العقد",
+    "التذكرة",
+  ].includes(header);
+}
+
 function statusTone(status: string) {
   return status === "completed" ||
     status === "available" ||
@@ -497,7 +717,7 @@ export default function B2BExperience({
                   key={item}
                   onClick={() => sectionKey(item)}
                   title={t(item)}
-                  className={`flex w-full items-center gap-3 rounded-xl px-3 py-2.5 text-sm font-semibold transition ${active ? "bg-[#087d70] text-white shadow-md shadow-[#087d70]/20" : "text-[#28415f] hover:bg-[#e7f5f3] hover:text-[#087d70]"}`}
+                  className={`flex w-full items-center gap-3 rounded-[7px] px-3 py-2.5 text-sm font-semibold transition ${active ? "bg-[#087d70] text-white shadow-md shadow-[#087d70]/20" : "text-[#28415f] hover:bg-[#e7f5f3] hover:text-[#087d70]"}`}
                 >
                   <Icon size={18} className="shrink-0" />
                   {!collapsed && <span>{t(item)}</span>}
@@ -629,6 +849,7 @@ export default function B2BExperience({
                 lang={lang}
                 t={t}
                 data={employees}
+                trips={trips}
                 search={search}
                 setData={setEmployees}
                 onImport={() => setDialog("import")}
@@ -909,12 +1130,14 @@ function TripRows({
   t,
   showHeaders = false,
   onShowDetails,
+  onShowTripLog,
 }: {
   trips: Trip[];
   lang: B2BLang;
   t: (x: string) => string;
   showHeaders?: boolean;
   onShowDetails?: (trip: Trip) => void;
+  onShowTripLog?: (trip: Trip) => void;
 }) {
   return (
     <Table
@@ -931,7 +1154,9 @@ function TripRows({
             <TableHead className="p-4 text-right">{t("status")}</TableHead>
             <TableHead className="p-4 text-right">{t("amount")}</TableHead>
             {onShowDetails && (
-              <TableHead className="p-4 text-right">{t("details")}</TableHead>
+              <TableHead className="p-4 text-right">
+                {lang === "ar" ? "الإجراءات" : "Actions"}
+              </TableHead>
             )}
           </TableRow>
         </TableHeader>
@@ -972,14 +1197,26 @@ function TripRows({
             </TableCell>
             {onShowDetails && (
               <TableCell className="p-4">
-                <Button
-                  type="button"
-                  variant="link"
-                  onClick={() => onShowDetails(trip)}
-                  className="h-auto p-0 text-xs font-bold text-[#087d70] underline decoration-[#087d70]/40 underline-offset-4 hover:bg-transparent hover:text-[#06685f]"
-                >
-                  {t("details")}
-                </Button>
+                <div className="flex items-center gap-3">
+                  <Button
+                    type="button"
+                    variant="link"
+                    onClick={() => onShowDetails(trip)}
+                    className="h-auto p-0 text-xs font-bold text-[#087d70] underline decoration-[#087d70]/40 underline-offset-4 hover:bg-transparent hover:text-[#06685f]"
+                  >
+                    {t("details")}
+                  </Button>
+                  {onShowTripLog && (
+                    <Button
+                      type="button"
+                      variant="link"
+                      onClick={() => onShowTripLog(trip)}
+                      className="h-auto p-0 text-xs font-bold text-[#087d70] underline decoration-[#087d70]/40 underline-offset-4 hover:bg-transparent hover:text-[#06685f]"
+                    >
+                      {lang === "ar" ? "سجل الرحلة" : "Trip log"}
+                    </Button>
+                  )}
+                </div>
               </TableCell>
             )}
           </TableRow>
@@ -992,6 +1229,7 @@ function Employees({
   lang,
   t,
   data,
+  trips,
   search,
   setData,
   onImport,
@@ -999,16 +1237,88 @@ function Employees({
   lang: B2BLang;
   t: (x: string) => string;
   data: Employee[];
+  trips: Trip[];
   search: string;
   setData: React.Dispatch<React.SetStateAction<Employee[]>>;
   onImport: () => void;
 }) {
   const [selected, setSelected] = useState<Employee | null>(null);
+  const [dialogMode, setDialogMode] = useState<"details" | "edit" | null>(null);
+  const [draft, setDraft] = useState<Employee | null>(null);
   const list = data.filter((e) =>
-    `${e.name} ${e.nameAr} ${e.department}`
+    `${e.id} ${e.name} ${e.nameAr} ${e.department} ${e.departmentAr}`
       .toLowerCase()
       .includes(search.toLowerCase()),
   );
+  const categories = ["Standard", "Premium", "Shared"] as const;
+  const selectedTrips = selected
+    ? trips
+        .filter(
+          (trip) =>
+            trip.employee === selected.name ||
+            trip.employeeAr === selected.nameAr,
+        )
+        .slice(0, 3)
+    : [];
+  const consumed = selected ? Math.max(0, selected.spent) : 0;
+  const reserved = selected
+    ? Math.min(
+        Math.max(0, selected.reserved ?? 0),
+        Math.max(0, selected.budget - consumed),
+      )
+    : 0;
+  const available = selected
+    ? Math.max(0, selected.budget - consumed - reserved)
+    : 0;
+  const balanceLegend = [
+    {
+      label: lang === "ar" ? "المستهلك" : "Consumed",
+      amount: consumed,
+      color: "#087d70",
+    },
+    {
+      label: lang === "ar" ? "المتاح" : "Available",
+      amount: available,
+      color: "#00C2A8",
+    },
+    {
+      label: lang === "ar" ? "المحجوز" : "Reserved",
+      amount: reserved,
+      color: "#F5A623",
+    },
+  ];
+  const balanceParts = balanceLegend.filter((part) => part.amount > 0);
+
+  const openDetails = (employee: Employee) => {
+    setSelected(employee);
+    setDialogMode("details");
+  };
+  const openEdit = (employee: Employee) => {
+    setSelected(employee);
+    setDraft({
+      ...employee,
+      dailyTripLimit: employee.dailyTripLimit ?? 4,
+      eligibilityStartDate: employee.eligibilityStartDate ?? "2025-01-01",
+      reserved: employee.reserved ?? 0,
+      allowedCategories: employee.allowedCategories ?? [employee.category],
+      allowScheduledBookings: employee.allowScheduledBookings ?? true,
+      allowAirportTrips: employee.allowAirportTrips ?? false,
+    });
+    setDialogMode("edit");
+  };
+  const closeDialog = () => setDialogMode(null);
+  const updateDraft = (values: Partial<Employee>) =>
+    setDraft((current) => (current ? { ...current, ...values } : current));
+  const saveProfile = (event: React.FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    if (!draft) return;
+    setData((items) =>
+      items.map((employee) => (employee.id === draft.id ? draft : employee)),
+    );
+    setSelected(draft);
+    setDialogMode(null);
+  };
+
   return (
     <section className="rounded-2xl">
       <div className="flex flex-wrap gap-3 border-b border-slate-100 p-5">
@@ -1111,125 +1421,514 @@ function Employees({
                 </button>
               </TableCell>
               <TableCell className="p-4">
-                <Button
-                  variant="ghost"
-                  size="icon"
-                  aria-label={`More actions for ${e.name}`}
-                  onClick={() => setSelected(e)}
-                  className="size-10 rounded-lg hover:bg-slate-100"
-                >
-                  <MoreHorizontal size={18} />
-                </Button>
+                <div className="flex items-center gap-2">
+                  <Button
+                    type="button"
+                    variant="link"
+                    onClick={() => openDetails(e)}
+                    className="h-auto p-0 text-xs font-bold text-[#087d70] underline underline-offset-4"
+                  >
+                    {lang === "ar" ? "التفاصيل" : "Details"}
+                  </Button>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    onClick={() => openEdit(e)}
+                    className="h-8 rounded-lg border-[#cde9e4] px-2.5 text-xs text-[#087d70]"
+                  >
+                    {lang === "ar" ? "تعديل" : "Edit"}
+                  </Button>
+                </div>
               </TableCell>
             </TableRow>
           ))}
         </TableBody>
       </Table>
-      {selected && (
-        <section className="mt-5 grid gap-4 rounded-2xl bg-[#f6fffd] p-5 sm:grid-cols-[1.1fr_.9fr]">
-          <div>
-            <div className="flex items-start justify-between">
-              <div>
-                <p className="text-xs font-bold text-[#087d70]">
+      <UiDialog
+        open={dialogMode === "details"}
+        onOpenChange={(open) => {
+          if (!open) closeDialog();
+        }}
+      >
+        {selected && dialogMode === "details" && (
+          <DialogContent className="max-h-[90vh] max-w-[calc(100%-1rem)] overflow-y-auto p-0 sm:max-w-4xl">
+            <DialogHeader className="border-b border-slate-100 p-5 pe-14">
+              <DialogTitle className="text-lg font-extrabold">
+                {lang === "ar" ? "ملف الموظف" : "Employee profile"}
+              </DialogTitle>
+              <DialogDescription>
+                {lang === "ar" ? selected.nameAr : selected.name} ·{" "}
+                {selected.id}
+              </DialogDescription>
+            </DialogHeader>
+            <div className="grid gap-5 p-5 lg:grid-cols-2">
+              <section className="rounded-xl border border-slate-100 p-4 lg:col-start-1 lg:row-start-1">
+                <h3 className="text-sm font-extrabold">
+                  {lang === "ar" ? "بيانات الموظف" : "Employee information"}
+                </h3>
+                <dl className="mt-4 grid gap-3 sm:grid-cols-2">
+                  {[
+                    [
+                      lang === "ar" ? "الاسم الكامل" : "Full name",
+                      lang === "ar" ? selected.nameAr : selected.name,
+                    ],
+                    [lang === "ar" ? "رقم الموظف" : "Employee ID", selected.id],
+                    [
+                      lang === "ar" ? "رقم الهاتف" : "Phone number",
+                      selected.phone,
+                    ],
+                    [
+                      lang === "ar"
+                        ? "الإدارة / القطاع"
+                        : "Department / Sector",
+                      lang === "ar"
+                        ? selected.departmentAr
+                        : selected.department,
+                    ],
+                    [
+                      lang === "ar"
+                        ? "حد الاستخدام الشهري"
+                        : "Monthly usage limit",
+                      sar(selected.budget, lang),
+                    ],
+                    [
+                      lang === "ar" ? "حد الرحلات اليومي" : "Daily trip limit",
+                      `${selected.dailyTripLimit ?? 4} ${
+                        lang === "ar" ? "رحلات" : "trips"
+                      }`,
+                    ],
+                    [
+                      lang === "ar"
+                        ? "بداية الأهلية"
+                        : "Eligibility start date",
+                      selected.eligibilityStartDate ?? "2025-01-01",
+                    ],
+                    [
+                      lang === "ar" ? "حالة الحساب" : "Account status",
+                      selected.eligible
+                        ? lang === "ar"
+                          ? "نشط"
+                          : "Active"
+                        : lang === "ar"
+                          ? "غير نشط"
+                          : "Inactive",
+                    ],
+                  ].map(([label, value]) => (
+                    <div key={label} className="rounded-lg bg-[#f6fffd] p-3">
+                      <dt className="text-xs text-slate-500">{label}</dt>
+                      <dd className="mt-1 break-words text-sm font-bold">
+                        {value}
+                      </dd>
+                    </div>
+                  ))}
+                </dl>
+              </section>
+              <section className="rounded-xl border border-slate-100 p-4 lg:col-start-1 lg:row-start-2">
+                <h3 className="text-sm font-extrabold">
+                  {lang === "ar" ? "استهلاك الرصيد" : "Balance consumption"}
+                </h3>
+                <div className="mt-4 rounded-xl bg-[#f6fffd] p-4">
+                  <div className="flex items-start justify-between gap-3">
+                    <div>
+                      <p className="mt-1 text-xs text-slate-500">
+                        {lang === "ar"
+                          ? `من حد ${sar(selected.budget, lang)}`
+                          : `Of ${sar(selected.budget, lang)} limit`}
+                      </p>
+                    </div>
+                    <span className="rounded-full bg-white px-2.5 py-1 text-xs font-bold text-[#087d70]">
+                      {lang === "ar" ? "للقراءة فقط" : "Read only"}
+                    </span>
+                  </div>
+                  <div
+                    role="img"
+                    aria-label={
+                      lang === "ar"
+                        ? "توزيع الرصيد بين المستهلك والمتاح والمحجوز"
+                        : "Balance split between consumed, available, and reserved"
+                    }
+                    className="relative mx-auto mt-2 h-48 max-w-[260px]"
+                  >
+                    <ResponsiveContainer width="100%" height="100%">
+                      <PieChart>
+                        <Pie
+                          data={balanceParts}
+                          dataKey="amount"
+                          nameKey="label"
+                          innerRadius={58}
+                          outerRadius={82}
+                          paddingAngle={3}
+                          stroke="none"
+                        >
+                          {balanceParts.map((part) => (
+                            <Cell key={part.label} fill={part.color} />
+                          ))}
+                        </Pie>
+                        <Tooltip
+                          formatter={(value) => sar(Number(value ?? 0), lang)}
+                        />
+                      </PieChart>
+                    </ResponsiveContainer>
+                    <div className="pointer-events-none absolute inset-0 grid place-items-center text-center">
+                      <div>
+                        <p className="text-xs text-slate-500">
+                          {lang === "ar" ? "حد الشهر" : "Monthly limit"}
+                        </p>
+                        <p className="mt-1 text-sm font-extrabold">
+                          {sar(selected.budget, lang)}
+                        </p>
+                      </div>
+                    </div>
+                  </div>
+                  <ul className="mt-2 grid gap-2 sm:grid-cols-3">
+                    {balanceLegend.map((part) => (
+                      <li
+                        key={part.label}
+                        className="flex items-center gap-2 text-xs"
+                      >
+                        <i
+                          className="size-2.5 shrink-0 rounded-full"
+                          style={{ backgroundColor: part.color }}
+                        />
+                        <span className="min-w-0 flex-1 text-slate-600">
+                          {part.label}
+                        </span>
+                        <b className="whitespace-nowrap">
+                          {sar(part.amount, lang)}
+                        </b>
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              </section>
+              <section className="rounded-xl border border-slate-100 p-4 lg:col-start-2 lg:row-span-2 lg:row-start-1">
+                <h3 className="text-sm font-extrabold">
+                  {lang === "ar"
+                    ? "أحدث الاستهلاك والرحلات"
+                    : "Recent trips & consumption"}
+                </h3>
+                <div className="mt-4 space-y-3">
+                  {selectedTrips.length ? (
+                    selectedTrips.map((trip) => (
+                      <article
+                        key={trip.id}
+                        className="rounded-lg bg-[#f6fffd] p-3"
+                      >
+                        <div className="flex items-center justify-between gap-3">
+                          <span className="text-xs font-bold text-[#087d70]">
+                            {trip.id}
+                          </span>
+                          <Badge value={trip.status} lang={lang} t={t} />
+                        </div>
+                        <p className="mt-2 text-sm font-semibold">
+                          {lang === "ar" ? trip.pickupAr : trip.pickup}
+                          <span className="mx-1 text-slate-400">→</span>
+                          {lang === "ar" ? trip.dropoffAr : trip.dropoff}
+                        </p>
+                        <div className="mt-2 flex items-center justify-between gap-3 text-xs text-slate-500">
+                          <span>
+                            {trip.time} · {trip.distance}
+                          </span>
+                          <b className="text-[#0B1E3D]">
+                            {sar(trip.fare, lang)}
+                          </b>
+                        </div>
+                      </article>
+                    ))
+                  ) : (
+                    <p className="rounded-lg bg-[#f6fffd] p-4 text-sm text-slate-500">
+                      {lang === "ar"
+                        ? "لا توجد رحلات حديثة لهذا الموظف."
+                        : "No recent trips for this employee."}
+                    </p>
+                  )}
+                </div>
+              </section>
+            </div>
+          </DialogContent>
+        )}
+      </UiDialog>
+      <UiDialog
+        open={dialogMode === "edit"}
+        onOpenChange={(open) => {
+          if (!open) closeDialog();
+        }}
+      >
+        {draft && dialogMode === "edit" && (
+          <DialogContent className="max-h-[90vh] max-w-[calc(100%-1rem)] overflow-y-auto p-0 sm:max-w-3xl">
+            <DialogHeader className="border-b border-slate-100 p-5 pe-14">
+              <DialogTitle className="text-lg font-extrabold">
+                {lang === "ar" ? "تعديل ملف الموظف" : "Edit employee profile"}
+              </DialogTitle>
+              <DialogDescription>
+                {lang === "ar"
+                  ? `${draft.nameAr} · ${draft.id}`
+                  : `${draft.name} · ${draft.id}`}
+              </DialogDescription>
+            </DialogHeader>
+            <form onSubmit={saveProfile} className="space-y-5 p-5">
+              <section>
+                <h3 className="text-sm font-extrabold">
                   {lang === "ar" ? "ملف الموظف" : "Employee profile"}
-                </p>
-                <h3 className="mt-1 text-lg font-extrabold">
-                  {lang === "ar" ? selected.nameAr : selected.name}
+                </h3>
+                <div className="mt-3 grid gap-3 sm:grid-cols-2">
+                  <label className="grid gap-1.5 text-xs font-bold text-slate-600">
+                    <span>
+                      {lang === "ar" ? "الاسم الكامل (إنجليزي)" : "Full name"}
+                    </span>
+                    <input
+                      required
+                      value={draft.name}
+                      onChange={(event) =>
+                        updateDraft({ name: event.target.value })
+                      }
+                      className="min-h-11 rounded-xl border border-slate-200 px-3 text-sm font-normal text-[#0B1E3D] outline-[#00C2A8]"
+                    />
+                  </label>
+                  <label className="grid gap-1.5 text-xs font-bold text-slate-600">
+                    <span>
+                      {lang === "ar"
+                        ? "الاسم الكامل (عربي)"
+                        : "Arabic display name"}
+                    </span>
+                    <input
+                      required
+                      dir="rtl"
+                      value={draft.nameAr}
+                      onChange={(event) =>
+                        updateDraft({ nameAr: event.target.value })
+                      }
+                      className="min-h-11 rounded-xl border border-slate-200 px-3 text-sm font-normal text-[#0B1E3D] outline-[#00C2A8]"
+                    />
+                  </label>
+                  <label className="grid gap-1.5 text-xs font-bold text-slate-600">
+                    <span>{lang === "ar" ? "رقم الموظف" : "Employee ID"}</span>
+                    <input
+                      value={draft.id}
+                      readOnly
+                      className="min-h-11 rounded-xl bg-slate-100 px-3 text-sm font-normal text-slate-500"
+                    />
+                  </label>
+                  <label className="grid gap-1.5 text-xs font-bold text-slate-600">
+                    <span>{lang === "ar" ? "رقم الهاتف" : "Phone number"}</span>
+                    <input
+                      required
+                      type="tel"
+                      value={draft.phone}
+                      onChange={(event) =>
+                        updateDraft({ phone: event.target.value })
+                      }
+                      className="min-h-11 rounded-xl border border-slate-200 px-3 text-sm font-normal text-[#0B1E3D] outline-[#00C2A8]"
+                    />
+                  </label>
+                  <label className="grid gap-1.5 text-xs font-bold text-slate-600">
+                    <span>
+                      {lang === "ar"
+                        ? "الإدارة / القطاع"
+                        : "Department / Sector"}
+                    </span>
+                    <input
+                      required
+                      value={draft.department}
+                      onChange={(event) =>
+                        updateDraft({ department: event.target.value })
+                      }
+                      className="min-h-11 rounded-xl border border-slate-200 px-3 text-sm font-normal text-[#0B1E3D] outline-[#00C2A8]"
+                    />
+                  </label>
+                  <label className="grid gap-1.5 text-xs font-bold text-slate-600">
+                    <span>
+                      {lang === "ar"
+                        ? "اسم الإدارة بالعربية"
+                        : "Arabic department name"}
+                    </span>
+                    <input
+                      dir="rtl"
+                      value={draft.departmentAr}
+                      onChange={(event) =>
+                        updateDraft({ departmentAr: event.target.value })
+                      }
+                      className="min-h-11 rounded-xl border border-slate-200 px-3 text-sm font-normal text-[#0B1E3D] outline-[#00C2A8]"
+                    />
+                  </label>
+                  <label className="grid gap-1.5 text-xs font-bold text-slate-600">
+                    <span>
+                      {lang === "ar"
+                        ? "حد الاستخدام الشهري"
+                        : "Monthly usage limit"}
+                    </span>
+                    <input
+                      required
+                      type="number"
+                      min="0"
+                      value={draft.budget}
+                      onChange={(event) =>
+                        updateDraft({ budget: Number(event.target.value) })
+                      }
+                      className="min-h-11 rounded-xl border border-slate-200 px-3 text-sm font-normal text-[#0B1E3D] outline-[#00C2A8]"
+                    />
+                  </label>
+                  <label className="grid gap-1.5 text-xs font-bold text-slate-600">
+                    <span>
+                      {lang === "ar" ? "حد الرحلات اليومي" : "Daily trip limit"}
+                    </span>
+                    <input
+                      required
+                      type="number"
+                      min="0"
+                      value={draft.dailyTripLimit ?? 4}
+                      onChange={(event) =>
+                        updateDraft({
+                          dailyTripLimit: Number(event.target.value),
+                        })
+                      }
+                      className="min-h-11 rounded-xl border border-slate-200 px-3 text-sm font-normal text-[#0B1E3D] outline-[#00C2A8]"
+                    />
+                  </label>
+                  <label className="grid gap-1.5 text-xs font-bold text-slate-600">
+                    <span>
+                      {lang === "ar"
+                        ? "بداية الأهلية"
+                        : "Eligibility start date"}
+                    </span>
+                    <input
+                      required
+                      type="date"
+                      value={draft.eligibilityStartDate ?? ""}
+                      onChange={(event) =>
+                        updateDraft({
+                          eligibilityStartDate: event.target.value,
+                        })
+                      }
+                      className="min-h-11 rounded-xl border border-slate-200 px-3 text-sm font-normal text-[#0B1E3D] outline-[#00C2A8]"
+                    />
+                  </label>
+                  <label className="grid gap-1.5 text-xs font-bold text-slate-600">
+                    <span>
+                      {lang === "ar" ? "حالة الحساب" : "Account status"}
+                    </span>
+                    <select
+                      value={draft.eligible ? "active" : "inactive"}
+                      onChange={(event) =>
+                        updateDraft({
+                          eligible: event.target.value === "active",
+                        })
+                      }
+                      className="min-h-11 rounded-xl border border-slate-200 bg-white px-3 text-sm font-normal text-[#0B1E3D] outline-[#00C2A8]"
+                    >
+                      <option value="active">
+                        {lang === "ar" ? "نشط" : "Active"}
+                      </option>
+                      <option value="inactive">
+                        {lang === "ar" ? "غير نشط" : "Inactive"}
+                      </option>
+                    </select>
+                  </label>
+                </div>
+              </section>
+              <section className="border-t border-slate-100 pt-5">
+                <h3 className="text-sm font-extrabold">
+                  {lang === "ar"
+                    ? "الفئات وخيارات الحجز"
+                    : "Categories and booking options"}
                 </h3>
                 <p className="mt-1 text-xs text-slate-500">
-                  {selected.id} · {selected.phone}
+                  {lang === "ar"
+                    ? "اختر فئات المركبات المتاحة لهذا الموظف."
+                    : "Choose which ride categories this employee can book."}
                 </p>
-              </div>
-              <button
-                type="button"
-                onClick={() => setSelected(null)}
-                className="rounded-lg p-2 text-slate-500 hover:bg-white"
-              >
-                <X size={18} />
-              </button>
-            </div>
-            <div className="mt-5 grid grid-cols-3 gap-3">
-              <div className="rounded-xl bg-white p-3">
-                <p className="text-xs text-slate-500">
-                  {lang === "ar" ? "الرصيد الشهري" : "Monthly budget"}
-                </p>
-                <p className="mt-1 font-bold">{sar(selected.budget, lang)}</p>
-              </div>
-              <div className="rounded-xl bg-white p-3">
-                <p className="text-xs text-slate-500">
-                  {lang === "ar" ? "المستخدم" : "Consumed"}
-                </p>
-                <p className="mt-1 font-bold">{sar(selected.spent, lang)}</p>
-              </div>
-              <div className="rounded-xl bg-white p-3">
-                <p className="text-xs text-slate-500">
-                  {lang === "ar" ? "الفئة المسموح بها" : "Authorized"}
-                </p>
-                <p className="mt-1 font-bold">{selected.category}</p>
-              </div>
-            </div>
-            <div className="mt-4 flex flex-wrap gap-2">
-              <Button
-                onClick={() => {
-                  const next = { ...selected, budget: selected.budget + 250 };
-                  setData((items) =>
-                    items.map((item) =>
-                      item.id === selected.id ? next : item,
-                    ),
-                  );
-                  setSelected(next);
-                }}
-                className="h-9 rounded-xl bg-[#087d70] text-xs text-white hover:bg-[#06685f]"
-              >
-                {lang === "ar" ? "زيادة الرصيد 250 ر.س" : "Add SAR 250 budget"}
-              </Button>
-              <Button
-                onClick={() => {
-                  const next = {
-                    ...selected,
-                    category:
-                      selected.category === "Premium" ? "Standard" : "Premium",
-                  };
-                  setData((items) =>
-                    items.map((item) =>
-                      item.id === selected.id ? next : item,
-                    ),
-                  );
-                  setSelected(next);
-                }}
-                variant="outline"
-                className="h-9 rounded-xl border-[#bcded7] text-xs text-[#087d70]"
-              >
-                {lang === "ar"
-                  ? "تغيير فئة السيارة"
-                  : "Change vehicle category"}
-              </Button>
-            </div>
-          </div>
-          <div className="rounded-xl bg-white p-4">
-            <p className="text-sm font-bold">
-              {lang === "ar"
-                ? "أحدث الاستهلاك والرحلات"
-                : "Recent trips & consumption"}
-            </p>
-            <div className="mt-3 space-y-3">
-              {[
-                "TRP-58291 · KAFD → Al Olaya",
-                "TRP-58190 · Al Malqa → KAFD",
-                "TRP-58021 · Al Olaya → Airport",
-              ].map((trip, index) => (
-                <div
-                  key={trip}
-                  className="flex items-center justify-between text-xs"
-                >
-                  <span>{trip}</span>
-                  <b>{sar([42.5, 38, 86][index], lang)}</b>
+                <div className="mt-4 grid gap-3 sm:grid-cols-3">
+                  {categories.map((category) => {
+                    const checked = (
+                      draft.allowedCategories ?? [draft.category]
+                    ).includes(category);
+                    return (
+                      <label
+                        key={category}
+                        className="flex min-h-11 cursor-pointer items-center gap-3 rounded-xl border border-slate-200 px-3 text-sm font-semibold"
+                      >
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          onChange={() => {
+                            const current = draft.allowedCategories ?? [
+                              draft.category,
+                            ];
+                            const next = checked
+                              ? current.filter((value) => value !== category)
+                              : [...current, category];
+                            updateDraft({
+                              allowedCategories: next,
+                              category: next.includes(draft.category)
+                                ? draft.category
+                                : (next[0] ?? ""),
+                            });
+                          }}
+                          className="size-4 accent-[#087d70]"
+                        />
+                        {category}
+                      </label>
+                    );
+                  })}
                 </div>
-              ))}
-            </div>
-          </div>
-        </section>
-      )}
+                <div className="mt-4 grid gap-3 sm:grid-cols-2">
+                  {[
+                    {
+                      key: "allowScheduledBookings" as const,
+                      label:
+                        lang === "ar"
+                          ? "السماح بالحجوزات المجدولة"
+                          : "Allow scheduled bookings",
+                      checked: draft.allowScheduledBookings ?? true,
+                    },
+                    {
+                      key: "allowAirportTrips" as const,
+                      label:
+                        lang === "ar"
+                          ? "السماح برحلات المطار"
+                          : "Allow airport trips",
+                      checked: draft.allowAirportTrips ?? false,
+                    },
+                  ].map((option) => (
+                    <label
+                      key={option.key}
+                      className="flex min-h-11 cursor-pointer items-center gap-3 rounded-xl border border-slate-200 px-3 text-sm font-semibold"
+                    >
+                      <input
+                        type="checkbox"
+                        checked={option.checked}
+                        onChange={(event) =>
+                          updateDraft({
+                            [option.key]: event.target.checked,
+                          })
+                        }
+                        className="size-4 accent-[#087d70]"
+                      />
+                      {option.label}
+                    </label>
+                  ))}
+                </div>
+              </section>
+              <div className="flex flex-wrap justify-end gap-2 border-t border-slate-100 pt-4">
+                <Button
+                  type="button"
+                  variant="outline"
+                  onClick={closeDialog}
+                  className="min-h-11 rounded-xl px-5"
+                >
+                  {lang === "ar" ? "إلغاء" : "Cancel"}
+                </Button>
+                <Button
+                  type="submit"
+                  className="min-h-11 rounded-xl bg-[#087d70] px-5 text-white hover:bg-[#06685f]"
+                >
+                  {lang === "ar" ? "حفظ الملف" : "Save profile"}
+                </Button>
+              </div>
+            </form>
+          </DialogContent>
+        )}
+      </UiDialog>
     </section>
   );
 }
@@ -1250,6 +1949,7 @@ function Trips({
 }) {
   const [status, setStatus] = useState("all");
   const [selected, setSelected] = useState<Trip | null>(null);
+  const [selectedLog, setSelectedLog] = useState<Trip | null>(null);
   const list = data.filter(
     (x) =>
       (status === "all" || x.status === status) &&
@@ -1258,6 +1958,114 @@ function Trips({
         .includes(search.toLowerCase()),
   );
   const selectedPoints = selected ? getTripPoints(selected) : null;
+  const logPoints = selectedLog ? getTripPoints(selectedLog) : null;
+  const tripLog = useMemo<TripLogWaypoint[]>(() => {
+    if (!selectedLog) return [];
+    const timeAtOffset = (minutes: number) => {
+      const [hours, mins] = selectedLog.time.split(":").map(Number);
+      const total = (hours * 60 + mins + minutes + 1440) % 1440;
+      return `${String(Math.floor(total / 60)).padStart(2, "0")}:${String(
+        total % 60,
+      ).padStart(2, "0")}`;
+    };
+    const now = new Date().toLocaleTimeString(
+      lang === "ar" ? "ar-SA" : "en-GB",
+      { hour: "2-digit", minute: "2-digit" },
+    );
+    if (selectedLog.status === "ongoing") {
+      return [
+        {
+          label: lang === "ar" ? "تم الاستلام" : "Pickup",
+          time: timeAtOffset(0),
+          progress: 0,
+        },
+        {
+          label: lang === "ar" ? "بدأت الرحلة" : "Trip started",
+          time: timeAtOffset(3),
+          progress: 0.12,
+        },
+        {
+          label: lang === "ar" ? "تحديث الموقع" : "Location update",
+          time: timeAtOffset(11),
+          progress: 0.48,
+        },
+        {
+          label: lang === "ar" ? "الموقع المباشر" : "Live location",
+          time: now,
+          progress: 0.72,
+        },
+      ];
+    }
+    if (selectedLog.status === "completed") {
+      return [
+        {
+          label: lang === "ar" ? "تم الاستلام" : "Pickup",
+          time: timeAtOffset(0),
+          progress: 0,
+        },
+        {
+          label: lang === "ar" ? "بدأت الرحلة" : "Trip started",
+          time: timeAtOffset(3),
+          progress: 0.12,
+        },
+        {
+          label: lang === "ar" ? "تحديث المسار" : "Route update",
+          time: timeAtOffset(12),
+          progress: 0.56,
+        },
+        {
+          label: lang === "ar" ? "تم الوصول" : "Arrived",
+          time: timeAtOffset(24),
+          progress: 1,
+        },
+      ];
+    }
+    if (selectedLog.status === "delayed") {
+      return [
+        {
+          label: lang === "ar" ? "تم الاستلام" : "Pickup",
+          time: timeAtOffset(0),
+          progress: 0,
+        },
+        {
+          label: lang === "ar" ? "بدأت الرحلة" : "Trip started",
+          time: timeAtOffset(3),
+          progress: 0.12,
+        },
+        {
+          label: lang === "ar" ? "تم تسجيل تأخير" : "Delay reported",
+          time: timeAtOffset(16),
+          progress: 0.62,
+        },
+      ];
+    }
+    if (selectedLog.status === "cancelled") {
+      return [
+        {
+          label: lang === "ar" ? "تم إنشاء الطلب" : "Request created",
+          time: timeAtOffset(-30),
+          progress: 0,
+        },
+        {
+          label: lang === "ar" ? "تم إلغاء الرحلة" : "Trip cancelled",
+          time: timeAtOffset(0),
+          progress: 0,
+        },
+      ];
+    }
+    return [
+      {
+        label: lang === "ar" ? "تم إنشاء الحجز" : "Booking created",
+        time: timeAtOffset(-30),
+        progress: 0,
+      },
+      {
+        label: lang === "ar" ? "موعد الاستلام" : "Scheduled pickup",
+        time: selectedLog.time,
+        progress: 0,
+      },
+    ];
+  }, [lang, selectedLog]);
   const labelFor = (value: string) =>
     value === "all"
       ? t("all")
@@ -1320,7 +2128,22 @@ function Trips({
         lang={lang}
         t={t}
         showHeaders={kind === "trips"}
-        onShowDetails={kind === "trips" ? setSelected : undefined}
+        onShowDetails={
+          kind === "trips"
+            ? (trip) => {
+                setSelectedLog(null);
+                setSelected(trip);
+              }
+            : undefined
+        }
+        onShowTripLog={
+          kind === "trips"
+            ? (trip) => {
+                setSelected(null);
+                setSelectedLog(trip);
+              }
+            : undefined
+        }
       />
       {list.length === 0 && (
         <p className="p-10 text-center text-sm text-slate-400">
@@ -1355,14 +2178,28 @@ function Trips({
               </DialogDescription>
             </DialogHeader>
             <div className="grid gap-5 p-5 lg:grid-cols-[1.25fr_.75fr]">
-              <div className="h-[320px] overflow-hidden rounded-xl border border-slate-200 sm:h-[390px]">
+              <div className="relative h-[320px] overflow-hidden rounded-xl border border-slate-200 sm:h-[390px]">
                 <RouteMapOsm
                   pickup={selectedPoints.pickup}
                   dropoff={selectedPoints.dropoff}
                   height={390}
                   rounded={12}
                   interactive
+                  simulateDriver={selected.status === "ongoing"}
+                  simulationLabel={
+                    lang === "ar"
+                      ? "السائق النشط · محاكاة مباشرة"
+                      : "Active driver · live simulation"
+                  }
                 />
+                {selected.status === "ongoing" && (
+                  <span className="absolute start-3 top-3 z-[1000] inline-flex items-center gap-2 rounded-full bg-white/95 px-3 py-1.5 text-xs font-bold text-[#087d70] shadow">
+                    <i className="size-2 animate-pulse rounded-full bg-[#00C2A8]" />
+                    {lang === "ar"
+                      ? "محاكاة تتبع مباشر"
+                      : "Live tracking simulation"}
+                  </span>
+                )}
               </div>
               <div className="space-y-4">
                 <div className="flex items-center justify-between gap-3">
@@ -1402,6 +2239,74 @@ function Trips({
                   </div>
                 </div>
               </div>
+            </div>
+          </DialogContent>
+        )}
+      </UiDialog>
+      <UiDialog
+        open={selectedLog !== null}
+        onOpenChange={(open) => {
+          if (!open) setSelectedLog(null);
+        }}
+      >
+        {selectedLog && logPoints && (
+          <DialogContent className="max-h-[90vh] max-w-[calc(100%-1rem)] overflow-y-auto p-0 sm:max-w-5xl">
+            <DialogHeader className="border-b border-slate-100 p-5 pe-14">
+              <DialogTitle className="text-lg font-extrabold">
+                {lang === "ar" ? "سجل الرحلة" : "Trip log"} · {selectedLog.id}
+              </DialogTitle>
+              <DialogDescription>
+                {lang === "ar"
+                  ? "خط زمني تجريبي لمسار الرحلة مع التوقيتات"
+                  : "Demo route history with timestamped trip events"}
+              </DialogDescription>
+            </DialogHeader>
+            <div className="grid gap-5 p-5 lg:grid-cols-[1.2fr_.8fr]">
+              <div className="relative h-[320px] overflow-hidden rounded-xl border border-slate-200 sm:h-[420px]">
+                <B2BTripLogMap
+                  pickup={logPoints.pickup}
+                  dropoff={logPoints.dropoff}
+                  waypoints={tripLog}
+                  lang={lang}
+                />
+              </div>
+              <section>
+                <div className="flex items-center justify-between gap-3">
+                  <h3 className="text-sm font-extrabold">
+                    {lang === "ar"
+                      ? "الأحداث والتوقيتات"
+                      : "Events & timestamps"}
+                  </h3>
+                  <Badge value={selectedLog.status} lang={lang} t={t} />
+                </div>
+                <ol className="mt-4 space-y-0">
+                  {tripLog.map((event, index) => (
+                    <li
+                      key={`${event.label}-${event.time}`}
+                      className="relative flex gap-3 pb-5 last:pb-0"
+                    >
+                      {index < tripLog.length - 1 && (
+                        <span className="absolute start-[7px] top-4 h-[calc(100%-8px)] w-px bg-slate-200" />
+                      )}
+                      <span className="relative mt-1.5 size-4 shrink-0 rounded-full border-[3px] border-white bg-[#087d70] ring-1 ring-[#087d70]/20" />
+                      <div className="min-w-0 flex-1">
+                        <p className="text-sm font-bold">{event.label}</p>
+                        <p className="mt-1 text-xs text-slate-500">
+                          {lang === "ar" ? "توقيت الحدث" : "Event time"}
+                        </p>
+                      </div>
+                      <time className="shrink-0 rounded-md bg-[#f6fffd] px-2 py-1 text-xs font-bold tabular-nums text-[#087d70]">
+                        {event.time}
+                      </time>
+                    </li>
+                  ))}
+                </ol>
+                <p className="mt-5 rounded-xl bg-[#fff8e9] p-3 text-xs leading-5 text-slate-600">
+                  {lang === "ar"
+                    ? "هذه بيانات تجريبية للعرض وليست سجل تتبع حقيقياً."
+                    : "Demo history for display only; this is not a real tracking log."}
+                </p>
+              </section>
             </div>
           </DialogContent>
         )}
@@ -1531,11 +2436,26 @@ function ManagementPage({
           ["PO-2026-042", "Executive transport", "84,500 SAR", "Approved"],
           ["PO-2026-037", "Airport transfers", "46,200 SAR", "Completed"],
         ];
-  let labels: string[] = ["Reference", "Description", t("amount"), t("status")];
+  let labels: string[] = [
+    lang === "ar" ? "المرجع" : "Reference",
+    lang === "ar" ? "الوصف" : "Description",
+    t("amount"),
+    t("status"),
+  ];
   if (section === "fleet")
-    labels = [t("vehicle"), "Model", t("status"), t("driver")];
+    labels = [
+      t("vehicle"),
+      lang === "ar" ? "الطراز" : "Model",
+      t("status"),
+      t("driver"),
+    ];
   if (section === "drivers")
-    labels = [t("driver"), "Phone", t("vehicle"), t("status")];
+    labels = [
+      t("driver"),
+      lang === "ar" ? "الهاتف" : "Phone",
+      t("vehicle"),
+      t("status"),
+    ];
   return (
     <>
       <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
@@ -1548,28 +2468,32 @@ function ManagementPage({
                 : PackageCheck
           }
           label={t("totalTrips")}
-          value={section === "wallet" ? sar(284650, lang) : "128"}
-          note="+9.4%"
+          value={
+            section === "wallet"
+              ? sar(284650, lang)
+              : dashboardText("128", lang)
+          }
+          note={dashboardText("+9.4%", lang)}
         />
         <Metric
           icon={Check}
           label={t("completed")}
-          value="94"
-          note="+6.2%"
+          value={dashboardText("94", lang)}
+          note={dashboardText("+6.2%", lang)}
           color="#24a36c"
         />
         <Metric
           icon={Activity}
           label={t("ongoing")}
-          value="18"
-          note="Live"
+          value={dashboardText("18", lang)}
+          note={dashboardText("Live", lang)}
           color="#2d6cdf"
         />
         <Metric
           icon={Star}
           label={t("arrival")}
-          value="4.8 / 5"
-          note="+0.3"
+          value={dashboardText("4.8 / 5", lang)}
+          note={dashboardText("+0.3", lang)}
           color="#F5A623"
         />
       </div>
@@ -1578,7 +2502,9 @@ function ManagementPage({
           <div>
             <h2 className="font-extrabold">{t(section)}</h2>
             <p className="mt-1 text-xs text-slate-500">
-              Saudi Arabia demonstration records
+              {lang === "ar"
+                ? "سجلات تجريبية للمملكة العربية السعودية"
+                : "Saudi Arabia demonstration records"}
             </p>
           </div>
           <Button
@@ -1612,10 +2538,12 @@ function ManagementPage({
                 key={r[0]}
                 className="border-t border-b-0 border-slate-100"
               >
-                <TableCell className="p-4 font-bold">{r[0]}</TableCell>
+                <TableCell className="p-4 font-bold">
+                  {dashboardText(r[0], lang, isReferenceColumn(labels[0]))}
+                </TableCell>
                 {r.slice(1).map((v) => (
                   <TableCell key={v} className="p-4 text-slate-600">
-                    {v}
+                    {dashboardText(v, lang)}
                   </TableCell>
                 ))}
                 <TableCell className="p-4">
@@ -1695,28 +2623,32 @@ function ModuleManagementPage({
                 : PackageCheck
           }
           label={t("totalTrips")}
-          value={section === "wallet" ? sar(284650, lang) : "128"}
-          note="+9.4%"
+          value={
+            section === "wallet"
+              ? sar(284650, lang)
+              : dashboardText("128", lang)
+          }
+          note={dashboardText("+9.4%", lang)}
         />
         <Metric
           icon={Check}
           label={t("completed")}
-          value="94"
-          note="+6.2%"
+          value={dashboardText("94", lang)}
+          note={dashboardText("+6.2%", lang)}
           color="#24a36c"
         />
         <Metric
           icon={Activity}
           label={t("ongoing")}
-          value="18"
-          note="Live"
+          value={dashboardText("18", lang)}
+          note={dashboardText("Live", lang)}
           color="#2d6cdf"
         />
         <Metric
           icon={Star}
           label={t("arrival")}
-          value="4.8 / 5"
-          note="+0.3"
+          value={dashboardText("4.8 / 5", lang)}
+          note={dashboardText("+0.3", lang)}
           color="#F5A623"
         />
       </div>
@@ -1730,7 +2662,9 @@ function ModuleManagementPage({
           <div>
             <h2 className="font-extrabold">{t(section)}</h2>
             <p className="mt-1 text-xs text-slate-500">
-              Saudi Arabia demonstration records
+              {lang === "ar"
+                ? "سجلات تجريبية للمملكة العربية السعودية"
+                : "Saudi Arabia demonstration records"}
             </p>
           </div>
           <Button
@@ -1746,7 +2680,7 @@ function ModuleManagementPage({
             <TableRow>
               {config.headers.map((header) => (
                 <TableHead key={header} className="p-4 text-right font-bold">
-                  {header}
+                  {dashboardText(header, lang)}
                 </TableHead>
               ))}
               <TableHead className="p-4 text-right font-bold">
@@ -1770,10 +2704,14 @@ function ModuleManagementPage({
                       value,
                     ) ? (
                       <UiBadge className="rounded-full bg-emerald-50 px-2.5 py-1 text-[11px] font-extrabold text-emerald-700">
-                        {value}
+                        {dashboardText(value, lang)}
                       </UiBadge>
                     ) : (
-                      value
+                      dashboardText(
+                        value,
+                        lang,
+                        isReferenceColumn(config.headers[index] ?? ""),
+                      )
                     )}
                   </TableCell>
                 ))}
@@ -2082,7 +3020,9 @@ function ModuleContext({
         {item.stats.map(([label, value]) => (
           <div key={label} className="rounded-xl bg-white/80 p-3">
             <p className="text-xs text-slate-500">{label}</p>
-            <p className="mt-1 text-lg font-extrabold">{value}</p>
+            <p className="mt-1 text-lg font-extrabold">
+              {dashboardText(value, lang)}
+            </p>
           </div>
         ))}
       </div>
@@ -2145,8 +3085,16 @@ function ModuleRecordDialog({
           <dl className="mt-5 grid gap-3 sm:grid-cols-2">
             {headers.map((header, index) => (
               <div key={header} className="rounded-xl bg-[#f6fffd] p-3">
-                <dt className="text-xs text-slate-500">{header}</dt>
-                <dd className="mt-1 font-bold">{row[index]}</dd>
+                <dt className="text-xs text-slate-500">
+                  {dashboardText(header, lang)}
+                </dt>
+                <dd className="mt-1 font-bold">
+                  {dashboardText(
+                    row[index] ?? "",
+                    lang,
+                    isReferenceColumn(header),
+                  )}
+                </dd>
               </div>
             ))}
           </dl>
@@ -2165,7 +3113,7 @@ function ModuleRecordDialog({
                 key={header}
                 className="grid gap-1.5 text-xs font-bold text-slate-600"
               >
-                <span>{header}</span>
+                <span>{dashboardText(header, lang)}</span>
                 <input
                   value={values[index] ?? ""}
                   onChange={(event) =>
@@ -2237,24 +3185,33 @@ function Dialog({
   setTrips: React.Dispatch<React.SetStateAction<Trip[]>>;
   toast: (s: string) => void;
 }) {
-  const [name, setName] = useState("");
+  const [newEmployee, setNewEmployee] = useState<Employee>(() => {
+    let number = 1100;
+    while (employees.some((employee) => employee.id === `EMP-${number}`)) {
+      number += 1;
+    }
+    return {
+      id: `EMP-${number}`,
+      name: "",
+      nameAr: "",
+      department: "",
+      departmentAr: "",
+      phone: "",
+      budget: 1500,
+      spent: 0,
+      eligible: true,
+      category: "Standard",
+      dailyTripLimit: 4,
+      eligibilityStartDate: new Date().toISOString().slice(0, 10),
+      reserved: 0,
+      allowedCategories: ["Standard"],
+      allowScheduledBookings: true,
+      allowAirportTrips: false,
+    };
+  });
   const submit = () => {
     if (type === "employee") {
-      setEmployees([
-        ...employees,
-        {
-          id: `EMP-${1100 + employees.length}`,
-          name: name || "New employee",
-          nameAr: name || "موظف جديد",
-          department: "Operations",
-          departmentAr: "التشغيل",
-          phone: "+966 55 000 0000",
-          budget: 1500,
-          spent: 0,
-          eligible: true,
-          category: "Standard",
-        },
-      ]);
+      setEmployees((current) => [...current, newEmployee]);
       toast(lang === "ar" ? "تمت إضافة الموظف" : "Employee added");
     }
     if (type === "dispatch") {
@@ -2284,7 +3241,11 @@ function Dialog({
   };
   return (
     <div className="fixed inset-0 z-40 grid place-items-center bg-[#07172e]/45 p-4">
-      <section className="w-full max-w-md rounded-2xl bg-white p-6 shadow-2xl">
+      <section
+        className={`max-h-[90vh] w-full ${
+          type === "employee" ? "max-w-3xl" : "max-w-md"
+        } overflow-hidden rounded-2xl bg-white p-6 shadow-2xl`}
+      >
         <div className="flex items-start justify-between">
           <div>
             <h2 className="text-lg font-extrabold">
@@ -2297,7 +3258,11 @@ function Dialog({
             <p className="mt-1 text-sm text-slate-500">
               {type === "import"
                 ? "employees_riyadh.xlsx · 3 valid records"
-                : "Commuter B2B demonstration"}
+                : type === "employee"
+                  ? lang === "ar"
+                    ? "أدخل بيانات الملف وحدود وخيارات الحجز"
+                    : "Enter employee details, limits, and booking options"
+                  : "Commuter B2B demonstration"}
             </p>
           </div>
           <button onClick={close} className="rounded-lg p-2 hover:bg-slate-100">
@@ -2305,15 +3270,267 @@ function Dialog({
           </button>
         </div>
         {type === "employee" && (
-          <label className="mt-5 grid gap-2 text-sm font-bold">
-            {t("employee")}
-            <input
-              value={name}
-              onChange={(e) => setName(e.target.value)}
-              className="rounded-xl border border-slate-200 px-3 py-3 font-normal outline-[#00C2A8]"
-              placeholder={lang === "ar" ? "الاسم الكامل" : "Full name"}
-            />
-          </label>
+          <form
+            onSubmit={(event) => {
+              event.preventDefault();
+              submit();
+            }}
+            className="mt-5 max-h-[calc(90vh-150px)] space-y-5 overflow-y-auto pe-1"
+          >
+            <section>
+              <h3 className="text-sm font-extrabold">
+                {lang === "ar" ? "ملف الموظف" : "Employee profile"}
+              </h3>
+              <div className="mt-3 grid gap-3 sm:grid-cols-2">
+                <label className="grid gap-1.5 text-xs font-bold text-slate-600">
+                  <span>{lang === "ar" ? "الاسم الكامل (إنجليزي)" : "Full name"}</span>
+                  <input
+                    required
+                    value={newEmployee.name}
+                    onChange={(event) =>
+                      setNewEmployee((current) => ({
+                        ...current,
+                        name: event.target.value,
+                      }))
+                    }
+                    className="min-h-11 rounded-xl border border-slate-200 px-3 text-sm font-normal text-[#0B1E3D] outline-[#00C2A8]"
+                  />
+                </label>
+                <label className="grid gap-1.5 text-xs font-bold text-slate-600">
+                  <span>{lang === "ar" ? "الاسم الكامل (عربي)" : "Arabic display name"}</span>
+                  <input
+                    required
+                    dir="rtl"
+                    value={newEmployee.nameAr}
+                    onChange={(event) =>
+                      setNewEmployee((current) => ({
+                        ...current,
+                        nameAr: event.target.value,
+                      }))
+                    }
+                    className="min-h-11 rounded-xl border border-slate-200 px-3 text-sm font-normal text-[#0B1E3D] outline-[#00C2A8]"
+                  />
+                </label>
+                <label className="grid gap-1.5 text-xs font-bold text-slate-600">
+                  <span>{lang === "ar" ? "رقم الموظف" : "Employee ID"}</span>
+                  <input
+                    value={newEmployee.id}
+                    readOnly
+                    className="min-h-11 rounded-xl bg-slate-100 px-3 text-sm font-normal text-slate-500"
+                  />
+                </label>
+                <label className="grid gap-1.5 text-xs font-bold text-slate-600">
+                  <span>{lang === "ar" ? "رقم الهاتف" : "Phone number"}</span>
+                  <input
+                    required
+                    type="tel"
+                    value={newEmployee.phone}
+                    onChange={(event) =>
+                      setNewEmployee((current) => ({
+                        ...current,
+                        phone: event.target.value,
+                      }))
+                    }
+                    className="min-h-11 rounded-xl border border-slate-200 px-3 text-sm font-normal text-[#0B1E3D] outline-[#00C2A8]"
+                  />
+                </label>
+                <label className="grid gap-1.5 text-xs font-bold text-slate-600">
+                  <span>{lang === "ar" ? "الإدارة / القطاع" : "Department / Sector"}</span>
+                  <input
+                    required
+                    value={newEmployee.department}
+                    onChange={(event) =>
+                      setNewEmployee((current) => ({
+                        ...current,
+                        department: event.target.value,
+                      }))
+                    }
+                    className="min-h-11 rounded-xl border border-slate-200 px-3 text-sm font-normal text-[#0B1E3D] outline-[#00C2A8]"
+                  />
+                </label>
+                <label className="grid gap-1.5 text-xs font-bold text-slate-600">
+                  <span>{lang === "ar" ? "الإدارة / القطاع بالعربية" : "Arabic department / sector"}</span>
+                  <input
+                    dir="rtl"
+                    value={newEmployee.departmentAr}
+                    onChange={(event) =>
+                      setNewEmployee((current) => ({
+                        ...current,
+                        departmentAr: event.target.value,
+                      }))
+                    }
+                    className="min-h-11 rounded-xl border border-slate-200 px-3 text-sm font-normal text-[#0B1E3D] outline-[#00C2A8]"
+                  />
+                </label>
+                <label className="grid gap-1.5 text-xs font-bold text-slate-600">
+                  <span>{lang === "ar" ? "حد الاستخدام الشهري" : "Monthly usage limit"}</span>
+                  <input
+                    required
+                    type="number"
+                    min="0"
+                    value={newEmployee.budget}
+                    onChange={(event) =>
+                      setNewEmployee((current) => ({
+                        ...current,
+                        budget: Number(event.target.value),
+                      }))
+                    }
+                    className="min-h-11 rounded-xl border border-slate-200 px-3 text-sm font-normal text-[#0B1E3D] outline-[#00C2A8]"
+                  />
+                </label>
+                <label className="grid gap-1.5 text-xs font-bold text-slate-600">
+                  <span>{lang === "ar" ? "حد الرحلات اليومي" : "Daily trip limit"}</span>
+                  <input
+                    required
+                    type="number"
+                    min="0"
+                    value={newEmployee.dailyTripLimit}
+                    onChange={(event) =>
+                      setNewEmployee((current) => ({
+                        ...current,
+                        dailyTripLimit: Number(event.target.value),
+                      }))
+                    }
+                    className="min-h-11 rounded-xl border border-slate-200 px-3 text-sm font-normal text-[#0B1E3D] outline-[#00C2A8]"
+                  />
+                </label>
+                <label className="grid gap-1.5 text-xs font-bold text-slate-600">
+                  <span>{lang === "ar" ? "بداية الأهلية" : "Eligibility start date"}</span>
+                  <input
+                    required
+                    type="date"
+                    value={newEmployee.eligibilityStartDate}
+                    onChange={(event) =>
+                      setNewEmployee((current) => ({
+                        ...current,
+                        eligibilityStartDate: event.target.value,
+                      }))
+                    }
+                    className="min-h-11 rounded-xl border border-slate-200 px-3 text-sm font-normal text-[#0B1E3D] outline-[#00C2A8]"
+                  />
+                </label>
+                <label className="grid gap-1.5 text-xs font-bold text-slate-600">
+                  <span>{lang === "ar" ? "حالة الحساب" : "Account status"}</span>
+                  <select
+                    value={newEmployee.eligible ? "active" : "inactive"}
+                    onChange={(event) =>
+                      setNewEmployee((current) => ({
+                        ...current,
+                        eligible: event.target.value === "active",
+                      }))
+                    }
+                    className="min-h-11 rounded-xl border border-slate-200 bg-white px-3 text-sm font-normal text-[#0B1E3D] outline-[#00C2A8]"
+                  >
+                    <option value="active">
+                      {lang === "ar" ? "نشط" : "Active"}
+                    </option>
+                    <option value="inactive">
+                      {lang === "ar" ? "غير نشط" : "Inactive"}
+                    </option>
+                  </select>
+                </label>
+              </div>
+            </section>
+            <section className="border-t border-slate-100 pt-4">
+              <h3 className="text-sm font-extrabold">
+                {lang === "ar"
+                  ? "الفئات وخيارات الحجز"
+                  : "Categories and booking options"}
+              </h3>
+              <div className="mt-3 grid gap-2 sm:grid-cols-3">
+                {(["Standard", "Premium", "Shared"] as const).map(
+                  (category) => {
+                    const checked =
+                      newEmployee.allowedCategories?.includes(category) ??
+                      false;
+                    return (
+                      <label
+                        key={category}
+                        className="flex min-h-11 cursor-pointer items-center gap-2 rounded-xl border border-slate-200 px-3 text-xs font-semibold"
+                      >
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          onChange={() =>
+                            setNewEmployee((current) => {
+                              const categories =
+                                current.allowedCategories ?? [];
+                              const next = checked
+                                ? categories.filter(
+                                    (value) => value !== category,
+                                  )
+                                : [...categories, category];
+                              return {
+                                ...current,
+                                allowedCategories: next,
+                                category: next.includes(current.category)
+                                  ? current.category
+                                  : (next[0] ?? ""),
+                              };
+                            })
+                          }
+                          className="size-4 accent-[#087d70]"
+                        />
+                        {category}
+                      </label>
+                    );
+                  },
+                )}
+              </div>
+              <div className="mt-3 grid gap-2 sm:grid-cols-2">
+                {[
+                  {
+                    key: "allowScheduledBookings" as const,
+                    label:
+                      lang === "ar"
+                        ? "السماح بالحجوزات المجدولة"
+                        : "Allow scheduled bookings",
+                  },
+                  {
+                    key: "allowAirportTrips" as const,
+                    label:
+                      lang === "ar"
+                        ? "السماح برحلات المطار"
+                        : "Allow airport trips",
+                  },
+                ].map((option) => (
+                  <label
+                    key={option.key}
+                    className="flex min-h-11 cursor-pointer items-center gap-2 rounded-xl border border-slate-200 px-3 text-xs font-semibold"
+                  >
+                    <input
+                      type="checkbox"
+                      checked={newEmployee[option.key] ?? false}
+                      onChange={(event) =>
+                        setNewEmployee((current) => ({
+                          ...current,
+                          [option.key]: event.target.checked,
+                        }))
+                      }
+                      className="size-4 accent-[#087d70]"
+                    />
+                    {option.label}
+                  </label>
+                ))}
+              </div>
+            </section>
+            <div className="flex justify-end gap-2 border-t border-slate-100 pt-4">
+              <Button
+                type="button"
+                onClick={close}
+                variant="ghost"
+                className="h-10 rounded-xl px-4 text-sm font-bold text-slate-500"
+              >
+                {lang === "ar" ? "إلغاء" : "Cancel"}
+              </Button>
+              <Button
+                type="submit"
+                className="h-10 rounded-xl bg-[#087d70] px-4 text-sm font-extrabold text-white hover:bg-[#06685f]"
+              >
+                {lang === "ar" ? "إضافة موظف" : "Add employee"}
+              </Button>
+            </div>
+          </form>
         )}
         {type === "dispatch" && (
           <div className="mt-5 rounded-xl bg-[#f0fdfa] p-4 text-sm">
@@ -2338,7 +3555,7 @@ function Dialog({
             </p>
           </div>
         )}
-        <div className="mt-6 flex justify-end gap-2">
+        {type !== "employee" && <div className="mt-6 flex justify-end gap-2">
           <Button
             onClick={close}
             variant="ghost"
@@ -2352,7 +3569,7 @@ function Dialog({
           >
             {type === "import" ? t("import") : t("save")}
           </Button>
-        </div>
+        </div>}
       </section>
     </div>
   );
