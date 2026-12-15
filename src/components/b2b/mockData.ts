@@ -4,6 +4,8 @@ export type B2BLang = "ar" | "en";
 export type Employee = {
   id: string; name: string; nameAr: string; department: string; departmentAr: string;
   phone: string; budget: number; spent: number; eligible: boolean; category: string;
+  dailyTripLimit?: number; eligibilityStartDate?: string; reserved?: number;
+  allowedCategories?: string[]; allowScheduledBookings?: boolean; allowAirportTrips?: boolean;
 };
 
 export type TripPoint = { lat: number; lng: number };
@@ -15,11 +17,11 @@ export type Trip = {
 };
 
 export const employees: Employee[] = [
-  { id: "EMP-1042", name: "Faisal Al-Harbi", nameAr: "فيصل الحربي", department: "Digital Services", departmentAr: "الخدمات الرقمية", phone: "+966 50 421 8831", budget: 1800, spent: 1135, eligible: true, category: "Premium" },
-  { id: "EMP-1048", name: "Noura Al-Qahtani", nameAr: "نورة القحطاني", department: "Human Capital", departmentAr: "رأس المال البشري", phone: "+966 55 809 4420", budget: 1600, spent: 680, eligible: true, category: "Standard" },
-  { id: "EMP-1057", name: "Omar Al-Dosari", nameAr: "عمر الدوسري", department: "Finance", departmentAr: "المالية", phone: "+966 54 728 1690", budget: 1400, spent: 1420, eligible: false, category: "Standard" },
-  { id: "EMP-1061", name: "Sara Al-Mutairi", nameAr: "سارة المطيري", department: "Legal Affairs", departmentAr: "الشؤون القانونية", phone: "+966 56 301 4528", budget: 1800, spent: 905, eligible: true, category: "Premium" },
-  { id: "EMP-1073", name: "Khalid Al-Otaibi", nameAr: "خالد العتيبي", department: "Operations", departmentAr: "التشغيل", phone: "+966 53 554 2884", budget: 1500, spent: 790, eligible: true, category: "Shared" },
+  { id: "EMP-1042", name: "Faisal Al-Harbi", nameAr: "فيصل الحربي", department: "Digital Services", departmentAr: "الخدمات الرقمية", phone: "+966 50 421 8831", budget: 1800, spent: 1135, eligible: true, category: "Premium", dailyTripLimit: 5, eligibilityStartDate: "2025-01-15", reserved: 180, allowedCategories: ["Standard", "Premium"], allowScheduledBookings: true, allowAirportTrips: true },
+  { id: "EMP-1048", name: "Noura Al-Qahtani", nameAr: "نورة القحطاني", department: "Human Capital", departmentAr: "رأس المال البشري", phone: "+966 55 809 4420", budget: 1600, spent: 680, eligible: true, category: "Standard", dailyTripLimit: 4, eligibilityStartDate: "2025-03-01", reserved: 240, allowedCategories: ["Standard", "Shared"], allowScheduledBookings: true, allowAirportTrips: false },
+  { id: "EMP-1057", name: "Omar Al-Dosari", nameAr: "عمر الدوسري", department: "Finance", departmentAr: "المالية", phone: "+966 54 728 1690", budget: 1400, spent: 1420, eligible: false, category: "Standard", dailyTripLimit: 3, eligibilityStartDate: "2024-11-20", reserved: 0, allowedCategories: ["Standard"], allowScheduledBookings: false, allowAirportTrips: false },
+  { id: "EMP-1061", name: "Sara Al-Mutairi", nameAr: "سارة المطيري", department: "Legal Affairs", departmentAr: "الشؤون القانونية", phone: "+966 56 301 4528", budget: 1800, spent: 905, eligible: true, category: "Premium", dailyTripLimit: 4, eligibilityStartDate: "2025-02-10", reserved: 150, allowedCategories: ["Standard", "Premium"], allowScheduledBookings: true, allowAirportTrips: true },
+  { id: "EMP-1073", name: "Khalid Al-Otaibi", nameAr: "خالد العتيبي", department: "Operations", departmentAr: "التشغيل", phone: "+966 53 554 2884", budget: 1500, spent: 790, eligible: true, category: "Shared", dailyTripLimit: 6, eligibilityStartDate: "2025-05-05", reserved: 120, allowedCategories: ["Shared"], allowScheduledBookings: true, allowAirportTrips: false },
 ];
 
 export const trips: Trip[] = [
