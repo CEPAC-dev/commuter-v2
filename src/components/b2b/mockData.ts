@@ -59,6 +59,70 @@ export const drivers = [
   ["Sultan Al-Mutairi", "+966 56 440 2318", "RYD 6619", "Offline", "4.7"],
 ];
 
+export type FleetVehicle = {
+  id: string;
+  plate: string;
+  category: "Sedan" | "SUV" | "Van" | "Shared";
+  manufacturer: string;
+  model: string;
+  color: string;
+  year: number;
+  capacity: number;
+  fuel: "Petrol" | "Hybrid" | "Electric" | "Diesel";
+  transmission: "Automatic" | "Manual";
+  status: "Available" | "On trip" | "Maintenance" | "Inactive";
+  driverId: string;
+  registrationExpiry: string;
+  insuranceExpiry: string;
+};
+
+export type FleetDriver = {
+  id: string;
+  name: string;
+  phone: string;
+  email: string;
+  licenseNumber: string;
+  licenseExpiry: string;
+  status: "Online" | "On trip" | "Offline";
+  shift: "Morning core" | "Midday flex" | "Evening core";
+  rating: number;
+  completedTrips: number;
+};
+
+export type CoverageItem = {
+  id: string;
+  name: string;
+  kind: "Meeting point" | "Coverage zone";
+  dailyDemand: number;
+  serviceStart: string;
+  serviceEnd: string;
+  status: "Active" | "Review" | "Inactive";
+  coordinates: { lat: number; lng: number }[];
+};
+
+export const fleetDrivers: FleetDriver[] = [
+  { id: "DRV-201", name: "Mohammed Al-Zahrani", phone: "+966 55 402 1138", email: "m.zahrani@example.com", licenseNumber: "DL-90128", licenseExpiry: "2027-08-31", status: "On trip", shift: "Morning core", rating: 4.9, completedTrips: 486 },
+  { id: "DRV-202", name: "Ahmed Al-Ghamdi", phone: "+966 50 781 6612", email: "a.ghamdi@example.com", licenseNumber: "DL-77412", licenseExpiry: "2027-04-15", status: "Online", shift: "Midday flex", rating: 4.8, completedTrips: 392 },
+  { id: "DRV-203", name: "Yousef Al-Anazi", phone: "+966 54 972 1844", email: "y.anazi@example.com", licenseNumber: "DL-66290", licenseExpiry: "2028-01-22", status: "Online", shift: "Evening core", rating: 4.9, completedTrips: 527 },
+  { id: "DRV-204", name: "Sultan Al-Mutairi", phone: "+966 56 440 2318", email: "s.mutairi@example.com", licenseNumber: "DL-55218", licenseExpiry: "2026-12-30", status: "Offline", shift: "Morning core", rating: 4.7, completedTrips: 318 },
+  { id: "DRV-205", name: "Hassan Al-Harbi", phone: "+966 55 310 2840", email: "h.harbi@example.com", licenseNumber: "DL-44701", licenseExpiry: "2027-10-10", status: "Online", shift: "Midday flex", rating: 4.8, completedTrips: 441 },
+];
+
+export const fleetVehicles: FleetVehicle[] = [
+  { id: "VEH-301", plate: "RYD 4821", category: "Sedan", manufacturer: "Toyota", model: "Camry", color: "Pearl white", year: 2024, capacity: 4, fuel: "Hybrid", transmission: "Automatic", status: "On trip", driverId: "DRV-201", registrationExpiry: "2027-03-31", insuranceExpiry: "2027-02-15" },
+  { id: "VEH-302", plate: "RYD 9284", category: "Van", manufacturer: "Hyundai", model: "Staria", color: "Silver", year: 2023, capacity: 7, fuel: "Petrol", transmission: "Automatic", status: "Available", driverId: "DRV-202", registrationExpiry: "2027-06-30", insuranceExpiry: "2027-05-01" },
+  { id: "VEH-303", plate: "RYD 1704", category: "Sedan", manufacturer: "Toyota", model: "Camry", color: "Black", year: 2022, capacity: 4, fuel: "Petrol", transmission: "Automatic", status: "Available", driverId: "DRV-203", registrationExpiry: "2026-12-31", insuranceExpiry: "2027-01-30" },
+  { id: "VEH-304", plate: "RYD 6619", category: "Shared", manufacturer: "Hyundai", model: "H1", color: "White", year: 2021, capacity: 10, fuel: "Diesel", transmission: "Automatic", status: "Maintenance", driverId: "DRV-204", registrationExpiry: "2027-07-31", insuranceExpiry: "2027-04-30" },
+  { id: "VEH-305", plate: "RYD 3318", category: "SUV", manufacturer: "GMC", model: "Yukon", color: "Navy", year: 2025, capacity: 7, fuel: "Petrol", transmission: "Automatic", status: "Available", driverId: "DRV-205", registrationExpiry: "2028-02-28", insuranceExpiry: "2028-02-01" },
+];
+
+export const coverageItems: CoverageItem[] = [
+  { id: "COV-101", name: "KAFD Metro Station", kind: "Meeting point", dailyDemand: 86, serviceStart: "05:30", serviceEnd: "23:30", status: "Active", coordinates: [{ lat: 24.7673, lng: 46.6437 }] },
+  { id: "COV-102", name: "Al Olaya business district", kind: "Coverage zone", dailyDemand: 142, serviceStart: "00:00", serviceEnd: "23:59", status: "Active", coordinates: [{ lat: 24.75, lng: 46.65 }, { lat: 24.735, lng: 46.69 }, { lat: 24.695, lng: 46.69 }, { lat: 24.69, lng: 46.655 }, { lat: 24.72, lng: 46.635 }] },
+  { id: "COV-103", name: "King Khalid Airport T5", kind: "Meeting point", dailyDemand: 38, serviceStart: "06:00", serviceEnd: "22:00", status: "Review", coordinates: [{ lat: 24.9578, lng: 46.6989 }] },
+  { id: "COV-104", name: "Al Malqa service zone", kind: "Coverage zone", dailyDemand: 74, serviceStart: "06:00", serviceEnd: "23:00", status: "Active", coordinates: [{ lat: 24.83, lng: 46.59 }, { lat: 24.85, lng: 46.64 }, { lat: 24.81, lng: 46.66 }, { lat: 24.79, lng: 46.62 }] },
+];
+
 export const moduleTables: Record<string, { headers: string[]; rows: string[][] }> = {
   wallet: { headers: ["Reference", "Transaction", "Amount", "State"], rows: [["TXN-9938", "Authority allocation · June", "+ SAR 350,000", "Approved"], ["TXN-9927", "Completed trip claim", "- SAR 28,460", "Paid"], ["TXN-9912", "Reserved scheduled trips", "- SAR 8,920", "Reserved"]] },
   purchaseOrders: { headers: ["Purchase order", "Provider", "Value", "Approval"], rows: [["PO-2026-048", "Riyadh Mobility Services", "SAR 125,000", "Pending"], ["PO-2026-042", "Executive Transport Co.", "SAR 84,500", "Approved"], ["PO-2026-037", "Airport Transfer Network", "SAR 46,200", "Completed"]] },
