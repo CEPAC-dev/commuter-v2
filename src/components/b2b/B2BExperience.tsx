@@ -64,6 +64,11 @@ import {
 import RouteMapOsm from "@/components/shared/RouteMapOsmLoader";
 import LiveFleetMap from "./B2BMaps";
 import B2BTripLogMap, { type TripLogWaypoint } from "./B2BTripLogMap";
+import {
+  CoverageManagement,
+  FleetManagement,
+  OperationsRecords,
+} from "./B2BOperations";
 import { Badge as UiBadge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -861,9 +866,30 @@ export default function B2BExperience({
                 lang={lang}
                 t={t}
                 data={trips}
+                setData={setTrips}
                 search={search}
                 kind={section as "trips" | "bookings" | "sharedTrips"}
+                operations={role === "operations"}
                 onDispatch={() => setDialog("dispatch")}
+                onToast={setDemo}
+              />
+            ) : section === "drivers" ? (
+              <FleetManagement
+                lang={lang}
+                onToast={setDemo}
+                showVehicles={false}
+              />
+            ) : section === "fleet" ? (
+              <FleetManagement lang={lang} onToast={setDemo} />
+            ) : section === "coverage" ? (
+              <CoverageManagement lang={lang} onToast={setDemo} />
+            ) : role === "operations" &&
+              ["shifts", "support", "contracts", "pricing", "settings"].includes(section) ? (
+              <OperationsRecords
+                key={section}
+                section={section as "shifts" | "support" | "contracts" | "pricing" | "settings"}
+                lang={lang}
+                onToast={setDemo}
               />
             ) : (
               <ModuleManagementPage
@@ -1131,6 +1157,8 @@ function TripRows({
   showHeaders = false,
   onShowDetails,
   onShowTripLog,
+  onEditTrip,
+  onArchiveTrip,
 }: {
   trips: Trip[];
   lang: B2BLang;
@@ -1138,6 +1166,8 @@ function TripRows({
   showHeaders?: boolean;
   onShowDetails?: (trip: Trip) => void;
   onShowTripLog?: (trip: Trip) => void;
+  onEditTrip?: (trip: Trip) => void;
+  onArchiveTrip?: (trip: Trip) => void;
 }) {
   return (
     <Table
@@ -1153,7 +1183,7 @@ function TripRows({
             <TableHead className="p-4 text-right">{t("distance")}</TableHead>
             <TableHead className="p-4 text-right">{t("status")}</TableHead>
             <TableHead className="p-4 text-right">{t("amount")}</TableHead>
-            {onShowDetails && (
+            {(onShowDetails || onEditTrip || onArchiveTrip) && (
               <TableHead className="p-4 text-right">
                 {lang === "ar" ? "الإجراءات" : "Actions"}
               </TableHead>
@@ -1195,17 +1225,19 @@ function TripRows({
             <TableCell className="p-4 font-bold">
               {sar(trip.fare, lang)}
             </TableCell>
-            {onShowDetails && (
+            {(onShowDetails || onEditTrip || onArchiveTrip) && (
               <TableCell className="p-4">
                 <div className="flex items-center gap-3">
-                  <Button
-                    type="button"
-                    variant="link"
-                    onClick={() => onShowDetails(trip)}
-                    className="h-auto p-0 text-xs font-bold text-[#087d70] underline decoration-[#087d70]/40 underline-offset-4 hover:bg-transparent hover:text-[#06685f]"
-                  >
-                    {t("details")}
-                  </Button>
+                  {onShowDetails && (
+                    <Button
+                      type="button"
+                      variant="link"
+                      onClick={() => onShowDetails(trip)}
+                      className="h-auto p-0 text-xs font-bold text-[#087d70] underline decoration-[#087d70]/40 underline-offset-4 hover:bg-transparent hover:text-[#06685f]"
+                    >
+                      {t("details")}
+                    </Button>
+                  )}
                   {onShowTripLog && (
                     <Button
                       type="button"
@@ -1214,6 +1246,26 @@ function TripRows({
                       className="h-auto p-0 text-xs font-bold text-[#087d70] underline decoration-[#087d70]/40 underline-offset-4 hover:bg-transparent hover:text-[#06685f]"
                     >
                       {lang === "ar" ? "سجل الرحلة" : "Trip log"}
+                    </Button>
+                  )}
+                  {onEditTrip && (
+                    <Button
+                      type="button"
+                      variant="outline"
+                      onClick={() => onEditTrip(trip)}
+                      className="h-8 rounded-lg border-[#cde9e4] px-2.5 text-xs text-[#087d70]"
+                    >
+                      {lang === "ar" ? "تعديل" : "Edit"}
+                    </Button>
+                  )}
+                  {onArchiveTrip && (
+                    <Button
+                      type="button"
+                      variant="link"
+                      onClick={() => onArchiveTrip(trip)}
+                      className="h-auto p-0 text-xs font-bold text-rose-600"
+                    >
+                      {lang === "ar" ? "أرشفة" : "Archive"}
                     </Button>
                   )}
                 </div>
@@ -1936,27 +1988,68 @@ function Trips({
   lang,
   t,
   data,
+  setData,
   search,
   kind,
+  operations,
   onDispatch,
+  onToast,
 }: {
   lang: B2BLang;
   t: (x: string) => string;
   data: Trip[];
+  setData: React.Dispatch<React.SetStateAction<Trip[]>>;
   search: string;
   kind: "trips" | "bookings" | "sharedTrips";
+  operations: boolean;
   onDispatch: () => void;
+  onToast: (message: string) => void;
 }) {
   const [status, setStatus] = useState("all");
   const [selected, setSelected] = useState<Trip | null>(null);
   const [selectedLog, setSelectedLog] = useState<Trip | null>(null);
+  const [editing, setEditing] = useState<Trip | null>(null);
+  const [page, setPage] = useState(1);
   const list = data.filter(
     (x) =>
       (status === "all" || x.status === status) &&
-      `${x.employee} ${x.employeeAr} ${x.id}`
+      `${x.employee} ${x.employeeAr} ${x.id} ${x.driver} ${x.vehicle} ${x.pickup} ${x.pickupAr} ${x.dropoff} ${x.dropoffAr} ${x.status}`
         .toLowerCase()
         .includes(search.toLowerCase()),
   );
+  const pageSize = 5;
+  const pageCount = Math.max(1, Math.ceil(list.length / pageSize));
+  const currentPage = Math.min(page, pageCount);
+  const formatPageNumber = (value: number) =>
+    value.toLocaleString(lang === "ar" ? "ar-SA" : "en-SA");
+  const visibleTrips = list.slice(
+    (currentPage - 1) * pageSize,
+    currentPage * pageSize,
+  );
+  const updateEditing = <K extends keyof Trip>(key: K, value: Trip[K]) => {
+    setEditing((current) => (current ? { ...current, [key]: value } : current));
+  };
+  const saveTrip = (event: React.FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    if (!editing) return;
+    setData((current) =>
+      current.map((trip) => (trip.id === editing.id ? editing : trip)),
+    );
+    setEditing(null);
+    onToast(lang === "ar" ? "تم حفظ تعديلات الرحلة" : "Trip changes saved");
+  };
+  const archiveTrip = (trip: Trip) => {
+    const confirmed = window.confirm(
+      lang === "ar"
+        ? `هل تريد أرشفة الرحلة ${trip.id}؟`
+        : `Archive trip ${trip.id}?`,
+    );
+    if (!confirmed) return;
+    setData((current) => current.filter((item) => item.id !== trip.id));
+    if (selected?.id === trip.id) setSelected(null);
+    if (selectedLog?.id === trip.id) setSelectedLog(null);
+    onToast(lang === "ar" ? "تمت أرشفة الرحلة" : "Trip archived");
+  };
   const selectedPoints = selected ? getTripPoints(selected) : null;
   const logPoints = selectedLog ? getTripPoints(selectedLog) : null;
   const tripLog = useMemo<TripLogWaypoint[]>(() => {
@@ -2113,23 +2206,27 @@ function Trips({
         </div>
       )}
       <div className="flex flex-wrap gap-2 border-b border-slate-100 p-5">
-        {["all", "ongoing", "scheduled", "completed", "delayed"].map((s) => (
+        {["all", "ongoing", "scheduled", "completed", "delayed", "cancelled"].map((s) => (
           <button
             key={s}
-            onClick={() => setStatus(s)}
-            className={`rounded-lg px-3 py-2 text-xs font-bold ${status === s ? "bg-[#087d70] text-white" : "bg-slate-50 text-slate-600"}`}
+            type="button"
+            onClick={() => {
+              setStatus(s);
+              setPage(1);
+            }}
+            className={`cursor-pointer rounded-lg px-3 py-2 text-xs font-bold ${status === s ? "bg-[#087d70] text-white" : "bg-slate-50 text-slate-600"}`}
           >
             {labelFor(s)}
           </button>
         ))}
       </div>
       <TripRows
-        trips={list}
+        trips={visibleTrips}
         lang={lang}
         t={t}
-        showHeaders={kind === "trips"}
+        showHeaders={kind === "trips" || operations}
         onShowDetails={
-          kind === "trips"
+          kind === "trips" || operations
             ? (trip) => {
                 setSelectedLog(null);
                 setSelected(trip);
@@ -2137,18 +2234,49 @@ function Trips({
             : undefined
         }
         onShowTripLog={
-          kind === "trips"
+          kind === "trips" || operations
             ? (trip) => {
                 setSelected(null);
                 setSelectedLog(trip);
               }
             : undefined
         }
+        onEditTrip={operations ? (trip) => setEditing({ ...trip }) : undefined}
+        onArchiveTrip={operations ? archiveTrip : undefined}
       />
       {list.length === 0 && (
         <p className="p-10 text-center text-sm text-slate-400">
           {t("noResults")}
         </p>
+      )}
+      {list.length > 0 && (
+        <div className="flex items-center justify-between gap-3 border-t border-slate-100 px-5 py-3 text-xs text-slate-500">
+          <span>
+            {lang === "ar"
+              ? `صفحة ${formatPageNumber(currentPage)} من ${formatPageNumber(pageCount)} · ${formatPageNumber(list.length)} سجل`
+              : `Page ${currentPage} of ${pageCount} · ${list.length} records`}
+          </span>
+          <div className="flex gap-2">
+            <Button
+              type="button"
+              variant="outline"
+              disabled={currentPage <= 1}
+              onClick={() => setPage(currentPage - 1)}
+              className="h-9 rounded-lg px-3"
+            >
+              {lang === "ar" ? "السابق" : "Previous"}
+            </Button>
+            <Button
+              type="button"
+              variant="outline"
+              disabled={currentPage >= pageCount}
+              onClick={() => setPage(currentPage + 1)}
+              className="h-9 rounded-lg px-3"
+            >
+              {lang === "ar" ? "التالي" : "Next"}
+            </Button>
+          </div>
+        </div>
       )}
       <div className="flex justify-end gap-2 border-t border-slate-100 p-4">
         <button
@@ -2308,6 +2436,83 @@ function Trips({
                 </p>
               </section>
             </div>
+          </DialogContent>
+        )}
+      </UiDialog>
+      <UiDialog
+        open={editing !== null}
+        onOpenChange={(open) => {
+          if (!open) setEditing(null);
+        }}
+      >
+        {editing && (
+          <DialogContent className="max-h-[90vh] max-w-[calc(100%-1rem)] overflow-y-auto sm:max-w-2xl">
+            <DialogHeader>
+              <DialogTitle>
+                {lang === "ar" ? "تعديل سجل الرحلة" : "Edit trip record"} · {editing.id}
+              </DialogTitle>
+              <DialogDescription>
+                {lang === "ar"
+                  ? "تحديث بيانات التشغيل التجريبية لهذه الرحلة."
+                  : "Update the demo operational fields for this trip."}
+              </DialogDescription>
+            </DialogHeader>
+            <form onSubmit={saveTrip} className="grid gap-4 sm:grid-cols-2">
+              {([
+                ["driver", lang === "ar" ? "السائق" : "Driver", "text"],
+                ["vehicle", lang === "ar" ? "المركبة" : "Vehicle", "text"],
+                ["pickup", lang === "ar" ? "نقطة الالتقاط" : "Pickup", "text"],
+                ["dropoff", lang === "ar" ? "الوجهة" : "Drop-off", "text"],
+                ["time", lang === "ar" ? "الوقت" : "Time", "time"],
+                ["distance", lang === "ar" ? "المسافة" : "Distance", "text"],
+                ["fare", lang === "ar" ? "الأجرة (SAR)" : "Fare (SAR)", "number"],
+              ] as const).map(([field, label, type]) => (
+                <label key={field} className="grid gap-1.5 text-xs font-bold text-slate-600">
+                  {label}
+                  <input
+                    required
+                    type={type}
+                    min={type === "number" ? "0" : undefined}
+                    step={type === "number" ? "0.01" : undefined}
+                    value={editing[field]}
+                    onChange={(event) => {
+                      if (field === "fare") {
+                        updateEditing("fare", Number(event.target.value));
+                      } else if (field === "pickup") {
+                        setEditing((current) => current ? { ...current, pickup: event.target.value, pickupAr: event.target.value } : current);
+                      } else if (field === "dropoff") {
+                        setEditing((current) => current ? { ...current, dropoff: event.target.value, dropoffAr: event.target.value } : current);
+                      } else {
+                        updateEditing(field, event.target.value);
+                      }
+                    }}
+                    className="min-h-11 rounded-xl border border-slate-200 px-3 text-sm font-normal text-[#0B1E3D] outline-[#00C2A8]"
+                  />
+                </label>
+              ))}
+              <label className="grid gap-1.5 text-xs font-bold text-slate-600">
+                {lang === "ar" ? "الحالة" : "Status"}
+                <select
+                  value={editing.status}
+                  onChange={(event) =>
+                    updateEditing("status", event.target.value as Trip["status"])
+                  }
+                  className="min-h-11 rounded-xl border border-slate-200 bg-white px-3 text-sm font-normal text-[#0B1E3D] outline-[#00C2A8]"
+                >
+                  {["ongoing", "scheduled", "completed", "delayed", "cancelled"].map((value) => (
+                    <option key={value} value={value}>{t(value)}</option>
+                  ))}
+                </select>
+              </label>
+              <footer className="col-span-full mt-2 flex justify-end gap-2 border-t border-slate-100 pt-4">
+                <Button type="button" variant="outline" onClick={() => setEditing(null)}>
+                  {lang === "ar" ? "إلغاء" : "Cancel"}
+                </Button>
+                <Button type="submit" className="bg-[#087d70] text-white hover:bg-[#06685f]">
+                  {lang === "ar" ? "حفظ التعديلات" : "Save changes"}
+                </Button>
+              </footer>
+            </form>
           </DialogContent>
         )}
       </UiDialog>
