@@ -130,7 +130,7 @@ export async function PATCH(req: NextRequest) {
     // Save profilePic even if phone validation is skipped.
     if (
       typeof profilePic === "string" &&
-      /^\/assets\/uploads\/[A-Za-z0-9/_-]+\.[A-Za-z0-9]+$/.test(profilePic) &&
+      /^\/(?:api\/upload\/[A-Za-z0-9-]+|assets\/uploads\/[A-Za-z0-9/_-]+)\.[A-Za-z0-9]+$/.test(profilePic) &&
       profilePic.length <= 300
     ) {
       userUpdate.profilePic = profilePic;
@@ -238,7 +238,6 @@ export async function PATCH(req: NextRequest) {
       "carLicenseFront",
       "carLicenseBack",
       "criminalRecord",
-      "profilePic",
       "carImage",
     ];
     if (documents && typeof documents === "object") {
@@ -250,19 +249,21 @@ export async function PATCH(req: NextRequest) {
     }
 
     // Check if driver is making verification-related changes
-    const hasVerificationChanges =
-      Object.keys(driverUpdate).length > 0 &&
-      (driverUpdate.carType ||
-        driverUpdate.carBrand ||
-        driverUpdate.carModel ||
-        driverUpdate.modelYear ||
-        driverUpdate.vehicleColor ||
-        driverUpdate.plateChar1 ||
-        driverUpdate.plateChar2 ||
-        driverUpdate.plateChar3 ||
-        driverUpdate.plateDigits ||
-        driverUpdate.licenseExpiry ||
-        Object.keys(driverUpdate).some((k) => k.startsWith("documents.")));
+    const hasVerificationChanges = Boolean(
+      typeof userUpdate.profilePic === "string" ||
+        (Object.keys(driverUpdate).length > 0 &&
+          (driverUpdate.carType ||
+            driverUpdate.carBrand ||
+            driverUpdate.carModel ||
+            driverUpdate.modelYear ||
+            driverUpdate.vehicleColor ||
+            driverUpdate.plateChar1 ||
+            driverUpdate.plateChar2 ||
+            driverUpdate.plateChar3 ||
+            driverUpdate.plateDigits ||
+            driverUpdate.licenseExpiry ||
+            Object.keys(driverUpdate).some((k) => k.startsWith("documents.")))),
+    );
 
     // Get current driver status before update
     const currentDriver = await Driver.findOne({ userId: session.userId })

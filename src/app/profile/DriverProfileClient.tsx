@@ -28,6 +28,7 @@ import {
 interface Props {
   userNumber: number;
   initialName: string;
+  initialProfilePic: string | null;
   email: string;
   initialPhone: string;
   initialPhoneVerified: boolean;
@@ -44,7 +45,6 @@ interface Props {
   plateDigits?: string;
   licenseExpiry?: string;
   carCapacity?: number;
-  documents: Record<string, string | null>;
   verificationStatus: "incomplete" | "pending" | "verified";
   profileSince: string;
   initialSavedAddresses: SavedAddress[];
@@ -129,12 +129,12 @@ function saveButtonStyle(loading: boolean): React.CSSProperties {
 export default function DriverProfileClient({
   userNumber,
   initialName,
+  initialProfilePic,
   email,
   initialPhone,
   initialPhoneVerified,
   initialHasSecurityQuestion,
   gender: initialGender,
-  documents,
   verificationStatus,
   initialSavedAddresses,
   initialRegion,
@@ -280,9 +280,9 @@ export default function DriverProfileClient({
               boxShadow: "0 0 0 1px #e8edf0, 0 8px 20px rgba(11,30,61,0.1)",
             }}
           >
-            {documents.profilePic ? (
+            {initialProfilePic ? (
               <img
-                src={documents.profilePic}
+                src={initialProfilePic}
                 alt="Profile"
                 style={{
                   width: "100%",

@@ -55,5 +55,6 @@ backup
 /docs/*
 
 /scripts/*
+!/scripts/migrate-driver-profile-pics.cjs
 !/scripts/migrate-region-codes.cjs
 !/scripts/backfill-ride-passenger-trip-numbers.cjs

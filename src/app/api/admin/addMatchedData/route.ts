@@ -499,7 +499,7 @@ async function getDriverBundleByUserId(userId: unknown) {
       modelYear?: number;
       vehicleColor?: string;
       carCapacity?: number;
-      documents?: { profilePic?: string; carImage?: string };
+      documents?: { carImage?: string };
       plateChar1?: string;
       plateChar2?: string;
       plateChar3?: string;
@@ -510,7 +510,7 @@ async function getDriverBundleByUserId(userId: unknown) {
     driverSummary: {
       name: user?.name,
       phone: user?.phone,
-      profilePicture: user?.profilePic ?? driver?.documents?.profilePic,
+      profilePicture: user?.profilePic,
       carBrand: driver?.carBrand,
       carModel: driver?.carModel,
       carType: driver?.carType,

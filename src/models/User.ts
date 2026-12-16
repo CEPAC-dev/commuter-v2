@@ -58,7 +58,7 @@ const UserSchema = new Schema(
       type: String,
       default: null,
       maxlength: 300,
-      match: /^\/assets\/uploads\/[A-Za-z0-9/_-]+\.[A-Za-z0-9]+$/,
+      match: /^\/(?:api\/upload\/[A-Za-z0-9-]+|assets\/uploads\/[A-Za-z0-9/_-]+)\.[A-Za-z0-9]+$/,
     },
     // null = never chosen/detected yet; the client detects it from geolocation.
     region: {

@@ -8,7 +8,6 @@ const DriverDocumentsSchema = new Schema(
     carLicenseFront: { type: String, default: null },
     carLicenseBack: { type: String, default: null },
     criminalRecord: { type: String, default: null },
-    profilePic: { type: String, default: null },
     carImage: { type: String, default: null },
   },
   { _id: false },

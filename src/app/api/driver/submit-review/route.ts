@@ -24,7 +24,6 @@ const REQUIRED_DOC_FIELDS = [
   "carLicenseFront",
   "carLicenseBack",
   "criminalRecord",
-  "profilePic",
   "carImage",
 ] as const;
 
@@ -56,10 +55,10 @@ export async function POST() {
 
   await connectDB();
   const driver = await Driver.findOne({ userId: session.userId })
-    .populate("userId", "name")
+    .populate("userId", "name profilePic")
     .lean<{
       _id: string;
-      userId: { _id: string; name: string };
+      userId: { _id: string; name: string; profilePic?: string | null };
       verificationStatus: string;
       documents?: Record<string, string | null>;
       [key: string]: unknown;
@@ -94,6 +93,11 @@ export async function POST() {
       missingKeys.push(field);
       missing.push(FIELD_LABELS[field].en);
       missingAr.push(FIELD_LABELS[field].ar);
+    }
+    if (!driver.userId.profilePic) {
+      missingKeys.push("profilePic");
+      missing.push(FIELD_LABELS.profilePic.en);
+      missingAr.push(FIELD_LABELS.profilePic.ar);
     }
   }
 
