@@ -98,7 +98,7 @@ export async function getDriverSummaryByUserNumber(
       modelYear?: number;
       vehicleColor?: string;
       carCapacity?: number;
-      documents?: { profilePic?: string; carImage?: string };
+      documents?: { carImage?: string };
       plateChar1?: string;
       plateChar2?: string;
       plateChar3?: string;
@@ -115,7 +115,7 @@ export async function getDriverSummaryByUserNumber(
     modelYear: driver?.modelYear ? String(driver.modelYear) : undefined,
     vehicleColor: driver?.vehicleColor,
     carCapacity: driver?.carCapacity,
-    profilePicture: user.profilePic ?? driver?.documents?.profilePic,
+    profilePicture: user.profilePic,
     carImage: driver?.documents?.carImage,
     plateChar1: driver?.plateChar1,
     plateChar2: driver?.plateChar2,
@@ -135,8 +135,8 @@ export async function buildAssignedDriver(
 
   const [user, driver] = await Promise.all([
     User.findById(driverId)
-      .select("name phone")
-      .lean<{ name?: string; phone?: string }>(),
+      .select("name phone profilePic")
+      .lean<{ name?: string; phone?: string; profilePic?: string | null }>(),
     Driver.findOne({ userId: driverId })
       .select(
         "carBrand carModel modelYear vehicleColor plateChar1 plateChar2 plateChar3 plateDigits documents",
@@ -150,7 +150,7 @@ export async function buildAssignedDriver(
         plateChar2?: string;
         plateChar3?: string;
         plateDigits?: string;
-        documents?: { profilePic?: string };
+        documents?: Record<string, unknown>;
       }>(),
   ]);
 
@@ -168,7 +168,7 @@ export async function buildAssignedDriver(
   return {
     name: user.name,
     phone: user.phone,
-    profilePic: driver?.documents?.profilePic,
+    profilePic: user.profilePic ?? undefined,
     carBrand: driver?.carBrand,
     carModel: driver?.carModel,
     modelYear: driver?.modelYear ? String(driver.modelYear) : undefined,

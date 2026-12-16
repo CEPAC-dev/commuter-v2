@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { adminAuth } from "@/lib/middleware/adminAuth";
 import { connectDB } from "@/lib/db/mongoose";
 import { Driver } from "@/models/Driver";
+import { User } from "@/models/User";
 import { isValidObjectId } from "mongoose";
 
 export const dynamic = "force-dynamic";
@@ -27,7 +28,6 @@ const REQUIRED_DOC_FIELDS = [
   "carLicenseFront",
   "carLicenseBack",
   "criminalRecord",
-  "profilePic",
   "carImage",
 ] as const;
 
@@ -142,6 +142,14 @@ export async function PATCH(
         missing.push(FIELD_LABELS[field].en);
         missingAr.push(FIELD_LABELS[field].ar);
       }
+    }
+    const user = await User.findById(driver.userId)
+      .select("profilePic")
+      .lean<{ profilePic?: string | null }>();
+    if (!user?.profilePic) {
+      missingKeys.push("profilePic");
+      missing.push(FIELD_LABELS.profilePic.en);
+      missingAr.push(FIELD_LABELS.profilePic.ar);
     }
 
     if (missing.length) {

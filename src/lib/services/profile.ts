@@ -32,6 +32,7 @@ export interface PassengerProfile extends ProfileUser {
 
 export interface DriverProfile extends ProfileUser {
   role: "driver";
+  profilePic: string | null;
   gender: "male" | "female";
   carType: CarType | "";
   carBrand: string;
@@ -129,9 +130,13 @@ export async function getProfile(
   }>();
   if (!driver) return null;
 
+  const documents = { ...(driver.documents ?? {}) };
+  delete documents.profilePic;
+
   return {
     ...profileUser,
     role: "driver",
+    profilePic: user.profilePic ?? null,
     gender: driver.gender,
     carType: normalizeCarType(driver.carType),
     carBrand: driver.carBrand ?? "",
@@ -145,7 +150,7 @@ export async function getProfile(
     licenseExpiry: driver.licenseExpiry ?? "",
     carCapacity: driver.carCapacity,
     verificationStatus: driver.verificationStatus,
-    documents: driver.documents ?? {},
+    documents,
     profileSince:
       driver.createdAt instanceof Date
         ? driver.createdAt.toISOString()

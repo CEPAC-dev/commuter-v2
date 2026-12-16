@@ -19,6 +19,7 @@ export default async function ProfilePage() {
       <DriverProfileClient
         userNumber={profile.userNumber}
         initialName={profile.name}
+        initialProfilePic={profile.profilePic}
         email={profile.email}
         initialPhone={profile.phone}
         initialPhoneVerified={Boolean(profile.phoneVerifiedAt)}
@@ -35,7 +36,6 @@ export default async function ProfilePage() {
         plateDigits={profile.plateDigits}
         licenseExpiry={profile.licenseExpiry}
         carCapacity={profile.carCapacity}
-        documents={profile.documents}
         verificationStatus={profile.verificationStatus}
         profileSince={profile.profileSince}
         initialSavedAddresses={profile.savedAddresses}
