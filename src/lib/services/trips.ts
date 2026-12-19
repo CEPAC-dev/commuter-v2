@@ -76,12 +76,11 @@ export async function getDriverSummaryByUserNumber(
   if (!Number.isFinite(normalizedUserNumber)) return null;
 
   const user = await User.findOne({ userNumber: normalizedUserNumber })
-    .select("_id name phone profilePic")
+    .select("_id name phone")
     .lean<{
       _id?: unknown;
       name?: string;
       phone?: string;
-      profilePic?: string;
     }>();
 
   if (!user?._id) return null;
@@ -98,7 +97,7 @@ export async function getDriverSummaryByUserNumber(
       modelYear?: number;
       vehicleColor?: string;
       carCapacity?: number;
-      documents?: { carImage?: string };
+      documents?: { profilePic?: string; carImage?: string };
       plateChar1?: string;
       plateChar2?: string;
       plateChar3?: string;
@@ -115,7 +114,7 @@ export async function getDriverSummaryByUserNumber(
     modelYear: driver?.modelYear ? String(driver.modelYear) : undefined,
     vehicleColor: driver?.vehicleColor,
     carCapacity: driver?.carCapacity,
-    profilePicture: user.profilePic,
+    profilePicture: driver?.documents?.profilePic,
     carImage: driver?.documents?.carImage,
     plateChar1: driver?.plateChar1,
     plateChar2: driver?.plateChar2,
@@ -135,8 +134,8 @@ export async function buildAssignedDriver(
 
   const [user, driver] = await Promise.all([
     User.findById(driverId)
-      .select("name phone profilePic")
-      .lean<{ name?: string; phone?: string; profilePic?: string | null }>(),
+      .select("name phone")
+      .lean<{ name?: string; phone?: string }>(),
     Driver.findOne({ userId: driverId })
       .select(
         "carBrand carModel modelYear vehicleColor plateChar1 plateChar2 plateChar3 plateDigits documents",
@@ -150,7 +149,7 @@ export async function buildAssignedDriver(
         plateChar2?: string;
         plateChar3?: string;
         plateDigits?: string;
-        documents?: Record<string, unknown>;
+        documents?: { profilePic?: string };
       }>(),
   ]);
 
@@ -168,7 +167,7 @@ export async function buildAssignedDriver(
   return {
     name: user.name,
     phone: user.phone,
-    profilePic: user.profilePic ?? undefined,
+    profilePic: driver?.documents?.profilePic,
     carBrand: driver?.carBrand,
     carModel: driver?.carModel,
     modelYear: driver?.modelYear ? String(driver.modelYear) : undefined,

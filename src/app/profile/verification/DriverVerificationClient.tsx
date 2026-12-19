@@ -64,7 +64,6 @@ interface Props {
   licenseExpiry?: string;
   carCapacity?: number;
   documents: Record<string, string | null>;
-  initialProfilePic: string | null;
   verificationStatus: "incomplete" | "pending" | "verified";
   profileSince: string;
 }
@@ -247,7 +246,6 @@ export default function DriverVerificationClient({
   plateDigits: initialPlateDigits = "",
   licenseExpiry: initialLicenseExpiry = "",
   carCapacity,
-  initialProfilePic,
   documents: initialDocuments,
   verificationStatus: initialVerificationStatus,
   profileSince,
@@ -295,10 +293,7 @@ export default function DriverVerificationClient({
   const capacity = carType ? CAR_TYPE_LIST.find((c) => c.key === carType)?.capacity : carCapacity;
 
   // Documents - local state only (saved on submit)
-  const [documents, setDocuments] = useState<Record<string, string | null>>({
-    ...initialDocuments,
-    profilePic: initialProfilePic,
-  });
+  const [documents, setDocuments] = useState(initialDocuments);
   const [uploading, setUploading] = useState<Record<string, boolean>>({});
   const [uploadedPaths, setUploadedPaths] = useState<Record<string, string>>({});
   const [fileSizes, setFileSizes] = useState<Record<string, number>>({});
@@ -530,10 +525,7 @@ export default function DriverVerificationClient({
       return newSizes;
     });
     // Revert to original document
-    setDocuments((d) => ({
-      ...d,
-      [key]: key === "profilePic" ? initialProfilePic : initialDocuments[key],
-    }));
+    setDocuments((d) => ({ ...d, [key]: initialDocuments[key] }));
     // Check if there are still unsaved changes
     setHasUnsavedChanges(() => {
       const remainingChanges = Object.keys(uploadedPaths).filter(k => k !== key);
@@ -564,15 +556,13 @@ export default function DriverVerificationClient({
     try {
       // First save any uploaded documents
       if (Object.keys(uploadedPaths).length > 0) {
-        const { profilePic, ...documentUploads } = uploadedPaths;
         const saveRes = await fetch("/api/auth/me", {
           method: "PATCH",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
             name: name.trim(),
             phone: phone.trim(),
-            ...(profilePic ? { profilePic } : {}),
-            documents: documentUploads,
+            documents: uploadedPaths,
           }),
         });
         const saveData = await saveRes.json();

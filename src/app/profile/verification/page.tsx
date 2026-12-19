@@ -29,7 +29,6 @@ export default async function DriverVerificationPage() {
       plateDigits={profile.plateDigits}
       licenseExpiry={profile.licenseExpiry}
       carCapacity={profile.carCapacity}
-      initialProfilePic={profile.profilePic}
       documents={profile.documents}
       verificationStatus={profile.verificationStatus}
       profileSince={profile.profileSince}

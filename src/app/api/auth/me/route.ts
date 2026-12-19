@@ -238,6 +238,7 @@ export async function PATCH(req: NextRequest) {
       "carLicenseFront",
       "carLicenseBack",
       "criminalRecord",
+      "profilePic",
       "carImage",
     ];
     if (documents && typeof documents === "object") {
@@ -250,19 +251,18 @@ export async function PATCH(req: NextRequest) {
 
     // Check if driver is making verification-related changes
     const hasVerificationChanges = Boolean(
-      typeof userUpdate.profilePic === "string" ||
-        (Object.keys(driverUpdate).length > 0 &&
-          (driverUpdate.carType ||
-            driverUpdate.carBrand ||
-            driverUpdate.carModel ||
-            driverUpdate.modelYear ||
-            driverUpdate.vehicleColor ||
-            driverUpdate.plateChar1 ||
-            driverUpdate.plateChar2 ||
-            driverUpdate.plateChar3 ||
-            driverUpdate.plateDigits ||
-            driverUpdate.licenseExpiry ||
-            Object.keys(driverUpdate).some((k) => k.startsWith("documents.")))),
+      Object.keys(driverUpdate).length > 0 &&
+        (driverUpdate.carType ||
+          driverUpdate.carBrand ||
+          driverUpdate.carModel ||
+          driverUpdate.modelYear ||
+          driverUpdate.vehicleColor ||
+          driverUpdate.plateChar1 ||
+          driverUpdate.plateChar2 ||
+          driverUpdate.plateChar3 ||
+          driverUpdate.plateDigits ||
+          driverUpdate.licenseExpiry ||
+          Object.keys(driverUpdate).some((k) => k.startsWith("documents."))),
     );
 
     // Get current driver status before update
@@ -280,11 +280,13 @@ export async function PATCH(req: NextRequest) {
       driverUpdate.verificationStatus = "pending";
     }
 
-    const driver = await Driver.findOneAndUpdate(
-      { userId: session.userId },
-      driverUpdate,
-      { returnDocument: "after" },
-    ).lean();
+    const driver = Object.keys(driverUpdate).length
+      ? await Driver.findOneAndUpdate(
+          { userId: session.userId },
+          driverUpdate,
+          { returnDocument: "after" },
+        ).lean()
+      : await Driver.findOne({ userId: session.userId }).lean();
 
     // Notify admins if verification status was reset to pending
     if (

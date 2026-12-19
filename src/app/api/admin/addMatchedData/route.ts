@@ -486,8 +486,8 @@ function splitCommaRefs(raw: string): number[] {
 async function getDriverBundleByUserId(userId: unknown) {
   if (!userId) return { driverSummary: null, driverDoc: null };
   const user = await User.findOne({ _id: userId })
-    .select("name phone profilePic")
-    .lean<{ name?: string; phone?: string; profilePic?: string }>();
+    .select("name phone")
+    .lean<{ name?: string; phone?: string }>();
   const driver = await Driver.findOne({ userId })
     .select(
       "carBrand carModel carType modelYear vehicleColor carCapacity documents plateChar1 plateChar2 plateChar3 plateDigits",
@@ -499,7 +499,7 @@ async function getDriverBundleByUserId(userId: unknown) {
       modelYear?: number;
       vehicleColor?: string;
       carCapacity?: number;
-      documents?: { carImage?: string };
+      documents?: { profilePic?: string; carImage?: string };
       plateChar1?: string;
       plateChar2?: string;
       plateChar3?: string;
@@ -510,7 +510,7 @@ async function getDriverBundleByUserId(userId: unknown) {
     driverSummary: {
       name: user?.name,
       phone: user?.phone,
-      profilePicture: user?.profilePic,
+      profilePicture: driver?.documents?.profilePic,
       carBrand: driver?.carBrand,
       carModel: driver?.carModel,
       carType: driver?.carType,

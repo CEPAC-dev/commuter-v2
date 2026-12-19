@@ -1,8 +1,10 @@
 "use client";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import Link from "next/link";
+import { useRouter } from "next/navigation";
 import {
   User,
+  Camera,
   Loader2,
   Check,
   ArrowRight,
@@ -141,9 +143,14 @@ export default function DriverProfileClient({
   initialCityCode,
 }: Props) {
   const { dir, t } = useClientLocale();
+  const router = useRouter();
   const selectStyle = getSelectStyle(dir);
   // Personal info
   const [name, setName] = useState(initialName);
+  const [profilePic, setProfilePic] = useState(initialProfilePic);
+  const [uploadingProfilePic, setUploadingProfilePic] = useState(false);
+  const [profilePicError, setProfilePicError] = useState("");
+  const profilePicInputRef = useRef<HTMLInputElement | null>(null);
   const [phone, setPhone] = useState(initialPhone);
   const [gender, setGender] = useState(initialGender);
   const [region, setRegion] = useState(initialRegion ?? DEFAULT_REGION);
@@ -156,6 +163,51 @@ export default function DriverProfileClient({
     ok: boolean;
     text: string;
   } | null>(null);
+
+  async function handleProfilePicChange(
+    event: React.ChangeEvent<HTMLInputElement>,
+  ) {
+    const file = event.target.files?.[0];
+    if (!file) return;
+
+    setUploadingProfilePic(true);
+    setProfilePicError("");
+    try {
+      const formData = new FormData();
+      formData.append("file", file);
+      const uploadResponse = await fetch("/api/upload", {
+        method: "POST",
+        body: formData,
+      });
+      const uploadData = await uploadResponse.json();
+      if (!uploadResponse.ok) {
+        setProfilePicError(uploadData.error ?? t("profile.upload_failed"));
+        return;
+      }
+
+      const saveResponse = await fetch("/api/auth/me", {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          name: name.trim(),
+          profilePic: uploadData.path,
+        }),
+      });
+      const saveData = await saveResponse.json();
+      if (!saveResponse.ok) {
+        setProfilePicError(saveData.error ?? t("profile.save_failed"));
+        return;
+      }
+
+      setProfilePic(uploadData.path);
+      router.refresh();
+    } catch {
+      setProfilePicError(t("profile.network_error"));
+    } finally {
+      setUploadingProfilePic(false);
+      if (profilePicInputRef.current) profilePicInputRef.current.value = "";
+    }
+  }
 
   useEffect(() => {
     let cancelled = false;
@@ -265,8 +317,20 @@ export default function DriverProfileClient({
             marginBottom: 28,
           }}
         >
-          <div
+          <input
+            ref={profilePicInputRef}
+            type="file"
+            accept="image/jpeg,image/png,image/webp"
+            hidden
+            onChange={handleProfilePicChange}
+          />
+          <button
+            type="button"
+            onClick={() => profilePicInputRef.current?.click()}
+            disabled={uploadingProfilePic}
+            aria-label={t("profile.change_picture")}
             style={{
+              position: "relative",
               width: 104,
               height: 104,
               borderRadius: "50%",
@@ -278,11 +342,13 @@ export default function DriverProfileClient({
               overflow: "hidden",
               border: "3px solid #ffffff",
               boxShadow: "0 0 0 1px #e8edf0, 0 8px 20px rgba(11,30,61,0.1)",
+              padding: 0,
+              cursor: uploadingProfilePic ? "default" : "pointer",
             }}
           >
-            {initialProfilePic ? (
+            {profilePic ? (
               <img
-                src={initialProfilePic}
+                src={profilePic}
                 alt="Profile"
                 style={{
                   width: "100%",
@@ -293,7 +359,27 @@ export default function DriverProfileClient({
             ) : (
               <User size={48} color="#fff" aria-hidden="true" />
             )}
-          </div>
+            <span
+              style={{
+                position: "absolute",
+                insetInlineEnd: 0,
+                bottom: 0,
+                width: 32,
+                height: 32,
+                borderRadius: "50%",
+                background: "#0B1E3D",
+                color: "#fff",
+                display: "grid",
+                placeItems: "center",
+              }}
+            >
+              {uploadingProfilePic ? (
+                <Loader2 size={16} className="spin" aria-hidden="true" />
+              ) : (
+                <Camera size={16} aria-hidden="true" />
+              )}
+            </span>
+          </button>
           <div style={{ minWidth: 0 }}>
             <div
               style={{
@@ -335,6 +421,14 @@ export default function DriverProfileClient({
               #{userNumber}
               {email ? ` · ${email}` : ""}
             </p>
+            {profilePicError && (
+              <p
+                role="alert"
+                style={{ margin: "6px 0 0", color: "#e74c3c", fontSize: 12 }}
+              >
+                {profilePicError}
+              </p>
+            )}
           </div>
         </div>
 
