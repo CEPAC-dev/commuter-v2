@@ -10,7 +10,6 @@ const state = {
   findCalls: 0,
   writes: [],
   driver: null,
-  user: { profilePic: "/api/upload/profile.jpg" },
 };
 globalThis[Symbol.for(stateKey)] = state;
 
@@ -43,18 +42,6 @@ const mockedModules = new Map([
         state.writes.push(update);
         state.driver = { ...state.driver, ...update };
         return state.driver;
-      },
-    };`,
-  ],
-  [
-    "@/models/User",
-    `const state = globalThis[Symbol.for(${JSON.stringify(stateKey)})];
-    export const User = {
-      findById() {
-        return {
-          select() { return this; },
-          async lean() { return state.user; },
-        };
       },
     };`,
   ],
@@ -97,6 +84,7 @@ const documentFields = [
   "carLicenseFront",
   "carLicenseBack",
   "criminalRecord",
+  "profilePic",
   "carImage",
 ];
 
@@ -117,7 +105,6 @@ function resetState() {
   state.findCalls = 0;
   state.writes = [];
   state.driver = completeDriver();
-  state.user = { profilePic: "/api/upload/profile.jpg" };
 }
 
 beforeEach(resetState);
@@ -184,8 +171,8 @@ test("verification succeeds for a complete profile", async () => {
   assert.deepEqual(state.writes, [{ verificationStatus: "verified" }]);
 });
 
-test("verification requires the canonical user profile picture", async () => {
-  state.user = { profilePic: null };
+test("verification requires the driver profile-picture document", async () => {
+  state.driver.documents.profilePic = null;
 
   const response = await patchStatus("verified");
   const body = await response.json();

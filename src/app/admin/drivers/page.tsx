@@ -43,7 +43,7 @@ export default async function AdminDriversPage({
   const [driverProfiles, users] = await Promise.all([
     Driver.find({}).sort({ createdAt: -1 }).lean(),
     User.find({ role: "driver" })
-      .select("_id name email phone userNumber profilePic createdAt")
+      .select("_id name email phone userNumber createdAt")
       .lean(),
   ]);
 
@@ -59,10 +59,9 @@ export default async function AdminDriversPage({
     > | undefined;
 
     // Count missing documents
-    const docs: Record<string, string | null | undefined> = {
-      ...((plainDriver.documents as Record<string, string | null> | undefined) ?? {}),
-      profilePic: user?.profilePic as string | null | undefined,
-    };
+    const docs = plainDriver.documents as
+      | Record<string, string | null>
+      | undefined;
     const requiredDocs = [
       "nationalIdFront",
       "nationalIdBack",
@@ -70,6 +69,7 @@ export default async function AdminDriversPage({
       "carLicenseFront",
       "carLicenseBack",
       "criminalRecord",
+      "profilePic",
       "carImage",
     ];
     const missingDocs = requiredDocs.filter((doc) => !docs?.[doc]);

@@ -130,9 +130,6 @@ export async function getProfile(
   }>();
   if (!driver) return null;
 
-  const documents = { ...(driver.documents ?? {}) };
-  delete documents.profilePic;
-
   return {
     ...profileUser,
     role: "driver",
@@ -150,7 +147,7 @@ export async function getProfile(
     licenseExpiry: driver.licenseExpiry ?? "",
     carCapacity: driver.carCapacity,
     verificationStatus: driver.verificationStatus,
-    documents,
+    documents: driver.documents ?? {},
     profileSince:
       driver.createdAt instanceof Date
         ? driver.createdAt.toISOString()
