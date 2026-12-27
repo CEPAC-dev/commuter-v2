@@ -50,9 +50,10 @@ commuter.postman_collection.json
 commuter.postman_collection.json
 
 # Backup files
-backup
+/backup
 
 /docs/*
+/Ai Patch
 
 /scripts/*
 !/scripts/migrate-driver-profile-pics.cjs

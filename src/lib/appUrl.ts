@@ -3,7 +3,13 @@ export function parseAppUrls(value: string | undefined): string[] {
 
   const urls = value
     .split(/[,;\s]+/)
-    .map((item) => item.trim())
+    .map((item) =>
+      item
+        .trim()
+        .replace(/^APP_URL\s*=\s*/i, "")
+        .replace(/^["']+|["']+$/g, "")
+        .trim(),
+    )
     .filter(Boolean);
 
   return [...new Set(urls)].slice(0, 2);
