@@ -1,6 +1,7 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { CheckCircle2, Download, FileCheck2, RefreshCw } from "lucide-react";
 import toast, { Toaster } from "react-hot-toast";
 import {
   AdminButton,
@@ -11,199 +12,316 @@ import {
   AdminStatusBadge,
 } from "@/components/admin/layout";
 
-type Run = {
-  id: string;
-  kind: "backup" | "restore-check";
-  status: "queued" | "running" | "ok" | "failed";
-  archiveName: string | null;
-  sizeBytes: number | null;
-  sameVolume: boolean | null;
-  collectionCount: number | null;
-  documentCount: number | null;
-  error: string | null;
-  logTail: string | null;
-  createdAt: string;
-  finishedAt: string | null;
-};
-type Archive = { name: string; sizeBytes: number; modifiedAt: string; checksum: boolean };
-type Data = {
-  runner: { online: boolean; lastSeenAt: string | null; host: string | null };
-  health: {
-    lastBackupAt: string | null;
-    lastBackupArchive: string | null;
-    lastRestoreCheckAt: string | null;
-    backupStale: boolean;
-    restoreUnverified: boolean;
-  };
-  inventory: { primary?: Archive[]; secondary?: Archive[] } | null;
-  runs: Run[];
+type CollectionSummary = {
+  name: string;
+  count: number;
+  indexCount: number;
+  isGridFsChunks: boolean;
 };
 
-const mb = (n: number | null) => (n == null ? "-" : `${(n / 1048576).toFixed(1)} MB`);
-const when = (s: string | null) => (s ? new Date(s).toLocaleString() : "never");
+type Overview = {
+  database: string;
+  checkedAt: string;
+  totalCollections: number;
+  totalDocuments: number;
+  migrationDocuments: number;
+  collections: CollectionSummary[];
+};
+
+type VerifyResult = {
+  fileName: string;
+  ok: boolean;
+  database?: string;
+  scope?: string;
+  totalCollections?: number;
+  totalDocuments?: number;
+  finishedAt?: string;
+  message: string;
+};
 
 export default function BackupsClient() {
-  const [data, setData] = useState<Data | null>(null);
+  const [data, setData] = useState<Overview | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [busy, setBusy] = useState(false);
+  const [loading, setLoading] = useState(false);
+  const [downloading, setDownloading] = useState<string | null>(null);
+  const [verifying, setVerifying] = useState(false);
+  const [verifyResult, setVerifyResult] = useState<VerifyResult | null>(null);
+  const [filter, setFilter] = useState("");
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   const load = useCallback(async () => {
+    setLoading(true);
     try {
       const res = await fetch("/api/admin/backups", { cache: "no-store" });
-      if (!res.ok) throw new Error((await res.json()).error ?? "Failed to load");
-      setData(await res.json());
+      const body = await res.json();
+      if (!res.ok) throw new Error(body.error ?? "Failed to load database summary");
+      setData(body);
       setError(null);
     } catch (e) {
-      setError(e instanceof Error ? e.message : "Failed to load");
+      setError(e instanceof Error ? e.message : "Failed to load database summary");
+    } finally {
+      setLoading(false);
     }
   }, []);
 
   useEffect(() => {
     load();
-    const t = setInterval(load, 10_000);
-    return () => clearInterval(t);
   }, [load]);
 
-  async function queue(kind: "backup" | "restore-check", archiveName?: string) {
-    setBusy(true);
+  function triggerExport(url: string, label: string) {
+    setDownloading(label);
+    const a = document.createElement("a");
+    a.href = url;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    toast.success(`Started download (${label}) — check your browser downloads.`);
+    setTimeout(() => setDownloading(null), 2500);
+  }
+
+  async function verifyLocalArchive(file: File) {
+    setVerifying(true);
+    setVerifyResult(null);
     try {
-      const res = await fetch("/api/admin/backups", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ kind, archiveName }),
+      const stream = file.name.endsWith(".gz")
+        ? file.stream().pipeThrough(new DecompressionStream("gzip"))
+        : file.stream();
+
+      const reader = stream.pipeThrough(new TextDecoderStream()).getReader();
+      let buffer = "";
+      let docLines = 0;
+      let colLines = 0;
+      let footer: Record<string, unknown> | null = null;
+
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buffer += value;
+        const lines = buffer.split("\n");
+        buffer = lines.pop() ?? "";
+        for (const line of lines) {
+          if (!line.trim()) continue;
+          if (line.startsWith('{"type":"doc"')) {
+            docLines += 1;
+          } else {
+            const parsed = JSON.parse(line) as Record<string, unknown>;
+            if (parsed.type === "collection") colLines += 1;
+            if (parsed.type === "footer") footer = parsed;
+          }
+        }
+      }
+      if (buffer.trim()) {
+        const parsed = JSON.parse(buffer) as Record<string, unknown>;
+        if (parsed.type === "footer") footer = parsed;
+      }
+
+      const ok =
+        !!footer &&
+        footer.complete === true &&
+        footer.totalDocuments === docLines &&
+        footer.totalCollections === colLines;
+
+      setVerifyResult({
+        fileName: file.name,
+        ok,
+        database: typeof footer?.database === "string" ? footer.database : undefined,
+        scope: typeof footer?.scope === "string" ? footer.scope : undefined,
+        totalCollections: colLines,
+        totalDocuments: docLines,
+        finishedAt: typeof footer?.finishedAt === "string" ? footer.finishedAt : undefined,
+        message: ok
+          ? `Verified intact: ${colLines} collections, ${docLines.toLocaleString()} documents.`
+          : "Incomplete or corrupted archive (missing or mismatched footer).",
       });
-      const j = await res.json();
-      if (!res.ok) throw new Error(j.error ?? "Request failed");
-      toast.success(
-        kind === "backup"
-          ? "Backup queued. The runner on your PC will start it shortly."
-          : "Restore-check queued. A terminal window will open on your PC asking for the key passphrase.",
-      );
-      await load();
     } catch (e) {
-      toast.error(e instanceof Error ? e.message : "Request failed");
+      setVerifyResult({
+        fileName: file.name,
+        ok: false,
+        message: e instanceof Error ? e.message : "Could not read archive",
+      });
     } finally {
-      setBusy(false);
+      setVerifying(false);
     }
   }
 
   if (error && !data) return <AdminErrorState title={error} />;
   if (!data) return <AdminLoadingState />;
 
-  const { runner, health, inventory, runs } = data;
-  const active = runs.some((r) => r.status === "queued" || r.status === "running");
-  const primary = inventory?.primary ?? [];
-  const secondary = inventory?.secondary ?? [];
-  const secondaryNames = new Set(secondary.map((a) => a.name));
+  const visibleCollections = data.collections
+    .filter((c) => !filter.trim() || c.name.toLowerCase().includes(filter.trim().toLowerCase()))
+    .sort((a, b) => b.count - a.count || a.name.localeCompare(b.name));
 
   return (
     <div style={{ display: "grid", gap: 16 }}>
       <Toaster position="top-right" />
 
-      <AdminCard title="Health">
-        <div style={{ display: "flex", flexWrap: "wrap", gap: 12, alignItems: "center" }}>
+      <AdminCard
+        title={`Database: ${data.database}`}
+        description="Exports use canonical MongoDB Extended JSON (.ejson.ndjson.gz) so ObjectIds, Dates, Decimals, Binaries, and indexes are preserved 100% for safekeeping and Prisma/PostgreSQL migration."
+        actions={
+          <AdminButton size="sm" disabled={loading} onClick={load}>
+            <RefreshCw size={14} style={{ marginRight: 6 }} />
+            Refresh counts
+          </AdminButton>
+        }
+      >
+        <div style={{ display: "flex", flexWrap: "wrap", gap: 10, alignItems: "center" }}>
           <AdminStatusBadge
-            status={runner.online ? "online" : "offline"}
-            label={runner.online ? `Runner online (${runner.host ?? "PC"})` : "Runner offline"}
-            tone={runner.online ? "success" : "danger"}
+            status="collections"
+            label={`${data.totalCollections} collections`}
+            tone="info"
           />
           <AdminStatusBadge
-            status="backup"
-            label={`Last backup: ${when(health.lastBackupAt)}`}
-            tone={health.backupStale ? "danger" : "success"}
+            status="documents"
+            label={`${data.totalDocuments.toLocaleString()} total documents`}
+            tone="success"
           />
           <AdminStatusBadge
-            status="restore"
-            label={health.restoreUnverified ? "Latest backup not restore-checked" : "Latest backup restore-checked"}
-            tone={health.restoreUnverified ? "warning" : "success"}
+            status="migration"
+            label={`${data.migrationDocuments.toLocaleString()} relational/app docs (excl. GridFS chunks)`}
+            tone="muted"
           />
         </div>
-        <p style={{ marginTop: 12, fontSize: 13, opacity: 0.75 }}>
-          Copies share one drive (D:). They protect against deletion and corruption, not drive
-          failure. Atlas Cloud Backup/PITR remains the primary recovery path.
-        </p>
-        <div style={{ display: "flex", gap: 8, marginTop: 12 }}>
+
+        <div style={{ display: "flex", flexWrap: "wrap", gap: 10, marginTop: 16 }}>
           <AdminButton
             variant="primary"
-            disabled={busy || active || !runner.online}
-            onClick={() => queue("backup")}
+            disabled={!!downloading}
+            onClick={() =>
+              triggerExport("/api/admin/backups/export?scope=migration", "migration")
+            }
           >
-            Run backup now
+            <Download size={15} style={{ marginRight: 6 }} />
+            {downloading === "migration"
+              ? "Downloading migration snapshot..."
+              : "Download Migration Snapshot (App Data, fast)"}
           </AdminButton>
+
           <AdminButton
-            disabled={busy || active || !runner.online || !health.lastBackupArchive}
-            onClick={() => health.lastBackupArchive && queue("restore-check", health.lastBackupArchive)}
+            variant="secondary"
+            disabled={!!downloading}
+            onClick={() => triggerExport("/api/admin/backups/export?scope=all", "all")}
           >
-            Restore-check latest
+            <Download size={15} style={{ marginRight: 6 }} />
+            {downloading === "all"
+              ? "Streaming full backup..."
+              : "Download Full Backup (incl. GridFS uploads.chunks)"}
+          </AdminButton>
+
+          <input
+            ref={fileInputRef}
+            type="file"
+            accept=".gz,.ndjson"
+            style={{ display: "none" }}
+            onChange={(e) => {
+              const f = e.target.files?.[0];
+              if (f) verifyLocalArchive(f);
+              e.currentTarget.value = "";
+            }}
+          />
+          <AdminButton
+            variant="secondary"
+            disabled={verifying}
+            onClick={() => fileInputRef.current?.click()}
+          >
+            <FileCheck2 size={15} style={{ marginRight: 6 }} />
+            {verifying ? "Verifying locally..." : "Verify downloaded file"}
           </AdminButton>
         </div>
+
+        {verifyResult ? (
+          <div
+            style={{
+              marginTop: 14,
+              padding: "10px 14px",
+              borderRadius: 10,
+              fontSize: 13,
+              background: verifyResult.ok ? "rgba(0, 194, 168, 0.1)" : "rgba(220, 38, 38, 0.08)",
+              border: `1px solid ${verifyResult.ok ? "rgba(0, 194, 168, 0.35)" : "rgba(220, 38, 38, 0.3)"}`,
+              display: "flex",
+              alignItems: "center",
+              gap: 8,
+            }}
+          >
+            {verifyResult.ok ? <CheckCircle2 size={16} color="#00C2A8" /> : null}
+            <div>
+              <strong>{verifyResult.fileName}:</strong> {verifyResult.message}
+            </div>
+          </div>
+        ) : null}
       </AdminCard>
 
-      <AdminCard title="Archives on disk" description="Names, sizes and dates only. Contents never leave your PC.">
-        {primary.length === 0 ? (
-          <AdminEmptyState title="No archives reported yet" description="Start the runner on your PC." />
+      <AdminCard
+        title="Collections"
+        description="Sorted by document count. Export individual collections anytime."
+        actions={
+          <input
+            type="search"
+            value={filter}
+            onChange={(e) => setFilter(e.target.value)}
+            placeholder="Filter collections..."
+            style={{
+              padding: "6px 10px",
+              fontSize: 13,
+              borderRadius: 8,
+              border: "1px solid rgba(11, 30, 61, 0.18)",
+              minWidth: 200,
+            }}
+          />
+        }
+      >
+        {visibleCollections.length === 0 ? (
+          <AdminEmptyState title="No matching collections" />
         ) : (
-          <table style={{ width: "100%", fontSize: 13, borderCollapse: "collapse" }}>
-            <thead>
-              <tr style={{ textAlign: "left" }}>
-                <th>Archive</th><th>Size</th><th>Created</th><th>Checksum</th><th>Second copy</th><th />
-              </tr>
-            </thead>
-            <tbody>
-              {primary.map((a) => (
-                <tr key={a.name}>
-                  <td>{a.name}</td>
-                  <td>{mb(a.sizeBytes)}</td>
-                  <td>{when(a.modifiedAt)}</td>
-                  <td>{a.checksum ? "yes" : "missing"}</td>
-                  <td>{secondaryNames.has(a.name) ? "yes" : "missing"}</td>
-                  <td>
-                    <AdminButton
-                      size="sm"
-                      disabled={busy || active || !runner.online}
-                      onClick={() => queue("restore-check", a.name)}
-                    >
-                      Restore-check
-                    </AdminButton>
-                  </td>
+          <div style={{ overflowX: "auto" }}>
+            <table style={{ width: "100%", fontSize: 13, borderCollapse: "collapse" }}>
+              <thead>
+                <tr
+                  style={{
+                    textAlign: "left",
+                    borderBottom: "1px solid rgba(11, 30, 61, 0.1)",
+                  }}
+                >
+                  <th style={{ padding: "8px 6px" }}>Collection</th>
+                  <th style={{ padding: "8px 6px" }}>Documents</th>
+                  <th style={{ padding: "8px 6px" }}>Indexes</th>
+                  <th style={{ padding: "8px 6px", textAlign: "right" }}>Action</th>
                 </tr>
-              ))}
-            </tbody>
-          </table>
-        )}
-      </AdminCard>
-
-      <AdminCard title="Recent runs">
-        {runs.length === 0 ? (
-          <AdminEmptyState title="No runs yet" description="Run a backup to get started." />
-        ) : (
-          <table style={{ width: "100%", fontSize: 13, borderCollapse: "collapse" }}>
-            <thead>
-              <tr style={{ textAlign: "left" }}>
-                <th>When</th><th>Type</th><th>Status</th><th>Archive</th><th>Collections</th><th>Documents</th><th>Detail</th>
-              </tr>
-            </thead>
-            <tbody>
-              {runs.map((r) => (
-                <tr key={r.id}>
-                  <td>{when(r.createdAt)}</td>
-                  <td>{r.kind}</td>
-                  <td>
-                    <AdminStatusBadge
-                      status={r.status}
-                      tone={
-                        r.status === "ok" ? "success" : r.status === "failed" ? "danger" : "info"
-                      }
-                    />
-                  </td>
-                  <td>{r.archiveName ?? "-"}</td>
-                  <td>{r.collectionCount ?? "-"}</td>
-                  <td>{r.documentCount ?? "-"}</td>
-                  <td title={r.logTail ?? ""}>{r.error ?? (r.kind === "backup" ? mb(r.sizeBytes) : "")}</td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
+              </thead>
+              <tbody>
+                {visibleCollections.map((c) => (
+                  <tr
+                    key={c.name}
+                    style={{ borderBottom: "1px solid rgba(11, 30, 61, 0.06)" }}
+                  >
+                    <td style={{ padding: "8px 6px", fontWeight: 600 }}>
+                      {c.name}{" "}
+                      {c.isGridFsChunks ? (
+                        <AdminStatusBadge status="binary" label="GridFS binary" tone="warning" />
+                      ) : null}
+                    </td>
+                    <td style={{ padding: "8px 6px" }}>{c.count.toLocaleString()}</td>
+                    <td style={{ padding: "8px 6px" }}>{c.indexCount}</td>
+                    <td style={{ padding: "8px 6px", textAlign: "right" }}>
+                      <AdminButton
+                        size="sm"
+                        disabled={!!downloading}
+                        onClick={() =>
+                          triggerExport(
+                            `/api/admin/backups/export?scope=collection&collection=${encodeURIComponent(c.name)}`,
+                            c.name,
+                          )
+                        }
+                      >
+                        <Download size={13} style={{ marginRight: 5 }} />
+                        {downloading === c.name ? "Exporting..." : "Export"}
+                      </AdminButton>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
         )}
       </AdminCard>
     </div>
