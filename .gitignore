@@ -53,6 +53,7 @@ commuter.postman_collection.json
 backup
 
 /docs/*
+/Ai Patch
 
 /scripts/*
 !/scripts/migrate-driver-profile-pics.cjs
