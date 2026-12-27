@@ -90,3 +90,29 @@ test('rejects a non-localhost request with no Origin header', () => {
     assert.ok(response);
     assert.equal(response.status, 403);
 });
+
+test('allows login origins for both configured production domains', () => {
+    process.env.APP_URL = 'https://commuter-ae.com,https://www.commuter-ae.com';
+
+    for (const origin of ['https://commuter-ae.com', 'https://www.commuter-ae.com']) {
+        const req = makeRequest(`${origin}/api/auth/login`, {
+            origin,
+            contentType: 'application/json',
+        });
+
+        assert.equal(validateMutationRequest(req), null);
+    }
+});
+
+test('parses APP_URL values copied with env assignment and quotes', () => {
+    process.env.APP_URL = '"APP_URL=https://commuter-ae.com,https://www.commuter-ae.com"';
+
+    for (const origin of ['https://commuter-ae.com', 'https://www.commuter-ae.com']) {
+        const req = makeRequest(`${origin}/api/auth/login`, {
+            origin,
+            contentType: 'application/json',
+        });
+
+        assert.equal(validateMutationRequest(req), null);
+    }
+});
