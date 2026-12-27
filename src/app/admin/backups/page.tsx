@@ -13,8 +13,8 @@ export default async function AdminBackupsPage() {
   return (
     <AdminPageContainer maxWidth={1180}>
       <AdminPageHeader
-        title="Database backups"
-        description="Monitor encrypted production backups, run one on demand, and verify restores."
+        title="Database backups & migration export"
+        description="Download lossless MongoDB snapshots directly in your browser for safekeeping and PostgreSQL/Prisma migration."
         icon={DatabaseBackup}
       />
       <BackupsClient />
