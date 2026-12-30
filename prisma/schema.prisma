@@ -361,6 +361,7 @@ model Organization {
   wallet             OrganizationWallet?
   walletTransactions OrganizationWalletTransaction[]
   purchaseOrders     PurchaseOrder[]
+  serviceContracts   ServiceContract[]
   requests           Request[]
   trips              Trip[]
 
@@ -514,6 +515,7 @@ model FleetProvider {
   drivers            ProviderDriver[]
   shifts             ProviderShift[]
   contracts          ProviderContract[]
+  serviceContracts   ServiceContract[]
   wallet             ProviderWallet?
   walletTransactions ProviderWalletTransaction[]
   payoutRequests     ProviderPayoutRequest[]
@@ -631,6 +633,40 @@ model ProviderContract {
   @@unique([providerId, contractNumber])
   @@index([providerId, status])
   @@map("provider_contracts")
+}
+
+model ServiceContract {
+  id                    String                 @id @default(uuid())
+  contractNumber        String                 @unique @map("contract_number")
+  organizationId        String                 @map("organization_id")
+  providerId            String?                @map("provider_id")
+  regionCode            RegionCode             @default(EGY) @map("region_code")
+  cityCode              String                 @default("cairo") @map("city_code")
+  currencyCode          CurrencyCode           @default(EGP) @map("currency_code")
+  status                ProviderContractStatus @default(active)
+  priority              Int                    @default(100)
+  startDate             DateTime               @map("start_date")
+  endDate               DateTime               @map("end_date")
+  clientBaseFareMinor   BigInt                 @default(0) @map("client_base_fare_minor")
+  clientPerKmMinor      BigInt                 @default(0) @map("client_per_km_minor")
+  clientMinChargeMinor  BigInt                 @default(0) @map("client_min_charge_minor")
+  sharedDiscountBps     Int                    @default(2000) @map("shared_discount_bps")
+  providerBaseFareMinor BigInt                 @default(0) @map("provider_base_fare_minor")
+  providerPerKmMinor    BigInt                 @default(0) @map("provider_per_km_minor")
+  platformMarginBps     Int                    @default(1500) @map("platform_margin_bps")
+  vehicleRatesJson      Json?                  @map("vehicle_rates_json")
+  slaOnTimeTargetPct    Float                  @default(95.0) @map("sla_on_time_target_pct")
+  notes                 String                 @default("")
+  createdAt             DateTime               @default(now()) @map("created_at")
+  updatedAt             DateTime               @updatedAt @map("updated_at")
+
+  organization Organization   @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  provider     FleetProvider? @relation(fields: [providerId], references: [id], onDelete: SetNull)
+
+  @@index([organizationId, status, priority])
+  @@index([providerId, status])
+  @@index([regionCode, cityCode, status])
+  @@map("service_contracts")
 }
 
 model ProviderWallet {

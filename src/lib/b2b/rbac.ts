@@ -729,3 +729,88 @@ export async function requireFleetProviderPermission(input: {
     provider,
   };
 }
+
+export type B2bPlatformAuthResult =
+  | {
+      authorized: true;
+      actor: B2bActorContext;
+    }
+  | {
+      authorized: false;
+      status: 401 | 403;
+      error: string;
+      response: NextResponse;
+    };
+
+/**
+ * Verifies the caller holds a Commuter Platform Orchestrator permission
+ * (`platform:read`, `platform:write`, `platform:match`, `platform:pricing`, `platform:audit`, etc.)
+ * via an active `platform` `TenantMembership` or platform `admin` session role.
+ */
+export async function requirePlatformPermission(
+  permission: B2bPermission,
+): Promise<B2bPlatformAuthResult> {
+  const session = await getSession();
+  if (!session) {
+    return {
+      authorized: false,
+      status: 401,
+      error: "Unauthorized",
+      response: NextResponse.json({ error: "Unauthorized" }, { status: 401 }),
+    };
+  }
+
+  const platformMembership = await prisma.tenantMembership.findFirst({
+    where: {
+      userId: session.userId,
+      tenantType: "platform",
+      status: "active",
+    },
+  });
+
+  if (!platformMembership && session.role !== "admin") {
+    return {
+      authorized: false,
+      status: 403,
+      error: "Forbidden: platform role required",
+      response: NextResponse.json(
+        { error: "Forbidden: platform role required" },
+        { status: 403 },
+      ),
+    };
+  }
+
+  const tenantRole = platformMembership?.role ?? "super_admin";
+  const permissions = platformMembership
+    ? resolveEffectivePermissions(
+        "platform",
+        platformMembership.role,
+        platformMembership.permissions,
+        platformMembership.deniedPermissions,
+      )
+    : resolveEffectivePermissions("platform", "super_admin");
+
+  if (!permissions.has(permission)) {
+    return {
+      authorized: false,
+      status: 403,
+      error: `Missing required permission: ${permission}`,
+      response: NextResponse.json(
+        { error: `Missing required permission: ${permission}` },
+        { status: 403 },
+      ),
+    };
+  }
+
+  return {
+    authorized: true,
+    actor: {
+      userId: session.userId,
+      email: session.email,
+      sessionRole: session.role,
+      tenantRole,
+      isPlatformOverride: true,
+      permissions,
+    },
+  };
+}
