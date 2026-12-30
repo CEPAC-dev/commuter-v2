@@ -1,14 +1,27 @@
-import mongoose, { Types } from "mongoose";
-import { connectDB } from "@/lib/db/mongoose";
-import { Ride } from "../../models/Ride";
-import { Trip } from "../../models/Trip";
-import { Wallet } from "../../models/Wallet";
-import { WalletTransaction } from "../../models/WalletTransaction";
-import { Log } from "../../models/Log";
+import { Prisma, type RideType } from "@prisma/client";
 import {
-  buildPenaltyWalletUpdate,
-  computePenaltyApplication,
-} from "@/lib/walletPenalty";
+  lockOrCreateWallet,
+  prisma,
+  withTx,
+  type TxClient,
+} from "@/lib/db/prisma";
+import {
+  isValidEntityId,
+  newEntityId,
+  nextPublicNumber,
+} from "@/lib/db/ids";
+import { fromMinor, toMinor } from "@/lib/db/money";
+import {
+  findRideDto,
+  findRideDtos,
+  findRideRow,
+  isTransientTxConflict,
+  mapRideToDto,
+  rideInclude,
+  setRideDriverOffer,
+  type RideDto,
+} from "@/lib/repositories/booking.repo";
+import { computePenaltyApplication } from "@/lib/walletPenalty";
 import { createNotification } from "@/lib/notifications/createNotification";
 import { notifyRideCancellationPassengers } from "@/lib/notifications/rideIncident";
 import { getEligibleDriverIds } from "@/lib/services/rideMatching";
@@ -49,8 +62,8 @@ import {
 } from "@/lib/matchingEndpointGuards";
 
 type MatchResult = {
-  availabilityId?: Types.ObjectId | string | null;
-  driverId?: Types.ObjectId | string | null;
+  availabilityId?: string | null;
+  driverId?: string | null;
   regionCode?: RegionCode | null;
   date: string;
   vehicleType: string;
@@ -58,8 +71,8 @@ type MatchResult = {
   startTime: string;
   endTime: string;
   passengers: Array<{
-    tripId: Types.ObjectId | string;
-    userId?: Types.ObjectId | string;
+    tripId: string;
+    userId?: string;
     pickup: GeoPoint;
     dropoff: GeoPoint;
     pickupOrder: number;
@@ -92,11 +105,6 @@ type RouteAccumulator = {
   boarding: number;
   alighting: number;
   waitingMinutes: number;
-};
-
-type CounterDocument = {
-  _id: string;
-  seq: number;
 };
 
 function asRecord(value: unknown): UnknownRecord | undefined {
@@ -174,49 +182,71 @@ function normalizeRoutePayload(route: unknown[] = []): unknown[] {
   });
 }
 
-async function createRide(matchResult: MatchResult) {
-  const session = await mongoose.startSession();
-  session.startTransaction();
-  let sessionClosed = false;
+function buildRideStopRows(
+  rideId: string,
+  route: unknown[],
+): Prisma.RideStopCreateManyInput[] {
+  return normalizeRoutePayload(route).map((stop, idx) => {
+    const s = asRecord(stop) ?? {};
+    const pt = toGeoPoint(s.point) ?? { address: "", lat: 0, lng: 0 };
+    return {
+      id: newEntityId(),
+      rideId,
+      idx,
+      pointAddress: pt.address,
+      pointLat: pt.lat,
+      pointLng: pt.lng,
+      arrival: typeof s.arrival === "string" ? s.arrival : null,
+      departure: typeof s.departure === "string" ? s.departure : null,
+      waitingMinutes: asNumber(s.waitingMinutes, 0),
+      boardingNumber: Math.trunc(asNumber(s.boardingNumber, 0)),
+      alightingNumber: Math.trunc(asNumber(s.alightingNumber, 0)),
+      boarding: (Array.isArray(s.boarding)
+        ? s.boarding
+        : []) as Prisma.InputJsonValue,
+      alighting: (Array.isArray(s.alighting)
+        ? s.alighting
+        : []) as Prisma.InputJsonValue,
+    };
+  });
+}
+
+async function createRide(
+  matchResult: MatchResult,
+  tx?: TxClient,
+): Promise<RideDto> {
+  const preDb = tx ?? prisma;
+  const driverIdStr = matchResult.driverId ? String(matchResult.driverId) : null;
+  const availabilityIdStr = matchResult.availabilityId
+    ? String(matchResult.availabilityId)
+    : null;
+
   try {
     // availabilityId is optional and purely informational under the recurring-
     // availability model — a broadcast-matched ride may not originate from any
     // single Availability row, and Availability itself is never looked up or
     // mutated here.
 
-    const tripIds = matchResult.passengers.map((p) => p.tripId);
-    if (matchResult.driverId) {
-      const conflictingRide = await Ride.exists({
-        driverId: matchResult.driverId,
-        date: matchResult.date,
-        status: {
-          $in: ["matched", "confirmed", "pickup_in_progress", "active"],
-        },
-        startTime: { $lt: matchResult.endTime },
-        endTime: { $gt: matchResult.startTime },
-      }).session(session);
-      if (conflictingRide) {
-        throw new Error("This driver already has an overlapping Ride.");
-      }
-    }
-    const trips = await Trip.find({ _id: { $in: tripIds } })
-      .select(
-        "regionCode cityCode tripNumber pickupStation dropoffStation numberOfPassengers extraPassengers",
-      )
-      .session(session)
-      .lean<
-        {
-          _id: unknown;
-          tripNumber?: number;
-          regionCode?: RegionCode | null;
-          cityCode?: string;
-          pickupStation?: StationSelection;
-          dropoffStation?: StationSelection;
-          numberOfPassengers?: number;
-          extraPassengers?: number;
-        }[]
-      >();
-    const tripById = new Map(trips.map((trip) => [String(trip._id), trip]));
+    const rawTripIds = matchResult.passengers.map((p) => String(p.tripId));
+    const validTripIds = rawTripIds.filter(isValidEntityId);
+    const initialTrips =
+      validTripIds.length > 0
+        ? await preDb.trip.findMany({
+            where: { id: { in: validTripIds } },
+            select: {
+              id: true,
+              userId: true,
+              tripNumber: true,
+              regionCode: true,
+              cityCode: true,
+              pickupStation: true,
+              dropoffStation: true,
+              numberOfPassengers: true,
+              extraPassengers: true,
+            },
+          })
+        : [];
+    const tripById = new Map(initialTrips.map((trip) => [trip.id, trip]));
 
     let currentSeatCounter = 1;
     const passengersForRide = matchResult.passengers.map((p, index) => {
@@ -239,25 +269,31 @@ async function createRide(matchResult: MatchResult) {
           Math.max(...seats) + 1,
         );
       }
+      const pickupStation = toStation(trip?.pickupStation) ?? undefined;
+      const dropoffStation = toStation(trip?.dropoffStation) ?? undefined;
+      const resolvedTripCost =
+        typeof p.priceEgp === "number" ? p.priceEgp : p.tripCost || 0;
       return {
-        tripId: p.tripId,
-        ...(typeof trip?.tripNumber === "number"
-          ? { tripNumber: trip.tripNumber }
-          : {}),
-        userId: p.userId || null,
+        tripId: String(p.tripId),
+        tripNumber:
+          typeof trip?.tripNumber === "number" ? trip.tripNumber : null,
+        userId: p.userId ? String(p.userId) : (trip?.userId ?? ""),
         pickup: p.pickup,
         dropoff: p.dropoff,
         pickupOrder: p.pickupOrder,
         dropoffOrder: p.dropoffOrder,
-        tripCost: p.priceEgp || 0,
+        tripCost: resolvedTripCost,
         numberOfPassengers: count,
         passengerNumber: index + 1,
-        pickupStation: trip?.pickupStation ?? undefined,
-        dropoffStation: trip?.dropoffStation ?? undefined,
+        pickupStation,
+        dropoffStation,
+        rawPickupStation: trip?.pickupStation ?? null,
+        rawDropoffStation: trip?.dropoffStation ?? null,
         seatNumbers: seats,
         status: "waiting",
       };
     });
+
     if (
       !isRideWithinCapacity(
         matchResult.vehicleType,
@@ -269,38 +305,6 @@ async function createRide(matchResult: MatchResult) {
       );
     }
 
-    const firstTrip = tripById.get(String(matchResult.passengers[0]?.tripId));
-    const rideNumber = await getNextSequence("rideNumber", session);
-    const rideDoc = new Ride({
-      rideNumber,
-      availabilityId: matchResult.availabilityId ?? null,
-      driverId: matchResult.driverId,
-      regionCode: matchResult.regionCode ?? firstTrip?.regionCode ?? null,
-      cityCode: firstTrip?.cityCode ?? undefined,
-      date: matchResult.date,
-      vehicleType: matchResult.vehicleType,
-      rideType: matchResult.rideType,
-      startTime: matchResult.startTime,
-      endTime: matchResult.endTime,
-      passengers: passengersForRide,
-      passengersCount: countRidePassengers(
-        passengersForRide.map((passenger) => passenger.numberOfPassengers),
-      ),
-      passengerNumberSequence: passengersForRide.length,
-      status: matchResult.status || "matched",
-      totalCost: passengersForRide.reduce(
-        (sum, p) => sum + (p.tripCost || 0),
-        0,
-      ),
-      route: normalizeRoutePayload(matchResult.route || []),
-      ...(matchResult.rideType === "shared"
-        ? {
-            pickupStation: firstTrip?.pickupStation ?? undefined,
-            dropoffStation: firstTrip?.dropoffStation ?? undefined,
-          }
-        : {}),
-    });
-
     const suppliedRoutePoints = recordArray(matchResult.route)
       .map((stop) => toGeoPoint(stop.point))
       .filter((point): point is GeoPoint => point !== null);
@@ -311,118 +315,202 @@ async function createRide(matchResult: MatchResult) {
             coordinates: await recalculateRouteCoordinates(suppliedRoutePoints),
           }
         : await recalculateRouteFromPassengers(passengersForRide);
-    if (!matchResult.route) {
-      rideDoc.route = normalizeRoutePayload(recalculatedRoute.stops);
-    }
-    rideDoc.routeCoordinates = recalculatedRoute.coordinates;
 
+    const finalRouteStops = matchResult.route
+      ? normalizeRoutePayload(matchResult.route)
+      : normalizeRoutePayload(recalculatedRoute.stops);
+    const finalRouteCoordinates = recalculatedRoute.coordinates;
+
+    const firstTrip = tripById.get(String(matchResult.passengers[0]?.tripId));
     const expectedTripIds = matchResult.passengers.map((passenger) =>
       String(passenger.tripId),
     );
     const claimedTripStatus =
-      matchResult.driverId && matchResult.status === "confirmed"
+      driverIdStr && matchResult.status === "confirmed"
         ? "confirmed"
         : "matched";
-    const claimedTripIds: string[] = [];
-    for (const p of matchResult.passengers) {
-      const assigned = passengersForRide.find(
-        (pr) => String(pr.tripId) === String(p.tripId),
-      );
-      const claim = await Trip.updateOne(
-        {
-          _id: p.tripId,
-          status: "submitted",
-          paymentStatus: "paid",
-          rideId: null,
+    const totalCostEgp =
+      typeof matchResult.totalCost === "number"
+        ? matchResult.totalCost
+        : passengersForRide.reduce((sum, p) => sum + (p.tripCost || 0), 0);
+
+    const executeTx = async (txClient: TxClient): Promise<string> => {
+      if (driverIdStr) {
+        const conflictingRide = await txClient.ride.findFirst({
+          where: {
+            driverId: driverIdStr,
+            date: matchResult.date,
+            status: {
+              in: ["matched", "confirmed", "pickup_in_progress", "active"],
+            },
+            startTime: { lt: matchResult.endTime },
+            endTime: { gt: matchResult.startTime },
+          },
+          select: { id: true },
+        });
+        if (conflictingRide) {
+          throw new Error("This driver already has an overlapping Ride.");
+        }
+      }
+
+      const rideId = newEntityId();
+      const rideNumber = await nextPublicNumber("ride", txClient);
+      const resolvedRegion =
+        matchResult.regionCode ?? firstTrip?.regionCode ?? null;
+
+      await txClient.ride.create({
+        data: {
+          id: rideId,
+          rideNumber,
+          availabilityId: availabilityIdStr,
+          driverId: driverIdStr,
+          regionCode: resolvedRegion,
+          cityCode: firstTrip?.cityCode ?? null,
+          date: matchResult.date,
+          vehicleType: matchResult.vehicleType,
+          rideType: asRideType(matchResult.rideType) as RideType,
+          startTime: matchResult.startTime,
+          endTime: matchResult.endTime,
+          passengersCount: countRidePassengers(
+            passengersForRide.map((passenger) => passenger.numberOfPassengers),
+          ),
+          passengerNumberSequence: passengersForRide.length,
+          status: matchResult.status || "matched",
+          totalCostMinor: toMinor(totalCostEgp),
+          routeCoordinates:
+            finalRouteCoordinates as unknown as Prisma.InputJsonValue,
+          ...(matchResult.rideType === "shared"
+            ? {
+                ...(firstTrip?.pickupStation != null
+                  ? {
+                      pickupStation:
+                        firstTrip.pickupStation as Prisma.InputJsonValue,
+                    }
+                  : {}),
+                ...(firstTrip?.dropoffStation != null
+                  ? {
+                      dropoffStation:
+                        firstTrip.dropoffStation as Prisma.InputJsonValue,
+                    }
+                  : {}),
+              }
+            : {}),
         },
-        {
-          $set: {
-            rideId: rideDoc._id,
+      });
+
+      const claimedTripIds: string[] = [];
+      for (const p of matchResult.passengers) {
+        const pTripId = String(p.tripId);
+        if (!isValidEntityId(pTripId)) continue;
+        const assigned = passengersForRide.find(
+          (pr) => pr.tripId === pTripId,
+        );
+        const claim = await txClient.trip.updateMany({
+          where: {
+            id: pTripId,
+            status: "submitted",
+            paymentStatus: "paid",
+            rideId: null,
+          },
+          data: {
+            rideId,
             status: claimedTripStatus,
-            driverId: matchResult.driverId,
+            driverId: driverIdStr,
             seatNumbers: assigned?.seatNumbers ?? [],
           },
-        },
-        { session },
-      );
-      if (claim.modifiedCount === 1) {
-        claimedTripIds.push(String(p.tripId));
+        });
+        if (claim.count === 1) {
+          claimedTripIds.push(pTripId);
+        }
       }
-    }
-    const claimResult = evaluateTripClaim(expectedTripIds, claimedTripIds);
-    if (!claimResult.ok) {
-      throw new TripClaimConflictError(claimResult.skippedCount);
-    }
+      const claimResult = evaluateTripClaim(expectedTripIds, claimedTripIds);
+      if (!claimResult.ok) {
+        throw new TripClaimConflictError(claimResult.skippedCount);
+      }
 
-    await rideDoc.save({ session });
+      if (passengersForRide.length > 0) {
+        await txClient.ridePassenger.createMany({
+          data: passengersForRide.map((pr) => ({
+            id: newEntityId(),
+            rideId,
+            tripId: pr.tripId,
+            tripNumber: pr.tripNumber,
+            userId: pr.userId,
+            passengerNumber: pr.passengerNumber,
+            pickupAddress: pr.pickup.address,
+            pickupLat: pr.pickup.lat,
+            pickupLng: pr.pickup.lng,
+            dropoffAddress: pr.dropoff.address,
+            dropoffLat: pr.dropoff.lat,
+            dropoffLng: pr.dropoff.lng,
+            pickupOrder: pr.pickupOrder,
+            dropoffOrder: pr.dropoffOrder,
+            numberOfPassengers: pr.numberOfPassengers,
+            tripCostMinor: toMinor(pr.tripCost || 0),
+            ...(pr.rawPickupStation != null
+              ? { pickupStation: pr.rawPickupStation as Prisma.InputJsonValue }
+              : {}),
+            ...(pr.rawDropoffStation != null
+              ? {
+                  dropoffStation: pr.rawDropoffStation as Prisma.InputJsonValue,
+                }
+              : {}),
+            seatNumbers: pr.seatNumbers,
+            status: pr.status,
+          })),
+        });
+      }
 
-    // Recurring driver Availability is never mutated/consumed by ride lifecycle.
+      const stopRows = buildRideStopRows(rideId, finalRouteStops);
+      if (stopRows.length > 0) {
+        await txClient.rideStop.createMany({ data: stopRows });
+      }
 
-    await session.commitTransaction();
-    session.endSession();
-    sessionClosed = true;
+      // Recurring driver Availability is never mutated/consumed by ride lifecycle.
+      return rideId;
+    };
 
-    if (!matchResult.driverId) {
-      const savedRide = await Ride.findById(rideDoc._id);
+    const createdRideId = tx ? await executeTx(tx) : await withTx(executeTx);
+    const postDb = tx ?? prisma;
+
+    if (!driverIdStr) {
+      const savedRide = await findRideDto(createdRideId, postDb);
       if (savedRide) {
-        const eligibleDriverIds = await getEligibleDriverIds(savedRide);
-        savedRide.offeredToDriverIds = eligibleDriverIds;
-        savedRide.needsManualAssignment = eligibleDriverIds.length === 0;
-        await savedRide.save();
+        const eligibleDriverIds = await getEligibleDriverIds(savedRide, tx);
+        for (const eligibleId of eligibleDriverIds) {
+          await setRideDriverOffer(postDb, createdRideId, eligibleId, "offered");
+        }
+        await postDb.ride.update({
+          where: { id: createdRideId },
+          data: { needsManualAssignment: eligibleDriverIds.length === 0 },
+        });
         await Promise.all(
-          eligibleDriverIds.map((driverId) =>
+          eligibleDriverIds.map((eligibleId) =>
             createNotification({
-              userId: String(driverId),
+              userId: String(eligibleId),
               type: "ride_offer",
               title: "New ride available",
               body: `${savedRide.date} at ${savedRide.startTime} · ${savedRide.totalCost} EGP`,
-              data: { rideId: String(savedRide._id) },
+              data: { rideId: createdRideId },
             }),
           ),
         );
-        // return the doc with its final broadcast fields, not the stale pre-broadcast one
-        return savedRide;
+        const broadcastRide = await findRideDto(createdRideId, postDb);
+        if (broadcastRide) return broadcastRide;
       }
     }
-    return rideDoc;
+
+    const finalRide = await findRideDto(createdRideId, postDb);
+    if (!finalRide) {
+      throw new Error("Failed to load created ride");
+    }
+    return finalRide;
   } catch (err) {
-    if (session.inTransaction()) {
-      await session.abortTransaction();
-    }
-    if (!sessionClosed) {
-      session.endSession();
-    }
-    if (!sessionClosed && isTripClaimTransactionConflict(err)) {
+    if (isTransientTxConflict(err) || isTripClaimTransactionConflict(err)) {
       throw new TripClaimConflictError(matchResult.passengers.length);
     }
     throw err;
   }
-}
-
-async function getNextSequence(name: string, session: mongoose.ClientSession) {
-  const coll = mongoose.connection.collection<CounterDocument>("counters");
-  const maxRide = await Ride.findOne({}, { rideNumber: 1 })
-    .sort({ rideNumber: -1 })
-    .session(session)
-    .lean<{ rideNumber?: number }>();
-  const maxSeq = maxRide?.rideNumber ?? 0;
-
-  const doc = await coll.findOneAndUpdate(
-    { _id: name },
-    { $inc: { seq: 1 } },
-    { returnDocument: "after", upsert: true, session },
-  );
-
-  let nextSeq = doc?.seq ?? 1;
-  if (nextSeq <= maxSeq) {
-    nextSeq = maxSeq + 1;
-    await coll.updateOne(
-      { _id: name },
-      { $set: { seq: nextSeq } },
-      { session },
-    );
-  }
-  return nextSeq;
 }
 
 async function recalculateRouteFromPassengers(
@@ -660,7 +748,7 @@ function mapRideToDetailView(ride: Record<string, unknown>): RideDetailView {
   }));
 
   return sanitizePickupPinFields({
-    id: String(ride._id),
+    id: String(ride._id ?? ride.id),
     rideNumber: asNumber(ride.rideNumber),
     date: asString(ride.date),
     status: asRideStatus(ride.status),
@@ -702,65 +790,94 @@ function mapRideToDetailView(ride: Record<string, unknown>): RideDetailView {
 }
 
 async function getDriverRide(
-  driverId: string | Types.ObjectId,
+  driverId: string,
   id: string,
+  tx?: TxClient,
 ): Promise<RideDetailView | null> {
-  if (!Types.ObjectId.isValid(id)) return null;
+  const driverIdStr = String(driverId);
+  if (!isValidEntityId(id) || !isValidEntityId(driverIdStr)) return null;
 
-  await connectDB();
-  const driverOid = new Types.ObjectId(String(driverId));
-  const lookupId = new Types.ObjectId(id);
+  const db = tx ?? prisma;
 
-  let ride = await Ride.findOne({ _id: lookupId, driverId: driverOid }).lean();
-  if (!ride) {
-    ride = await Ride.findOne({
-      driverId: driverOid,
-      $or: [
-        { "passengers.tripId": lookupId },
-        { "route.boarding.tripId": lookupId },
-        { "route.alighting.tripId": lookupId },
-      ],
-    }).lean();
+  let rideRow = await db.ride.findFirst({
+    where: { id, driverId: driverIdStr },
+    include: rideInclude,
+  });
+
+  if (!rideRow) {
+    rideRow = await db.ride.findFirst({
+      where: {
+        driverId: driverIdStr,
+        OR: [
+          { passengers: { some: { tripId: id } } },
+          { trips: { some: { id } } },
+        ],
+      },
+      include: rideInclude,
+    });
   }
 
-  if (!ride) return null;
+  if (!rideRow) {
+    const stopMatches = await db.$queryRaw<Array<{ ride_id: string }>>`
+      SELECT rs.ride_id
+        FROM public.ride_stops rs
+        JOIN public.rides r ON r.id = rs.ride_id
+       WHERE r.driver_id = ${driverIdStr}
+         AND (
+           EXISTS (
+             SELECT 1 FROM jsonb_array_elements(COALESCE(rs.boarding, '[]'::jsonb)) elem
+              WHERE elem->>'tripId' = ${id}
+           )
+           OR EXISTS (
+             SELECT 1 FROM jsonb_array_elements(COALESCE(rs.alighting, '[]'::jsonb)) elem
+              WHERE elem->>'tripId' = ${id}
+           )
+         )
+       LIMIT 1
+    `;
+    if (stopMatches[0]?.ride_id) {
+      rideRow = await findRideRow(stopMatches[0].ride_id, db);
+    }
+  }
 
-  const numberedRide = await ensureRidePassengerNumbers(String(ride._id));
-  if (numberedRide) ride = numberedRide as typeof ride;
+  if (!rideRow) return null;
 
-  const { Station } = await import("@/models/Station");
+  const numberedRide = await ensureRidePassengerNumbers(rideRow.id, tx);
+  const ride =
+    numberedRide ?? (mapRideToDto(rideRow) as unknown as Record<string, unknown>);
 
-  const ridePassengers = getRidePassengers(ride as Record<string, unknown>);
+  const ridePassengers = getRidePassengers(ride);
 
-  // Look up station details from Station collection
+  // Look up station details from Station table
   const stationIds: number[] = [];
-  if (ride.pickupStation?.id) stationIds.push(ride.pickupStation.id);
-  if (ride.dropoffStation?.id) stationIds.push(ride.dropoffStation.id);
+  const ridePickupSt = asRecord(ride.pickupStation);
+  const rideDropoffSt = asRecord(ride.dropoffStation);
+  if (typeof ridePickupSt?.id === "number") stationIds.push(ridePickupSt.id);
+  if (typeof rideDropoffSt?.id === "number") stationIds.push(rideDropoffSt.id);
   for (const p of ridePassengers) {
-    const passengerStations = p as {
-      pickupStation?: { id?: number };
-      dropoffStation?: { id?: number };
-    };
-    if (passengerStations.pickupStation?.id) {
-      stationIds.push(passengerStations.pickupStation.id);
-    }
-    if (passengerStations.dropoffStation?.id) {
-      stationIds.push(passengerStations.dropoffStation.id);
-    }
+    const pPick = asRecord(p.pickupStation);
+    const pDrop = asRecord(p.dropoffStation);
+    if (typeof pPick?.id === "number") stationIds.push(pPick.id);
+    if (typeof pDrop?.id === "number") stationIds.push(pDrop.id);
   }
 
+  const uniqueStationIds = [...new Set(stationIds)];
   const stationDocs =
-    stationIds.length > 0
-      ? await Station.find({ objectId: { $in: stationIds } }).lean<
-          Array<{
-            objectId: number;
-            regionCode?: string;
-            name?: string;
-            direction?: string;
-            landmark?: string;
-            stationType?: string;
-          }>
-        >()
+    uniqueStationIds.length > 0
+      ? await db.station.findMany({
+          where: {
+            objectId: { in: uniqueStationIds },
+            ...(rideRow.regionCode ? { regionCode: rideRow.regionCode } : {}),
+          },
+          select: {
+            objectId: true,
+            regionCode: true,
+            name: true,
+            direction: true,
+            landmark: true,
+            stationType: true,
+          },
+        })
       : [];
   const stationById = new Map(stationDocs.map((s) => [s.objectId, s]));
 
@@ -771,7 +888,7 @@ async function getDriverRide(
     if (!doc) return station;
     return {
       ...station,
-      regionCode: asString(station.regionCode, doc.regionCode),
+      regionCode: asString(station.regionCode, doc.regionCode ?? ""),
       direction: asString(station.direction, doc.direction),
       landmark: asString(station.landmark, doc.landmark),
       stationType: asString(station.stationType, doc.stationType),
@@ -779,7 +896,7 @@ async function getDriverRide(
     };
   };
 
-  const rideWithUserNames = {
+  const rideWithStations = {
     ...ride,
     pickupStation: enrichStation(ride.pickupStation),
     dropoffStation: enrichStation(ride.dropoffStation),
@@ -790,30 +907,38 @@ async function getDriverRide(
     })),
   };
 
-  return mapRideToDetailView(rideWithUserNames as Record<string, unknown>);
+  return mapRideToDetailView(rideWithStations);
 }
 
-async function getRideById(rideId: string): Promise<RideDetailView | null> {
-  if (!Types.ObjectId.isValid(rideId)) return null;
-  await connectDB();
-  const ride = await ensureRidePassengerNumbers(rideId);
+async function getRideById(
+  rideId: string,
+  tx?: TxClient,
+): Promise<RideDetailView | null> {
+  if (!isValidEntityId(rideId)) return null;
+  const ride = await ensureRidePassengerNumbers(rideId, tx);
   if (!ride) return null;
   return mapRideToDetailView(ride);
 }
 
 export async function ensureRidePassengerNumbers(
-  rideId: string | Types.ObjectId,
+  rideId: string,
+  tx?: TxClient,
 ): Promise<Record<string, unknown> | null> {
-  const ride = await Ride.findById(rideId);
-  if (!ride) return null;
+  const rideIdStr = String(rideId);
+  if (!isValidEntityId(rideIdStr)) return null;
 
-  const rawRide = ride.toObject() as unknown as Record<string, unknown>;
+  const db = tx ?? prisma;
+  const rideRow = await findRideRow(rideIdStr, db);
+  if (!rideRow) return null;
+
+  const rawRide = mapRideToDto(rideRow) as unknown as Record<string, unknown>;
   const normalizedPassengers = getRidePassengers(rawRide);
-  const currentSequence = Number(ride.passengerNumberSequence ?? 0);
+  const currentSequence = Number(rideRow.passengerNumberSequence ?? 0);
   const { passengers, sequence } = assignMissingPassengerNumbers(
     normalizedPassengers,
     currentSequence,
   );
+
   const missingTripIds = new Set<string>();
   const collectMissingTripNumbers = (entries: unknown) => {
     if (!Array.isArray(entries)) return;
@@ -825,80 +950,123 @@ export async function ensureRidePassengerNumbers(
         (typeof passenger.tripNumber !== "number" ||
           !Number.isSafeInteger(passenger.tripNumber))
       ) {
-        missingTripIds.add(String(passenger.tripId));
+        const candidateId = String(passenger.tripId);
+        if (isValidEntityId(candidateId)) {
+          missingTripIds.add(candidateId);
+        }
       }
     }
   };
-  collectMissingTripNumbers(ride.passengers);
-  for (const stop of ride.route ?? []) {
+  collectMissingTripNumbers(rawRide.passengers);
+  for (const stop of recordArray(rawRide.route)) {
     collectMissingTripNumbers(stop.boarding);
     collectMissingTripNumbers(stop.alighting);
   }
+
   const tripNumberById = new Map<string, number>();
   if (missingTripIds.size > 0) {
-    const trips = await Trip.find({ _id: { $in: [...missingTripIds] } })
-      .select("_id tripNumber")
-      .lean<{ _id: unknown; tripNumber?: number }[]>();
+    const trips = await db.trip.findMany({
+      where: { id: { in: [...missingTripIds] } },
+      select: { id: true, tripNumber: true },
+    });
     for (const trip of trips) {
       if (typeof trip.tripNumber === "number") {
-        tripNumberById.set(String(trip._id), trip.tripNumber);
+        tripNumberById.set(trip.id, trip.tripNumber);
       }
     }
   }
+
   const numberByTripId = new Map(
     passengers.map((passenger) => [
       String(passenger.tripId),
       passenger.passengerNumber,
     ]),
   );
-  let changed = sequence !== currentSequence;
 
-  for (const passenger of ride.passengers) {
-    const tripNumber = tripNumberById.get(String(passenger.tripId));
-    if (tripNumber != null && passenger.tripNumber !== tripNumber) {
-      passenger.tripNumber = tripNumber;
-      changed = true;
-    }
-    const assignedNumber = numberByTripId.get(String(passenger.tripId));
-    if (assignedNumber && passenger.passengerNumber !== assignedNumber) {
-      passenger.passengerNumber = assignedNumber;
-      changed = true;
+  let rideSeqChanged = sequence !== currentSequence;
+
+  for (const passenger of rideRow.passengers) {
+    const nextTripNumber =
+      tripNumberById.get(passenger.tripId) ?? passenger.tripNumber;
+    const assignedNumber = numberByTripId.get(passenger.tripId);
+    const nextPassengerNumber =
+      typeof assignedNumber === "number"
+        ? assignedNumber
+        : passenger.passengerNumber;
+
+    if (
+      nextTripNumber !== passenger.tripNumber ||
+      nextPassengerNumber !== passenger.passengerNumber
+    ) {
+      await db.ridePassenger.update({
+        where: { id: passenger.id },
+        data: {
+          tripNumber: nextTripNumber,
+          passengerNumber: nextPassengerNumber,
+        },
+      });
+      rideSeqChanged = true;
     }
   }
 
-  const route = ride.route as unknown as Array<Record<string, unknown>>;
-  for (const stop of route ?? []) {
-    for (const key of ["boarding", "alighting"] as const) {
-      const entries = stop[key];
-      if (!Array.isArray(entries)) continue;
-      for (const entry of entries) {
-        if (!entry || typeof entry !== "object") continue;
-        const passenger = entry as Record<string, unknown>;
-        const tripNumber = tripNumberById.get(String(passenger.tripId));
-        if (tripNumber != null && passenger.tripNumber !== tripNumber) {
-          passenger.tripNumber = tripNumber;
-          changed = true;
+  for (const stop of rideRow.stops) {
+    let stopChanged = false;
+    const updateStopEntries = (entries: unknown): unknown => {
+      if (!Array.isArray(entries)) return entries;
+      return entries.map((entry) => {
+        if (!entry || typeof entry !== "object") return entry;
+        const p = { ...(entry as Record<string, unknown>) };
+        const tId = String(p.tripId ?? "");
+        const tripNumber = tripNumberById.get(tId);
+        if (tripNumber != null && p.tripNumber !== tripNumber) {
+          p.tripNumber = tripNumber;
+          stopChanged = true;
         }
-        const assignedNumber = numberByTripId.get(String(passenger.tripId));
-        if (assignedNumber && passenger.passengerNumber !== assignedNumber) {
-          passenger.passengerNumber = assignedNumber;
-          changed = true;
+        const assignedNumber = numberByTripId.get(tId);
+        if (assignedNumber && p.passengerNumber !== assignedNumber) {
+          p.passengerNumber = assignedNumber;
+          stopChanged = true;
         }
-      }
+        return p;
+      });
+    };
+
+    const nextBoarding = updateStopEntries(stop.boarding);
+    const nextAlighting = updateStopEntries(stop.alighting);
+    if (stopChanged) {
+      await db.rideStop.update({
+        where: { id: stop.id },
+        data: {
+          boarding: (nextBoarding ?? []) as Prisma.InputJsonValue,
+          alighting: (nextAlighting ?? []) as Prisma.InputJsonValue,
+        },
+      });
+      rideSeqChanged = true;
     }
   }
 
-  if (changed) {
-    ride.passengerNumberSequence = sequence;
-    ride.markModified("route");
-    await ride.save();
+  if (sequence !== currentSequence) {
+    await db.ride.update({
+      where: { id: rideRow.id },
+      data: { passengerNumberSequence: sequence },
+    });
   }
 
-  return ride.toObject() as unknown as Record<string, unknown>;
+  if (rideSeqChanged) {
+    const refreshed = await findRideDto(rideRow.id, db);
+    return (refreshed as unknown as Record<string, unknown>) ?? rawRide;
+  }
+
+  return rawRide;
 }
 
-async function getRideByNumber(rideNumber: number) {
-  return Ride.findOne({ rideNumber }).lean();
+async function getRideByNumber(rideNumber: number, tx?: TxClient) {
+  const db = tx ?? prisma;
+  const row = await db.ride.findUnique({
+    where: { rideNumber },
+    include: rideInclude,
+  });
+  return row ? mapRideToDto(row) : null;
 }
 
 const RIDE_STATUS_GROUPS: Record<string, RideStatus[]> = {
@@ -924,7 +1092,7 @@ function mapRideToListRow(ride: Record<string, unknown>): RideListRow {
   );
 
   return sanitizePickupPinFields({
-    id: String(ride._id),
+    id: String(ride._id ?? ride.id),
     rideNumber: asNumber(ride.rideNumber),
     date: asString(ride.date),
     status: asRideStatus(ride.status),
@@ -959,111 +1127,181 @@ function mapRideToListRow(ride: Record<string, unknown>): RideListRow {
 }
 
 async function getRidesByDriver(
-  driverId: string | Types.ObjectId,
+  driverId: string,
   options?: string | ListDriverRidesOptions,
+  tx?: TxClient,
 ): Promise<
   RideListRow[] | { rows: RideListRow[]; total: number; page: number }
 > {
-  await connectDB();
+  const db = tx ?? prisma;
+  const driverIdStr = String(driverId);
 
   const opts: ListDriverRidesOptions =
     typeof options === "string" ? { date: options } : (options ?? {});
 
   const { page, pageSize = 12, statusGroup, date, dateFrom, dateTo } = opts;
 
-  const q: Record<string, unknown> = {
-    driverId: new Types.ObjectId(String(driverId)),
+  if (!isValidEntityId(driverIdStr)) {
+    return page ? { total: 0, page, rows: [] } : [];
+  }
+
+  const where: Prisma.RideWhereInput = {
+    driverId: driverIdStr,
   };
 
   if (statusGroup && RIDE_STATUS_GROUPS[statusGroup]) {
-    q.status = { $in: RIDE_STATUS_GROUPS[statusGroup] };
+    where.status = { in: RIDE_STATUS_GROUPS[statusGroup] };
   }
   if (date) {
-    q.date = date;
+    where.date = date;
   } else if (dateFrom || dateTo) {
-    const dateCond: Record<string, string> = {};
-    if (dateFrom) dateCond.$gte = dateFrom;
-    dateCond.$lte = dateTo || dateFrom!;
-    q.date = dateCond;
+    where.date = {
+      ...(dateFrom ? { gte: dateFrom } : {}),
+      lte: dateTo || dateFrom!,
+    };
   }
 
-  const query = Ride.find(q).sort({ date: -1, startTime: 1 });
+  const orderBy: Prisma.RideOrderByWithRelationInput[] = [
+    { date: "desc" },
+    { startTime: "asc" },
+  ];
 
   if (page) {
     const [total, rides] = await Promise.all([
-      Ride.countDocuments(q),
-      query
-        .skip((page - 1) * pageSize)
-        .limit(pageSize)
-        .lean<Record<string, unknown>[]>(),
+      db.ride.count({ where }),
+      db.ride.findMany({
+        where,
+        include: rideInclude,
+        orderBy,
+        skip: (page - 1) * pageSize,
+        take: pageSize,
+      }),
     ]);
 
     return {
       total,
       page,
-      rows: rides.map((ride) =>
-        mapRideToListRow(ride as Record<string, unknown>),
+      rows: rides.map((row) =>
+        mapRideToListRow(mapRideToDto(row) as unknown as Record<string, unknown>),
       ),
     };
   }
 
-  const rides = await query.lean<Record<string, unknown>[]>();
-  return rides.map((ride) => mapRideToListRow(ride as Record<string, unknown>));
+  const rides = await db.ride.findMany({
+    where,
+    include: rideInclude,
+    orderBy,
+  });
+  return rides.map((row) =>
+    mapRideToListRow(mapRideToDto(row) as unknown as Record<string, unknown>),
+  );
 }
 
-async function getActiveRideForDriver(driverId: string | Types.ObjectId) {
-  return Ride.findOne({
-    driverId,
-    status: { $in: ["matched", "confirmed", "active"] },
-  }).lean();
+async function getActiveRideForDriver(driverId: string, tx?: TxClient) {
+  const driverIdStr = String(driverId);
+  if (!isValidEntityId(driverIdStr)) return null;
+  const db = tx ?? prisma;
+  const row = await db.ride.findFirst({
+    where: {
+      driverId: driverIdStr,
+      status: { in: ["matched", "confirmed", "active"] },
+    },
+    include: rideInclude,
+  });
+  return row ? mapRideToDto(row) : null;
 }
 
-async function listDriverRideOffers(driverId: string | Types.ObjectId) {
-  return Ride.find({
-    offeredToDriverIds: driverId,
-    driverId: null,
-    status: "matched",
-  })
-    .select(
-      "_id date startTime endTime route.point route.boardingNumber route.alightingNumber passengers.numberOfPassengers",
-    )
-    .sort({ date: 1, startTime: 1 })
-    .lean();
+async function listDriverRideOffers(driverId: string, tx?: TxClient) {
+  const driverIdStr = String(driverId);
+  if (!isValidEntityId(driverIdStr)) return [];
+  const db = tx ?? prisma;
+  const rows = await db.ride.findMany({
+    where: {
+      driverId: null,
+      status: "matched",
+      driverOffers: {
+        some: {
+          driverId: driverIdStr,
+          state: "offered",
+        },
+      },
+    },
+    include: {
+      stops: { orderBy: { idx: "asc" } },
+      passengers: {
+        orderBy: [{ pickupOrder: "asc" }, { dropoffOrder: "asc" }],
+      },
+    },
+    orderBy: [{ date: "asc" }, { startTime: "asc" }],
+  });
+
+  return rows.map((row) => ({
+    _id: row.id,
+    id: row.id,
+    date: row.date,
+    startTime: row.startTime,
+    endTime: row.endTime,
+    route: row.stops.map((s) => ({
+      point: { address: s.pointAddress, lat: s.pointLat, lng: s.pointLng },
+      boardingNumber: s.boardingNumber,
+      alightingNumber: s.alightingNumber,
+    })),
+    passengers: row.passengers.map((p) => ({
+      numberOfPassengers: p.numberOfPassengers,
+    })),
+  }));
 }
 
-async function getRideByAvailability(availabilityId: string | Types.ObjectId) {
-  return Ride.findOne({ availabilityId }).lean();
+async function getRideByAvailability(availabilityId: string, tx?: TxClient) {
+  const availIdStr = String(availabilityId);
+  if (!isValidEntityId(availIdStr)) return null;
+  const db = tx ?? prisma;
+  const row = await db.ride.findFirst({
+    where: { availabilityId: availIdStr },
+    include: rideInclude,
+  });
+  return row ? mapRideToDto(row) : null;
 }
 
 async function updateRideStatus(
-  rideId: string | Types.ObjectId,
+  rideId: string,
   status: string,
+  tx?: TxClient,
 ) {
-  return Ride.findByIdAndUpdate(
-    rideId,
-    { $set: { status } },
-    { returnDocument: "after" },
-  );
+  const rideIdStr = String(rideId);
+  if (!isValidEntityId(rideIdStr)) return null;
+  const db = tx ?? prisma;
+  const updated = await db.ride.updateMany({
+    where: { id: rideIdStr },
+    data: { status },
+  });
+  if (updated.count === 0) return null;
+  return findRideDto(rideIdStr, db);
 }
 
 async function updatePassengerStatusInRide(
-  rideId: string | Types.ObjectId,
-  tripId: string | Types.ObjectId,
+  rideId: string,
+  tripId: string,
   status: string,
+  tx?: TxClient,
 ) {
-  const res = await Ride.findOneAndUpdate(
-    { _id: rideId, "passengers.tripId": tripId },
-    { $set: { "passengers.$.status": status } },
-    { returnDocument: "after" },
-  );
-  return res;
+  const rideIdStr = String(rideId);
+  const tripIdStr = String(tripId);
+  if (!isValidEntityId(rideIdStr) || !isValidEntityId(tripIdStr)) return null;
+  const db = tx ?? prisma;
+  const updated = await db.ridePassenger.updateMany({
+    where: { rideId: rideIdStr, tripId: tripIdStr },
+    data: { status },
+  });
+  if (updated.count === 0) return null;
+  return findRideDto(rideIdStr, db);
 }
 
 async function addPassengerToRide(
-  rideId: string | Types.ObjectId,
+  rideId: string,
   passenger: {
-    tripId: Types.ObjectId | string;
-    userId?: Types.ObjectId | string;
+    tripId: string;
+    userId?: string;
     pickup: GeoPoint;
     dropoff: GeoPoint;
     pickupOrder: number;
@@ -1072,244 +1310,377 @@ async function addPassengerToRide(
     tripCost: number;
     seatNumbers?: number[];
   },
+  tx?: TxClient,
 ) {
-  const session = await mongoose.startSession();
-  session.startTransaction();
-  try {
-    const ride = await Ride.findById(rideId).session(session);
-    if (!ride) throw new Error("Ride not found");
+  const rideIdStr = String(rideId);
+  const tripIdStr = String(passenger.tripId);
+
+  const run = async (txClient: TxClient) => {
+    const rideRow = await findRideRow(rideIdStr, txClient);
+    if (!rideRow) throw new Error("Ride not found");
     // Recurring driver Availability is never mutated/consumed by ride lifecycle.
 
-    const trip = await Trip.findOneAndUpdate(
-      {
-        _id: passenger.tripId,
+    if (!isValidEntityId(tripIdStr)) {
+      throw new Error("Trip is no longer eligible for ride assignment");
+    }
+
+    const claimed = await txClient.trip.updateMany({
+      where: {
+        id: tripIdStr,
         status: "submitted",
         paymentStatus: "paid",
         rideId: null,
       },
-      { $set: { rideId: ride._id, status: "matched" } },
-      { session, returnDocument: "after" },
-    )
-      .select("pickupStation dropoffStation")
-      .session(session)
-      .lean<{
-        pickupStation?: StationSelection;
-        dropoffStation?: StationSelection;
-      }>();
-    if (!trip)
-      throw new Error("Trip is no longer eligible for ride assignment");
-
-    ride.passengers.push({
-      tripId: passenger.tripId,
-      userId: passenger.userId || null,
-      pickup: passenger.pickup,
-      dropoff: passenger.dropoff,
-      pickupOrder: passenger.pickupOrder,
-      dropoffOrder: passenger.dropoffOrder,
-      numberOfPassengers: passenger.numberOfPassengers || 1,
-      passengerNumber: getNextPassengerNumber(
-        ride.passengers,
-        ride.passengerNumberSequence,
-      ),
-      pickupStation: trip?.pickupStation ?? undefined,
-      dropoffStation: trip?.dropoffStation ?? undefined,
-      status: "waiting",
+      data: {
+        rideId: rideRow.id,
+        status: "matched",
+      },
     });
-    ride.passengerNumberSequence =
-      getNextPassengerNumber(ride.passengers, ride.passengerNumberSequence) - 1;
+    if (claimed.count !== 1) {
+      throw new Error("Trip is no longer eligible for ride assignment");
+    }
 
-    // recompute route
-    const recalculatedRoute = await recalculateRouteFromPassengers(
-      ride.passengers as unknown as RoutePassenger[],
-      normalizeRouteCoordinates(ride.routeCoordinates),
+    const trip = await txClient.trip.findUnique({
+      where: { id: tripIdStr },
+      select: {
+        userId: true,
+        tripNumber: true,
+        pickupStation: true,
+        dropoffStation: true,
+      },
+    });
+
+    const rideDto = mapRideToDto(rideRow);
+    const nextPassengerNumber = getNextPassengerNumber(
+      rideDto.passengers,
+      rideRow.passengerNumberSequence,
     );
-    ride.route = recalculatedRoute.stops;
-    ride.routeCoordinates = recalculatedRoute.coordinates;
 
-    await ride.save({ session });
+    await txClient.ridePassenger.create({
+      data: {
+        id: newEntityId(),
+        rideId: rideRow.id,
+        tripId: tripIdStr,
+        tripNumber: trip?.tripNumber ?? null,
+        userId: passenger.userId
+          ? String(passenger.userId)
+          : (trip?.userId ?? ""),
+        passengerNumber: nextPassengerNumber,
+        pickupAddress: passenger.pickup.address,
+        pickupLat: passenger.pickup.lat,
+        pickupLng: passenger.pickup.lng,
+        dropoffAddress: passenger.dropoff.address,
+        dropoffLat: passenger.dropoff.lat,
+        dropoffLng: passenger.dropoff.lng,
+        pickupOrder: passenger.pickupOrder,
+        dropoffOrder: passenger.dropoffOrder,
+        numberOfPassengers: passenger.numberOfPassengers || 1,
+        tripCostMinor: toMinor(passenger.tripCost || 0),
+        ...(trip?.pickupStation != null
+          ? { pickupStation: trip.pickupStation as Prisma.InputJsonValue }
+          : {}),
+        ...(trip?.dropoffStation != null
+          ? { dropoffStation: trip.dropoffStation as Prisma.InputJsonValue }
+          : {}),
+        seatNumbers: passenger.seatNumbers ?? [],
+        status: "waiting",
+      },
+    });
 
-    await session.commitTransaction();
-    session.endSession();
-    return ride;
-  } catch (err) {
-    await session.abortTransaction();
-    session.endSession();
-    throw err;
-  }
+    const updatedPassengersForRoute: RoutePassenger[] = [
+      ...rideDto.passengers.map((p) => ({
+        pickupOrder: p.pickupOrder,
+        dropoffOrder: p.dropoffOrder,
+        numberOfPassengers: p.numberOfPassengers,
+        pickup: p.pickup,
+        dropoff: p.dropoff,
+        pickupStation: toStation(p.pickupStation) ?? undefined,
+        dropoffStation: toStation(p.dropoffStation) ?? undefined,
+      })),
+      {
+        pickupOrder: passenger.pickupOrder,
+        dropoffOrder: passenger.dropoffOrder,
+        numberOfPassengers: passenger.numberOfPassengers || 1,
+        pickup: passenger.pickup,
+        dropoff: passenger.dropoff,
+        pickupStation: toStation(trip?.pickupStation) ?? undefined,
+        dropoffStation: toStation(trip?.dropoffStation) ?? undefined,
+      },
+    ];
+
+    const recalculatedRoute = await recalculateRouteFromPassengers(
+      updatedPassengersForRoute,
+      normalizeRouteCoordinates(rideRow.routeCoordinates),
+    );
+
+    await txClient.rideStop.deleteMany({ where: { rideId: rideRow.id } });
+    const stopRows = buildRideStopRows(rideRow.id, recalculatedRoute.stops);
+    if (stopRows.length > 0) {
+      await txClient.rideStop.createMany({ data: stopRows });
+    }
+
+    await txClient.ride.update({
+      where: { id: rideRow.id },
+      data: {
+        passengerNumberSequence: Math.max(
+          rideRow.passengerNumberSequence,
+          nextPassengerNumber,
+        ),
+        routeCoordinates:
+          recalculatedRoute.coordinates as unknown as Prisma.InputJsonValue,
+      },
+    });
+
+    const refreshed = await findRideDto(rideRow.id, txClient);
+    if (!refreshed) throw new Error("Ride not found");
+    return refreshed;
+  };
+
+  return tx ? run(tx) : withTx(run);
 }
 
 async function removePassengerFromRide(
-  rideId: string | Types.ObjectId,
-  tripId: string | Types.ObjectId,
+  rideId: string,
+  tripId: string,
   _reason?: string,
+  tx?: TxClient,
 ) {
-  const session = await mongoose.startSession();
-  session.startTransaction();
-  try {
-    const ride = await Ride.findById(rideId).session(session);
-    if (!ride) throw new Error("Ride not found");
+  const rideIdStr = String(rideId);
+  const tripIdStr = String(tripId);
+
+  const run = async (txClient: TxClient) => {
+    const rideRow = await findRideRow(rideIdStr, txClient);
+    if (!rideRow) throw new Error("Ride not found");
     // Recurring driver Availability is never mutated/consumed by ride lifecycle.
 
-    const ridePassengers = ride.passengers as unknown as Array<{
-      tripId?: unknown;
-    }>;
-    const passenger = ridePassengers.find(
-      (p) => p.tripId?.toString() === tripId.toString(),
+    const passengerRow = rideRow.passengers.find(
+      (p) => p.tripId === tripIdStr,
     );
-    if (!passenger) throw new Error("Passenger not in ride");
+    if (!passengerRow) throw new Error("Passenger not in ride");
 
-    ride.passengers = ridePassengers.filter(
-      (p) => p.tripId?.toString() !== tripId.toString(),
-    );
-    const recalculatedRoute = await recalculateRouteFromPassengers(
-      ride.passengers as unknown as RoutePassenger[],
-      normalizeRouteCoordinates(ride.routeCoordinates),
-    );
-    ride.route = recalculatedRoute.stops;
-    ride.routeCoordinates = recalculatedRoute.coordinates;
+    await txClient.ridePassenger.delete({ where: { id: passengerRow.id } });
 
-    await Trip.findByIdAndUpdate(
-      tripId,
-      {
-        $set: {
-          rideId: null,
-          status: "submitted",
-          driverId: null,
-          assignedDriver: null,
-          seatNumbers: [],
+    const remainingPassengers: RoutePassenger[] = rideRow.passengers
+      .filter((p) => p.tripId !== tripIdStr)
+      .map((p) => ({
+        pickupOrder: p.pickupOrder,
+        dropoffOrder: p.dropoffOrder,
+        numberOfPassengers: p.numberOfPassengers,
+        pickup: {
+          address: p.pickupAddress,
+          lat: p.pickupLat,
+          lng: p.pickupLng,
         },
-      },
-      { session },
-    );
-    await ride.save({ session });
+        dropoff: {
+          address: p.dropoffAddress,
+          lat: p.dropoffLat,
+          lng: p.dropoffLng,
+        },
+        pickupStation: toStation(p.pickupStation) ?? undefined,
+        dropoffStation: toStation(p.dropoffStation) ?? undefined,
+      }));
 
-    await session.commitTransaction();
-    session.endSession();
-    return ride;
-  } catch (err) {
-    await session.abortTransaction();
-    session.endSession();
-    throw err;
-  }
+    const recalculatedRoute = await recalculateRouteFromPassengers(
+      remainingPassengers,
+      normalizeRouteCoordinates(rideRow.routeCoordinates),
+    );
+
+    await txClient.rideStop.deleteMany({ where: { rideId: rideRow.id } });
+    const stopRows = buildRideStopRows(rideRow.id, recalculatedRoute.stops);
+    if (stopRows.length > 0) {
+      await txClient.rideStop.createMany({ data: stopRows });
+    }
+
+    await txClient.ride.update({
+      where: { id: rideRow.id },
+      data: {
+        routeCoordinates:
+          recalculatedRoute.coordinates as unknown as Prisma.InputJsonValue,
+      },
+    });
+
+    await txClient.trip.updateMany({
+      where: { id: tripIdStr },
+      data: {
+        rideId: null,
+        status: "submitted",
+        driverId: null,
+        assignedDriver: Prisma.DbNull,
+        seatNumbers: [],
+      },
+    });
+
+    const refreshed = await findRideDto(rideRow.id, txClient);
+    if (!refreshed) throw new Error("Ride not found");
+    return refreshed;
+  };
+
+  return tx ? run(tx) : withTx(run);
 }
 
-async function recalculateRoute(rideId: string | Types.ObjectId) {
-  const ride = await Ride.findById(rideId);
-  if (!ride) throw new Error("Ride not found");
+async function recalculateRoute(rideId: string, tx?: TxClient) {
+  const rideIdStr = String(rideId);
+  const preDb = tx ?? prisma;
+  const rideRow = await findRideRow(rideIdStr, preDb);
+  if (!rideRow) throw new Error("Ride not found");
+
+  const routePassengers: RoutePassenger[] = rideRow.passengers.map((p) => ({
+    pickupOrder: p.pickupOrder,
+    dropoffOrder: p.dropoffOrder,
+    numberOfPassengers: p.numberOfPassengers,
+    pickup: {
+      address: p.pickupAddress,
+      lat: p.pickupLat,
+      lng: p.pickupLng,
+    },
+    dropoff: {
+      address: p.dropoffAddress,
+      lat: p.dropoffLat,
+      lng: p.dropoffLng,
+    },
+    pickupStation: toStation(p.pickupStation) ?? undefined,
+    dropoffStation: toStation(p.dropoffStation) ?? undefined,
+  }));
+
   const recalculatedRoute = await recalculateRouteFromPassengers(
-    ride.passengers as unknown as RoutePassenger[],
-    normalizeRouteCoordinates(ride.routeCoordinates),
+    routePassengers,
+    normalizeRouteCoordinates(rideRow.routeCoordinates),
   );
-  ride.route = recalculatedRoute.stops;
-  ride.routeCoordinates = recalculatedRoute.coordinates;
-  await ride.save();
-  return ride;
+
+  const persist = async (txClient: TxClient) => {
+    await txClient.rideStop.deleteMany({ where: { rideId: rideRow.id } });
+    const stopRows = buildRideStopRows(rideRow.id, recalculatedRoute.stops);
+    if (stopRows.length > 0) {
+      await txClient.rideStop.createMany({ data: stopRows });
+    }
+    await txClient.ride.update({
+      where: { id: rideRow.id },
+      data: {
+        routeCoordinates:
+          recalculatedRoute.coordinates as unknown as Prisma.InputJsonValue,
+      },
+    });
+    const refreshed = await findRideDto(rideRow.id, txClient);
+    if (!refreshed) throw new Error("Ride not found");
+    return refreshed;
+  };
+
+  return tx ? persist(tx) : withTx(persist);
 }
 
 async function getRideByPassengerIncluded(
-  passengerId: string | Types.ObjectId,
+  passengerId: string,
+  tx?: TxClient,
 ) {
-  // Match either a passenger's tripId or userId to be flexible about passed id
-  const q: Record<string, unknown> = {
-    $or: [
-      { "passengers.tripId": passengerId },
-      { "passengers.userId": passengerId },
-    ],
-  };
-  return Ride.find(q).sort({ date: -1, startTime: 1 }).lean();
+  const pid = String(passengerId);
+  if (!isValidEntityId(pid)) return [];
+  return findRideDtos(
+    {
+      passengers: {
+        some: {
+          OR: [{ tripId: pid }, { userId: pid }],
+        },
+      },
+    },
+    { orderBy: [{ date: "desc" }, { startTime: "asc" }] },
+    tx ?? prisma,
+  );
 }
 
-async function cancelRide(rideId: string | Types.ObjectId, _reason?: string) {
-  const session = await mongoose.startSession();
-  session.startTransaction();
-  try {
-    const ride = await Ride.findById(rideId).session(session);
-    if (!ride) throw new Error("Ride not found");
-    if (ride.status === "completed") {
+async function cancelRide(
+  rideId: string,
+  _reason?: string,
+  tx?: TxClient,
+) {
+  const rideIdStr = String(rideId);
+
+  const run = async (txClient: TxClient) => {
+    const rideRow = await findRideRow(rideIdStr, txClient);
+    if (!rideRow) throw new Error("Ride not found");
+    if (rideRow.status === "completed") {
       throw new Error("Completed rides cannot be deleted");
     }
 
-    // set status
-    ride.status = "cancelled" as const;
-    await ride.save({ session });
+    await txClient.ride.update({
+      where: { id: rideRow.id },
+      data: { status: "cancelled" },
+    });
 
-    // unlink trips
-    const tripIds = collectRideTripIds(ride);
+    const rideDto = mapRideToDto(rideRow);
+    const tripIds = collectRideTripIds(rideDto);
     const ridePickupStatusByTripId = new Map(
-      (
-        (ride.passengers || []) as Array<{
-          tripId?: unknown;
-          status?: string | null;
-        }>
-      ).map((passenger) => [
-        String(passenger.tripId),
+      rideRow.passengers.map((passenger) => [
+        passenger.tripId,
         String(passenger.status ?? "waiting"),
       ]),
     );
-    const linkedTrips = await Trip.find({ _id: { $in: tripIds } })
-      .select("_id status")
-      .session(session)
-      .lean<{ _id: Types.ObjectId; status: string }[]>();
+
+    const linkedTrips =
+      tripIds.length > 0
+        ? await txClient.trip.findMany({
+            where: { id: { in: tripIds } },
+            select: { id: true, status: true },
+          })
+        : [];
     const cancellationPlan = getAdminRideCancellationPlan(
       linkedTrips.map((trip) => ({
-        id: String(trip._id),
+        id: trip.id,
         status: trip.status,
-        pickupStatus:
-          ridePickupStatusByTripId.get(String(trip._id)) ?? "waiting",
+        pickupStatus: ridePickupStatusByTripId.get(trip.id) ?? "waiting",
       })),
     );
-    const notificationTripIds = await Trip.find({
-      _id: { $in: tripIds },
-      status: { $ne: "cancelled" },
-    })
-      .select("_id")
-      .session(session)
-      .lean<{ _id: Types.ObjectId }[]>();
+    const notificationTripIds = linkedTrips
+      .filter((trip) => trip.status !== "cancelled")
+      .map((trip) => trip.id);
 
     if (cancellationPlan.resetTripIds.length > 0) {
-      await Trip.updateMany(
-        {
-          _id: { $in: cancellationPlan.resetTripIds },
-          rideId: ride._id,
+      await txClient.trip.updateMany({
+        where: {
+          id: { in: cancellationPlan.resetTripIds },
+          rideId: rideRow.id,
           status: {
-            $in: ["matched", "confirmed", "pickup_in_progress", "active"],
+            in: ["matched", "confirmed", "pickup_in_progress", "active"],
           },
         },
-        {
-          $set: {
-            rideId: null,
-            status: "submitted",
-            driverId: null,
-            assignedDriver: null,
-            seatNumbers: [],
-          },
+        data: {
+          rideId: null,
+          status: "submitted",
+          driverId: null,
+          assignedDriver: Prisma.DbNull,
+          seatNumbers: [],
         },
-        { session },
-      );
+      });
     }
-    const preservedTrips = await Trip.find({
-      _id: { $in: tripIds },
-      rideId: ride._id,
-    })
-      .select("_id")
-      .session(session)
-      .lean<{ _id: Types.ObjectId }[]>();
-    const preservedTripIds = preservedTrips.map((trip) => String(trip._id));
+
+    const preservedTrips =
+      tripIds.length > 0
+        ? await txClient.trip.findMany({
+            where: { id: { in: tripIds }, rideId: rideRow.id },
+            select: { id: true },
+          })
+        : [];
+    const preservedTripIds = preservedTrips.map((trip) => trip.id);
 
     // Recurring driver Availability is never released/mutated by ride cancellation.
+    const updatedRide = await findRideDto(rideRow.id, txClient);
+    if (!updatedRide) throw new Error("Ride not found");
 
-    await session.commitTransaction();
-    session.endSession();
-    await notifyRideCancellationPassengers({
-      rideId: String(ride._id),
-      tripIds: notificationTripIds.map((trip) => String(trip._id)),
-    });
-    return { ride, preservedTripIds };
-  } catch (err) {
-    await session.abortTransaction();
-    session.endSession();
-    throw err;
-  }
+    return {
+      ride: updatedRide,
+      preservedTripIds,
+      notificationTripIds,
+    };
+  };
+
+  const result = tx ? await run(tx) : await withTx(run);
+  await notifyRideCancellationPassengers({
+    rideId: result.ride.id,
+    tripIds: result.notificationTripIds,
+  });
+  return {
+    ride: result.ride,
+    preservedTripIds: result.preservedTripIds,
+  };
 }
 
 function collectRideTripIds(ride: {
@@ -1335,7 +1706,7 @@ function collectRideTripIds(ride: {
           .map((passenger: unknown) =>
             String((passenger as { tripId?: unknown }).tripId),
           ),
-      ].filter((tripId) => Types.ObjectId.isValid(tripId)),
+      ].filter((tripId) => isValidEntityId(tripId)),
     ),
   ];
 }
@@ -1344,78 +1715,80 @@ function collectRideTripIds(ride: {
  * Admin-only hard delete: restores linked Trips except terminal no-shows, then
  * permanently removes the Ride document.
  */
-async function deleteRideAndRestoreTrips(rideId: string | Types.ObjectId) {
-  const session = await mongoose.startSession();
-  session.startTransaction();
-  try {
-    const ride = await Ride.findById(rideId).session(session);
-    if (!ride) return null;
-    if (ride.status === "completed") {
+async function deleteRideAndRestoreTrips(
+  rideId: string,
+  tx?: TxClient,
+) {
+  const rideIdStr = String(rideId);
+  if (!isValidEntityId(rideIdStr)) return null;
+
+  const run = async (txClient: TxClient) => {
+    const rideRow = await findRideRow(rideIdStr, txClient);
+    if (!rideRow) return null;
+    if (rideRow.status === "completed") {
       throw new Error("Completed rides cannot be deleted");
     }
 
-    const tripIds = collectRideTripIds(ride);
+    const tripIds = collectRideTripIds(mapRideToDto(rideRow));
 
-    await Trip.updateMany(
-      { _id: { $in: tripIds }, status: { $ne: "no_show" } },
-      {
-        $set: {
+    if (tripIds.length > 0) {
+      await txClient.trip.updateMany({
+        where: { id: { in: tripIds }, status: { not: "no_show" } },
+        data: {
           rideId: null,
           status: "submitted",
           driverId: null,
-          assignedDriver: null,
+          assignedDriver: Prisma.DbNull,
           seatNumbers: [],
         },
-      },
-      { session },
-    );
-    await Trip.updateMany(
-      { _id: { $in: tripIds }, status: "no_show" },
-      { $set: { rideId: null, seatNumbers: [] } },
-      { session },
-    );
+      });
+      await txClient.trip.updateMany({
+        where: { id: { in: tripIds }, status: "no_show" },
+        data: {
+          rideId: null,
+          seatNumbers: [],
+        },
+      });
+    }
 
-    await Ride.deleteOne({ _id: ride._id }, { session });
-
-    await session.commitTransaction();
-    session.endSession();
+    await txClient.ride.delete({ where: { id: rideRow.id } });
     return true;
-  } catch (err) {
-    await session.abortTransaction();
-    session.endSession();
-    throw err;
-  }
+  };
+
+  return tx ? run(tx) : withTx(run);
 }
 
 async function cancelRideByDriver(
-  rideId: string | Types.ObjectId,
-  driverUserId: string | Types.ObjectId,
+  rideId: string,
+  driverUserId: string,
   reason?: string,
+  tx?: TxClient,
 ) {
   const settings = await getAdminSettings();
-  const session = await mongoose.startSession();
-  session.startTransaction();
-  try {
-    const ride = await Ride.findById(rideId).session(session);
-    if (!ride) throw new Error("Ride not found");
+  const rideIdStr = String(rideId);
+  const driverIdStr = String(driverUserId);
+
+  const run = async (txClient: TxClient) => {
+    const rideRow = await findRideRow(rideIdStr, txClient);
+    if (!rideRow) throw new Error("Ride not found");
     if (
-      getDriverRideCancellationDecision("driver", ride.status) ===
+      getDriverRideCancellationDecision("driver", rideRow.status) ===
       "use_incident_report"
     ) {
       throw new Error("USE_INCIDENT_REPORT");
     }
-    if (ride.status === "completed") {
+    if (rideRow.status === "completed") {
       throw new Error("Completed rides cannot be cancelled");
     }
-    if (ride.status === "cancelled") {
+    if (rideRow.status === "cancelled") {
       throw new Error("Ride is already cancelled");
     }
-    if (String(ride.driverId) !== String(driverUserId)) {
+    if (String(rideRow.driverId) !== driverIdStr) {
       throw new Error("Unauthorized to cancel this ride");
     }
 
     const evaluation = getCancellationTier(
-      ride.date,
+      rideRow.date,
       new Date(),
       settings.availabilityLockTime,
       settings.cancellationTiers,
@@ -1429,128 +1802,140 @@ async function cancelRideByDriver(
 
     let penaltyAmount = 0;
     const availabilityRemoved = false; // recurring Availability is never removed by cancellation
+    const totalCostEgp = fromMinor(rideRow.totalCostMinor);
 
     if (evaluation.action === "free") {
       // no-op: recurring driver Availability stays untouched
     } else {
       // Penalty applies
       penaltyAmount = Math.round(
-        (ride.totalCost * evaluation.penaltyPercent) / 100,
+        (totalCostEgp * evaluation.penaltyPercent) / 100,
       );
 
       if (penaltyAmount > 0) {
-        const userId = new Types.ObjectId(String(driverUserId));
         const appliedAt = new Date();
-        const walletBefore = await Wallet.findOneAndUpdate(
-          { userId },
-          buildPenaltyWalletUpdate(userId, penaltyAmount, appliedAt),
-          { returnDocument: "before", upsert: true, session },
-        );
+        const lockedWallet = await lockOrCreateWallet(txClient, driverIdStr);
         const application = computePenaltyApplication({
-          balanceEgp: walletBefore?.balanceEgp ?? 0,
-          owedEgp: walletBefore?.owedEgp ?? 0,
+          balanceEgp: fromMinor(lockedWallet.balance_minor),
+          owedEgp: fromMinor(lockedWallet.owed_minor),
           penaltyEgp: penaltyAmount,
         });
 
-        if (application.deductedEgp > 0) {
-          await WalletTransaction.create(
-            [
-              {
-                userId,
-                type: "cancellation_penalty",
-                amountEgp: application.deductedEgp,
-                status: "completed",
-                description: `Cancellation penalty (${evaluation.penaltyPercent}%) for ride #${ride.rideNumber || ride._id}`,
-                balanceAfterEgp: application.newBalanceEgp,
-                rideId: ride._id,
-              },
-            ],
-            { session },
-          );
+        const nextBalanceMinor = toMinor(application.newBalanceEgp);
+        const nextOwedMinor = toMinor(application.newOwedEgp);
+        const deductedMinor = toMinor(application.deductedEgp);
+
+        await txClient.wallet.update({
+          where: { userId: driverIdStr },
+          data: {
+            balanceMinor: nextBalanceMinor,
+            owedMinor: nextOwedMinor,
+            totalDebitedMinor:
+              lockedWallet.total_debited_minor + deductedMinor,
+            lastTransactionAt: appliedAt,
+          },
+        });
+
+        if (deductedMinor > BigInt(0)) {
+          await txClient.walletTransaction.create({
+            data: {
+              id: newEntityId(),
+              userId: driverIdStr,
+              type: "cancellation_penalty",
+              amountMinor: deductedMinor,
+              status: "completed",
+              description: `Cancellation penalty (${evaluation.penaltyPercent}%) for ride #${rideRow.rideNumber || rideRow.id}`,
+              balanceAfterMinor: nextBalanceMinor,
+              rideId: rideRow.id,
+            },
+          });
         }
 
-        await Log.create(
-          [
-            {
-              userId,
-              driverId: userId,
-              rideId: ride._id,
-              status: "cancelled",
-              action: "driver_penalty_applied",
-              description: "Driver cancellation penalty applied.",
-              actorType: "driver",
-              actorId: userId,
-              actionTimestamp: appliedAt,
-              metadata: {
-                tier: evaluation.tierLabel,
-                penaltyEgp: penaltyAmount,
-                deductedEgp: application.deductedEgp,
-                addedDebtEgp: application.addedDebtEgp,
-              },
+        await txClient.auditLog.create({
+          data: {
+            id: newEntityId(),
+            userId: driverIdStr,
+            driverId: driverIdStr,
+            rideId: rideRow.id,
+            status: "cancelled",
+            action: "driver_penalty_applied",
+            description: "Driver cancellation penalty applied.",
+            actorType: "driver",
+            actorId: driverIdStr,
+            actionTimestamp: appliedAt,
+            metadata: {
+              tier: evaluation.tierLabel,
+              penaltyEgp: penaltyAmount,
+              deductedEgp: application.deductedEgp,
+              addedDebtEgp: application.addedDebtEgp,
             },
-          ],
-          { session },
-        );
+          },
+        });
       }
 
       // Recurring driver Availability stays untouched regardless of penalty.
     }
 
     // Set ride status and cancellation metadata
-    ride.status = "cancelled";
-    ride.cancellation = {
-      cancelledAt: new Date(),
-      tier: evaluation.tierLabel,
-      penaltyPercent: evaluation.penaltyPercent,
-      penaltyAmount,
-      availabilityRemoved,
-      reason: reason || "Cancelled by driver",
-    } as any;
-    await ride.save({ session });
+    const cancelledAt = new Date();
+    await txClient.ride.update({
+      where: { id: rideRow.id },
+      data: {
+        status: "cancelled",
+        cancellation: {
+          cancelledAt: cancelledAt.toISOString(),
+          tier: evaluation.tierLabel,
+          penaltyPercent: evaluation.penaltyPercent,
+          penaltyAmount,
+          availabilityRemoved,
+          reason: reason || "Cancelled by driver",
+        } as Prisma.InputJsonValue,
+      },
+    });
 
     // Unlink trips / notify passengers
-    const ridePassengers = (ride.passengers || []) as Array<{
-      tripId?: unknown;
-    }>;
-    const tripIds = ridePassengers
+    const tripIds = rideRow.passengers
       .map((p) => String(p.tripId))
-      .filter((id) => Types.ObjectId.isValid(id));
-    const notificationTripIds = await Trip.find({
-      _id: { $in: tripIds },
-      status: { $ne: "cancelled" },
-    })
-      .select("_id")
-      .session(session)
-      .lean<{ _id: Types.ObjectId }[]>();
+      .filter((id) => isValidEntityId(id));
+    const notificationTrips =
+      tripIds.length > 0
+        ? await txClient.trip.findMany({
+            where: {
+              id: { in: tripIds },
+              status: { not: "cancelled" },
+            },
+            select: { id: true },
+          })
+        : [];
 
     if (tripIds.length > 0) {
-      await Trip.updateMany(
-        { _id: { $in: tripIds } },
-        {
-          $set: {
-            rideId: null,
-            status: "submitted",
-            driverId: null,
-            assignedDriver: null,
-            seatNumbers: [],
-          },
+      await txClient.trip.updateMany({
+        where: { id: { in: tripIds } },
+        data: {
+          rideId: null,
+          status: "submitted",
+          driverId: null,
+          assignedDriver: Prisma.DbNull,
+          seatNumbers: [],
         },
-        { session },
-      );
+      });
     }
 
-    await session.commitTransaction();
-    session.endSession();
-    await notifyRideCancellationPassengers({
-      rideId: String(ride._id),
-      tripIds: notificationTripIds.map((trip) => String(trip._id)),
-    });
-    return ride;
-  } catch (err) {
-    await session.abortTransaction();
-    session.endSession();
-    throw err;
-  }
+    const updatedRide = await findRideDto(rideRow.id, txClient);
+    if (!updatedRide) throw new Error("Ride not found");
+
+    return {
+      ride: updatedRide,
+      notificationTripIds: notificationTrips.map((t) => t.id),
+    };
+  };
+
+  const result = tx ? await run(tx) : await withTx(run);
+  await notifyRideCancellationPassengers({
+    rideId: result.ride.id,
+    tripIds: result.notificationTripIds,
+  });
+  return result.ride;
 }
 
 export {

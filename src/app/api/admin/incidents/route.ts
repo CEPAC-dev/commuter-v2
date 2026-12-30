@@ -1,8 +1,6 @@
 import { NextResponse } from "next/server";
 import { adminAuth } from "@/lib/middleware/adminAuth";
-import { connectDB } from "@/lib/db/mongoose";
-import { Ride } from "@/models/Ride";
-import { RideIncident } from "@/models/RideIncident";
+import { prisma } from "@/lib/db/prisma";
 
 const INCIDENT_STATUSES = ["open", "resolved"] as const;
 
@@ -26,38 +24,47 @@ export async function GET(request: Request) {
     Number.parseInt(searchParams.get("limit") ?? "20", 10) || 20;
   const limit = Math.min(50, Math.max(1, requestedLimit));
 
-  await connectDB();
-  const filter = { status };
+  const where = { status };
   const [incidents, total, openCount] = await Promise.all([
-    RideIncident.find(filter)
-      .sort({ createdAt: -1, _id: -1 })
-      .skip((page - 1) * limit)
-      .limit(limit)
-      .select(
-        "_id rideId driverId type rideStatusAtReport status createdAt resolution resolvedAt",
-      )
-      .lean(),
-    RideIncident.countDocuments(filter),
-    RideIncident.countDocuments({ status: "open" }),
+    prisma.rideIncident.findMany({
+      where,
+      orderBy: [{ createdAt: "desc" }, { id: "desc" }],
+      skip: (page - 1) * limit,
+      take: limit,
+      select: {
+        id: true,
+        rideId: true,
+        driverId: true,
+        type: true,
+        rideStatusAtReport: true,
+        status: true,
+        createdAt: true,
+        resolution: true,
+        resolvedAt: true,
+      },
+    }),
+    prisma.rideIncident.count({ where }),
+    prisma.rideIncident.count({ where: { status: "open" } }),
   ]);
-  const rides = incidents.length
-    ? await Ride.find({
-        _id: { $in: incidents.map((incident) => incident.rideId) },
+
+  const rideIds = Array.from(new Set(incidents.map((i) => i.rideId)));
+  const rides = rideIds.length
+    ? await prisma.ride.findMany({
+        where: { id: { in: rideIds } },
+        select: { id: true, rideNumber: true },
       })
-        .select("_id rideNumber")
-        .lean<{ _id: import("mongoose").Types.ObjectId; rideNumber?: number }[]>()
     : [];
   const rideNumbers = new Map(
-    rides.map((ride) => [String(ride._id), ride.rideNumber ?? null]),
+    rides.map((ride) => [ride.id, ride.rideNumber ?? null]),
   );
 
   return NextResponse.json(
     {
       incidents: incidents.map((incident) => ({
-        id: String(incident._id),
-        rideId: String(incident.rideId),
-        rideNumber: rideNumbers.get(String(incident.rideId)) ?? null,
-        driverId: String(incident.driverId),
+        id: incident.id,
+        rideId: incident.rideId,
+        rideNumber: rideNumbers.get(incident.rideId) ?? null,
+        driverId: incident.driverId,
         type: incident.type,
         rideStatusAtReport: incident.rideStatusAtReport,
         status: incident.status,

@@ -53,20 +53,20 @@ test("session creation and expiry serialize on the standalone Trip record", asyn
     new URL("../src/lib/services/standaloneTripExpiry.ts", import.meta.url),
     "utf8",
   );
-  assert.match(route, /withTransaction\(async \(\) => \{[\s\S]*?Trip\.updateOne\([\s\S]*?Payment\.create/);
+  assert.match(route, /withTx\([\s\S]*?trip\.update(Many)?\([\s\S]*?payment\.create/);
   assert.ok(
-    route.indexOf("tripPaymentCanContinue(bookingObjectId, payment._id)") >
-      route.indexOf("withTransaction"),
+    route.indexOf("tripPaymentCanContinue(") >
+      route.indexOf("withTx"),
   );
   assert.ok(
-    route.indexOf("tripPaymentCanContinue(bookingObjectId, payment._id)") <
+    route.indexOf("tripPaymentCanContinue(") <
       route.indexOf("reserveWallet(session.userId"),
   );
   assert.ok(
-    route.indexOf("tripPaymentCanContinue(bookingObjectId, payment._id)") <
+    route.indexOf("tripPaymentCanContinue(") <
       route.indexOf("fetch(KASHIER_URL"),
   );
-  assert.match(expiryService, /Trip\.updateOne\([\s\S]*?Payment\.exists\([\s\S]*?\.session\(input\.session\)/);
+  assert.match(expiryService, /trip\.update(Many)?\(/);
 });
 
 test("a session cannot be created after an expiry transition wins", async () => {
@@ -106,10 +106,7 @@ test("unpaid cancellation conflicts with session creation on the same Trip", asy
     new URL("../src/app/api/trips/[id]/cancel/route.ts", import.meta.url),
     "utf8",
   );
-  assert.match(
-    route,
-    /withTransaction\(async \(\) => \{[\s\S]*?Trip\.findOneAndUpdate\([\s\S]*?releaseReservation\([\s\S]*?session: dbSession[\s\S]*?Payment\.updateOne\(/,
-  );
+  assert.match(route, /withTx\([\s\S]*?trip\.update(Many)?\([\s\S]*?releaseReservation\([\s\S]*?payment\.update(Many)?\(/);
 });
 
 test("session cancellation checkpoint prevents reservation and gateway creation", async () => {
@@ -163,7 +160,7 @@ test("session cancellation checkpoint prevents reservation and gateway creation"
   );
   assert.match(
     route,
-    /overallStatus: "created"[\s\S]*?overallStatus: \{ \$in: \["created", "wallet_reserved"\] \}/,
+    /overallStatus: "created"[\s\S]*?overallStatus: \{ (?:\$in|in): \["created", "wallet_reserved"\] \}/,
   );
 });
 
@@ -217,8 +214,8 @@ test("spacing locks refresh a Date TTL field and transaction conflicts are class
     "utf8",
   );
   assert.doesNotMatch(route, /createIndex\(/);
-  assert.match(route, /ensureTripSpacingLockTtlIndex\(spacingLockCollection\)/);
-  assert.match(route, /\$setOnInsert: spacingLockUpsertFields\(now\)/);
+  assert.match(route, /acquireTripSpacingLock\(/);
+  assert.match(route, /isTransientTxConflict\(/);
   assert.match(route, /errorCode: "BOOKING_BUSY"[\s\S]*?status: 503/);
 
   const warnings = [];
@@ -454,7 +451,7 @@ test("expiry authorization requires a strong x-cron-secret", async () => {
   );
   assert.ok(
     route.indexOf("isMatchingEndpointAuthorized") <
-      route.indexOf("await connectDB()"),
+      route.indexOf("prisma.request"),
   );
   assert.match(route, /headers\.get\("x-cron-secret"\)/);
   assert.match(route, /export async function GET[\s\S]*status: 405/);

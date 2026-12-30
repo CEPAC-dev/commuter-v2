@@ -5,29 +5,31 @@ import {
   AdminPageHeader,
 } from "@/components/admin/layout";
 import { getSession } from "@/lib/auth/session";
-import { connectDB } from "@/lib/db/mongoose";
-import { User } from "@/models/User";
+import { prisma } from "@/lib/db/prisma";
+import { isValidEntityId } from "@/lib/db/ids";
 import { getActiveVerificationMethod } from "@/lib/auth/securityQuestion";
 import { getSecurityQuestion } from "@/lib/config/verification";
 
 export default async function AdminProfilePage() {
   const session = await getSession();
-  if (!session || session.role !== "admin") redirect("/admin/login");
+  if (!session || session.role !== "admin" || !isValidEntityId(session.userId))
+    redirect("/admin/login");
 
-  await connectDB();
   const [admin, verificationMethod] = await Promise.all([
-    User.findOne({ _id: session.userId, role: "admin" })
-      .select("name email phone securityQuestionId +securityAnswerHash")
-      .lean<{
-        name?: string;
-        email?: string;
-        phone?: string;
-        securityQuestionId?: string | null;
-        securityAnswerHash?: string | null;
-      }>(),
+    prisma.user.findFirst({
+      where: { id: session.userId, role: "admin" },
+      select: {
+        name: true,
+        email: true,
+        phone: true,
+        securityQuestionId: true,
+        securityAnswerHash: true,
+      },
+    }),
     getActiveVerificationMethod(),
   ]);
   if (!admin) redirect("/admin/login");
+
   const securityQuestion = admin.securityQuestionId
     ? getSecurityQuestion(admin.securityQuestionId)
     : null;
@@ -48,7 +50,9 @@ export default async function AdminProfilePage() {
           phone: admin.phone ?? "",
         }}
         verificationMethod={verificationMethod}
-        securityQuestion={hasSecurityQuestion ? securityQuestion?.question ?? null : null}
+        securityQuestion={
+          hasSecurityQuestion ? (securityQuestion?.question ?? null) : null
+        }
         hasSecurityQuestion={hasSecurityQuestion}
       />
     </AdminPageContainer>

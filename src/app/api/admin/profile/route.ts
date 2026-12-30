@@ -1,29 +1,44 @@
 import { NextRequest, NextResponse } from "next/server";
 import bcrypt from "bcryptjs";
+import { Prisma } from "@prisma/client";
+import { prisma } from "@/lib/db/prisma";
+import { isValidEntityId } from "@/lib/db/ids";
 import { createSession, getSession } from "@/lib/auth/session";
-import { normalizeEgyptPhone, PHONE_RULES_MESSAGE } from "@/lib/auth/validation";
-import { connectDB } from "@/lib/db/mongoose";
+import {
+  normalizeEgyptPhone,
+  PHONE_RULES_MESSAGE,
+} from "@/lib/auth/validation";
 import {
   isPasswordInput,
   normalizeEmail,
   normalizePlainText,
   validateMutationRequest,
 } from "@/lib/security/request";
-import { User } from "@/models/User";
 
 export async function GET() {
   const session = await getSession();
-  if (!session || session.role !== "admin")
+  if (!session || session.role !== "admin" || !isValidEntityId(session.userId))
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
 
-  await connectDB();
-  const admin = await User.findOne({ _id: session.userId, role: "admin" })
-    .select("name email phone profilePic")
-    .lean();
+  const admin = await prisma.user.findFirst({
+    where: { id: session.userId, role: "admin" },
+    select: { id: true, name: true, email: true, phone: true, profilePic: true },
+  });
   if (!admin)
-    return NextResponse.json({ error: "Admin account not found." }, { status: 404 });
+    return NextResponse.json(
+      { error: "Admin account not found." },
+      { status: 404 },
+    );
 
-  return NextResponse.json({ data: admin });
+  return NextResponse.json({
+    data: {
+      _id: admin.id,
+      name: admin.name,
+      email: admin.email,
+      phone: admin.phone,
+      profilePic: admin.profilePic,
+    },
+  });
 }
 
 export async function PATCH(req: NextRequest) {
@@ -31,7 +46,7 @@ export async function PATCH(req: NextRequest) {
   if (invalidRequest) return invalidRequest;
 
   const session = await getSession();
-  if (!session || session.role !== "admin")
+  if (!session || session.role !== "admin" || !isValidEntityId(session.userId))
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
 
   try {
@@ -51,21 +66,20 @@ export async function PATCH(req: NextRequest) {
     if (!phone)
       return NextResponse.json({ error: PHONE_RULES_MESSAGE }, { status: 400 });
     if (emailInput && !email)
-      return NextResponse.json({ error: "Enter a valid email address." }, { status: 400 });
+      return NextResponse.json(
+        { error: "Enter a valid email address." },
+        { status: 400 },
+      );
 
-    await connectDB();
-    const currentAdmin = await User.findOne({
-      _id: session.userId,
-      role: "admin",
-    })
-      .select("+passwordHash name email phone")
-      .lean<{
-        passwordHash?: string;
-        email?: string | null;
-        phone?: string;
-      }>();
+    const currentAdmin = await prisma.user.findFirst({
+      where: { id: session.userId, role: "admin" },
+      select: { passwordHash: true, email: true, phone: true },
+    });
     if (!currentAdmin?.passwordHash)
-      return NextResponse.json({ error: "Admin account not found." }, { status: 404 });
+      return NextResponse.json(
+        { error: "Admin account not found." },
+        { status: 404 },
+      );
 
     const contactChanged =
       currentAdmin.phone !== phone ||
@@ -73,7 +87,10 @@ export async function PATCH(req: NextRequest) {
     if (contactChanged) {
       if (!isPasswordInput(body.currentPassword))
         return NextResponse.json(
-          { error: "Enter your current password to change your contact details." },
+          {
+            error:
+              "Enter your current password to change your contact details.",
+          },
           { status: 400 },
         );
       const validPassword = await bcrypt.compare(
@@ -87,27 +104,17 @@ export async function PATCH(req: NextRequest) {
         );
     }
 
-    const fieldsToSet: Record<string, unknown> = {
-      name,
-      phone,
-      ...(currentAdmin.phone !== phone ? { phoneVerifiedAt: null } : {}),
-      ...(email ? { email } : {}),
-    };
-    const updatedAdmin = await User.findOneAndUpdate(
-      { _id: session.userId, role: "admin" },
-      {
-        $set: fieldsToSet,
-        ...(!email ? { $unset: { email: 1 } } : {}),
+    const updatedAdmin = await prisma.user.update({
+      where: { id: session.userId },
+      data: {
+        name,
+        phone,
+        email: email ?? null,
+        ...(currentAdmin.phone !== phone ? { phoneVerifiedAt: null } : {}),
       },
-      {
-        returnDocument: "after",
-        select: "name email phone profilePic",
-        runValidators: true,
-      },
-    ).lean();
+      select: { id: true, name: true, email: true, phone: true, profilePic: true },
+    });
 
-    if (!updatedAdmin)
-      return NextResponse.json({ error: "Admin account not found." }, { status: 404 });
     if ((currentAdmin.email ?? "") !== (email ?? "")) {
       await createSession({
         userId: session.userId,
@@ -115,16 +122,25 @@ export async function PATCH(req: NextRequest) {
         role: "admin",
       });
     }
-    return NextResponse.json({ data: updatedAdmin });
+
+    return NextResponse.json({
+      data: {
+        _id: updatedAdmin.id,
+        name: updatedAdmin.name,
+        email: updatedAdmin.email,
+        phone: updatedAdmin.phone,
+        profilePic: updatedAdmin.profilePic,
+      },
+    });
   } catch (error) {
     if (
-      typeof error === "object" &&
-      error !== null &&
-      "code" in error &&
-      error.code === 11000
+      error instanceof Prisma.PrismaClientKnownRequestError &&
+      error.code === "P2002"
     ) {
       return NextResponse.json(
-        { error: "That email or phone number is already used by another admin." },
+        {
+          error: "That email or phone number is already used by another admin.",
+        },
         { status: 409 },
       );
     }

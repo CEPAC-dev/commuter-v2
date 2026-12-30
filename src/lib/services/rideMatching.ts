@@ -1,7 +1,5 @@
-import { Types } from "mongoose";
-import { Availability } from "@/models/Availability";
-import { Driver } from "@/models/Driver";
-import { Ride } from "@/models/Ride";
+import { prisma, type TxClient } from "@/lib/db/prisma";
+import { isValidEntityId } from "@/lib/db/ids";
 import { getAdminSettings } from "@/lib/cancellationPolicy";
 import { isCarTypeCompatible } from "@/lib/config/driver";
 import { isRegionCode } from "@/lib/config/regions";
@@ -11,6 +9,20 @@ import {
 } from "@/lib/time/availabilityWindow";
 
 type StationPoint = { lat: number; lng: number };
+
+function toStationPoint(value: unknown): StationPoint | null {
+  if (!value || typeof value !== "object") return null;
+  const raw = value as Record<string, unknown>;
+  if (
+    typeof raw.lat === "number" &&
+    Number.isFinite(raw.lat) &&
+    typeof raw.lng === "number" &&
+    Number.isFinite(raw.lng)
+  ) {
+    return { lat: raw.lat, lng: raw.lng };
+  }
+  return null;
+}
 
 function haversineKm(first: StationPoint, second: StationPoint): number {
   const earthRadiusKm = 6371;
@@ -25,72 +37,133 @@ function haversineKm(first: StationPoint, second: StationPoint): number {
   return earthRadiusKm * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
 }
 
-export async function getEligibleDriverIds(ride: {
-  _id: unknown;
-  date: string;
-  regionCode?: string | null;
-  cityCode?: string | null;
-  startTime: string;
-  endTime: string;
-  vehicleType: string;
-  rejectedByDriverIds?: unknown[];
-  pickupStation?: StationPoint;
-  dropoffStation?: StationPoint;
-  passengers?: {
-    pickupStation?: StationPoint;
-    dropoffStation?: StationPoint;
-  }[];
-}): Promise<Types.ObjectId[]> {
+export async function getEligibleDriverIds(
+  ride: {
+    _id?: unknown;
+    id?: unknown;
+    date: string;
+    regionCode?: string | null;
+    cityCode?: string | null;
+    startTime: string;
+    endTime: string;
+    vehicleType: string;
+    rejectedByDriverIds?: unknown[];
+    driverOffers?: Array<{ driverId: string; state: string }>;
+    pickupStation?: unknown;
+    dropoffStation?: unknown;
+    passengers?: {
+      pickupStation?: unknown;
+      dropoffStation?: unknown;
+    }[];
+  },
+  tx?: TxClient,
+): Promise<string[]> {
+  const db = tx ?? prisma;
   const settings = await getAdminSettings();
   if (!isRegionCode(ride.regionCode) || !ride.cityCode) return [];
   const dayOfWeek = availabilityDayOfWeek(ride.date);
   if (!dayOfWeek) return [];
-  const availability = await Availability.find({
-    dayOfWeek,
-    active: true,
-    regionCode: ride.regionCode,
-    cityCode: ride.cityCode,
-  })
-    .select(
-      "driverId origin startNearestStation destinationNearestStation startTime endTime",
-    )
-    .lean<
-      {
-        driverId: Types.ObjectId;
-        origin: { lat: number; lng: number };
-        startNearestStation?: StationPoint | null;
-        destinationNearestStation?: StationPoint | null;
-        startTime: string;
-        endTime: string;
-      }[]
-    >();
-  const rejected = new Set((ride.rejectedByDriverIds ?? []).map(String));
-  const driverIds = availability
-    .map((item) => item.driverId)
-    .filter((id) => !rejected.has(String(id)));
-  const drivers = await Driver.find({
-    userId: { $in: driverIds },
-    verificationStatus: "verified",
-  })
-    .select("userId carType")
-    .lean<{ userId: Types.ObjectId; carType?: string }[]>();
-  const driverMap = new Map(
-    drivers.map((driver) => [String(driver.userId), driver]),
+
+  const availability = await db.availability.findMany({
+    where: {
+      dayOfWeek,
+      active: true,
+      regionCode: ride.regionCode,
+      cityCode: ride.cityCode,
+    },
+    select: {
+      driverId: true,
+      originLat: true,
+      originLng: true,
+      startNearestStation: true,
+      destinationNearestStation: true,
+      startTime: true,
+      endTime: true,
+    },
+  });
+
+  const rejected = new Set<string>([
+    ...(ride.rejectedByDriverIds ?? []).map(String),
+    ...(ride.driverOffers ?? [])
+      .filter((offer) => offer.state === "rejected")
+      .map((offer) => String(offer.driverId)),
+  ]);
+
+  const driverIds = [
+    ...new Set(
+      availability
+        .map((item) => item.driverId)
+        .filter((id) => !rejected.has(id)),
+    ),
+  ];
+  if (driverIds.length === 0) return [];
+
+  const drivers = await db.driver.findMany({
+    where: {
+      userId: { in: driverIds },
+      verificationStatus: "verified",
+    },
+    select: {
+      userId: true,
+      carType: true,
+    },
+  });
+  const driverMap = new Map(drivers.map((driver) => [driver.userId, driver]));
+
+  const rawRideId =
+    typeof ride.id === "string"
+      ? ride.id
+      : typeof ride._id === "string"
+        ? ride._id
+        : ride._id != null
+          ? String(ride._id)
+          : null;
+
+  const conflictingRides = await db.ride.findMany({
+    where: {
+      driverId: { in: driverIds },
+      date: ride.date,
+      status: { in: ["confirmed", "active"] },
+      startTime: { lt: ride.endTime },
+      endTime: { gt: ride.startTime },
+      ...(rawRideId && isValidEntityId(rawRideId)
+        ? { id: { not: rawRideId } }
+        : {}),
+    },
+    select: { driverId: true },
+  });
+  const conflictingDriverIds = new Set(
+    conflictingRides
+      .map((entry) => entry.driverId)
+      .filter((id): id is string => typeof id === "string"),
   );
-  const candidates: { id: Types.ObjectId; distance: number }[] = [];
+
+  const candidates: { id: string; distance: number }[] = [];
+  const seenCandidates = new Set<string>();
   const ridePickupStation =
-    ride.pickupStation ??
-    ride.passengers?.find((passenger) => passenger.pickupStation)
-      ?.pickupStation;
+    toStationPoint(ride.pickupStation) ??
+    ride.passengers
+      ?.map((passenger) => toStationPoint(passenger.pickupStation))
+      .find((point): point is StationPoint => point !== null) ??
+    null;
   const rideDropoffStation =
-    ride.dropoffStation ??
-    ride.passengers?.find((passenger) => passenger.dropoffStation)
-      ?.dropoffStation;
+    toStationPoint(ride.dropoffStation) ??
+    ride.passengers
+      ?.map((passenger) => toStationPoint(passenger.dropoffStation))
+      .find((point): point is StationPoint => point !== null) ??
+    null;
 
   for (const item of availability) {
-    const driver = driverMap.get(String(item.driverId));
-    if (!driver || !isCarTypeCompatible(driver.carType, ride.vehicleType))
+    if (rejected.has(item.driverId) || seenCandidates.has(item.driverId)) {
       continue;
+    }
+    const driver = driverMap.get(item.driverId);
+    if (
+      !driver ||
+      !isCarTypeCompatible(driver.carType ?? undefined, ride.vehicleType)
+    ) {
+      continue;
+    }
     if (
       !availabilityCoversTimeWindow(
         item.startTime,
@@ -98,33 +171,32 @@ export async function getEligibleDriverIds(ride: {
         ride.startTime,
         ride.endTime,
       )
-    )
+    ) {
       continue;
+    }
+    const startStation = toStationPoint(item.startNearestStation);
     if (
       settings.broadcastOriginFilter.enabled &&
       ridePickupStation &&
-      item.startNearestStation &&
-      haversineKm(ridePickupStation, item.startNearestStation) >
+      startStation &&
+      haversineKm(ridePickupStation, startStation) >
         settings.broadcastOriginFilter.radiusKm
-    )
+    ) {
       continue;
+    }
+    const destStation = toStationPoint(item.destinationNearestStation);
     if (
       settings.broadcastDestinationFilter.enabled &&
       rideDropoffStation &&
-      item.destinationNearestStation &&
-      haversineKm(rideDropoffStation, item.destinationNearestStation) >
+      destStation &&
+      haversineKm(rideDropoffStation, destStation) >
         settings.broadcastDestinationFilter.radiusKm
-    )
+    ) {
       continue;
-    const conflict = await Ride.exists({
-      driverId: item.driverId,
-      date: ride.date,
-      status: { $in: ["confirmed", "active"] },
-      startTime: { $lt: ride.endTime },
-      endTime: { $gt: ride.startTime },
-      _id: { $ne: ride._id },
-    });
-    if (conflict) continue;
+    }
+    if (conflictingDriverIds.has(item.driverId)) continue;
+
+    seenCandidates.add(item.driverId);
     candidates.push({
       id: item.driverId,
       distance: 0,

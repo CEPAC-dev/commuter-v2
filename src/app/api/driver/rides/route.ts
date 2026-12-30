@@ -1,6 +1,5 @@
 import { NextResponse } from "next/server";
 import { getSession } from "@/lib/auth/session";
-import { connectDB } from "@/lib/db/mongoose";
 import { listDriverRideOffers } from "@/lib/services/rideService";
 
 export async function GET() {
@@ -15,7 +14,6 @@ export async function GET() {
     );
   }
 
-  await connectDB();
   const offers = await listDriverRideOffers(session.userId);
 
   return NextResponse.json(

@@ -239,7 +239,7 @@ test("settlement updates only non-cancelled children and logs amount mismatch on
   );
   assert.match(
     source,
-    /status:\s*\{\s*\$ne:\s*"cancelled"\s*\}[\s\S]*?\$set:\s*\{\s*paymentStatus:\s*"paid"/,
+    /status:\s*\{\s*(?:\$ne|not):\s*"cancelled"\s*\}[\s\S]*?paymentStatus:\s*"paid"/,
   );
   assert.match(source, /status:\s*"pending_payment"/);
   assert.match(source, /event:\s*"settlement_amount_mismatch"/);

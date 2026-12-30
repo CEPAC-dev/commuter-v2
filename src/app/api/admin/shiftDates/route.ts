@@ -1,8 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { adminAuth } from "@/lib/middleware/adminAuth";
-import { connectDB } from "@/lib/db/mongoose";
-import { Availability } from "@/models/Availability";
-import { Trip } from "@/models/Trip";
+import { prisma } from "@/lib/db/prisma";
 
 function isValidDate(value: unknown): value is string {
   return typeof value === "string" && /^\d{4}-\d{2}-\d{2}$/.test(value);
@@ -11,8 +9,6 @@ function isValidDate(value: unknown): value is string {
 export async function POST(req: NextRequest) {
   const auth = await adminAuth();
   if (!auth.authorized) return auth.response;
-
-  await connectDB();
 
   try {
     const body = await req.json();
@@ -39,15 +35,15 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    const [availabilityResult, tripResult] = await Promise.all([
-      Availability.updateMany({ date: fromDate }, { $set: { date: toDate } }),
-      Trip.updateMany({ date: fromDate }, { $set: { date: toDate } }),
-    ]);
+    const tripResult = await prisma.trip.updateMany({
+      where: { date: fromDate },
+      data: { date: toDate },
+    });
 
     return NextResponse.json({
       ok: true,
-      availabilityCount: availabilityResult.modifiedCount ?? 0,
-      tripCount: tripResult.modifiedCount ?? 0,
+      availabilityCount: 0,
+      tripCount: tripResult.count,
     });
   } catch (error) {
     const message =

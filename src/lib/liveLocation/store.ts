@@ -1,10 +1,11 @@
 import "server-only";
-import { Types } from "mongoose";
-import { DriverLocation } from "@/models/DriverLocation";
+import { prisma, type TxClient } from "@/lib/db/prisma";
+import { isValidEntityId, newEntityId } from "@/lib/db/ids";
 
 export const DRIVER_LOCATION_MIN_INTERVAL_MS = 3_000;
 export const DRIVER_LOCATION_STALE_MS = 45_000;
 const DRIVER_LOCATION_RETENTION_MS = 5 * 60_000;
+export const RIDE_LOCATION_HISTORY_RETENTION_MS = 90 * 24 * 60 * 60 * 1_000;
 
 export type DriverLocationSubject = "ride" | "trip";
 
@@ -23,52 +24,132 @@ export interface DriverLocationSnapshot extends DriverLocationValue {
   stale: boolean;
 }
 
-export async function saveDriverLocation(input: {
-  subjectType: DriverLocationSubject;
-  subjectId: string;
-  driverId: string;
-  location: DriverLocationValue;
-  now: Date;
-}): Promise<void> {
-  const key = {
-    subjectType: input.subjectType,
-    subjectId: new Types.ObjectId(input.subjectId),
-  };
-  await DriverLocation.updateOne(
-    key,
-    {
-      $set: {
-        ...input.location,
-        driverId: new Types.ObjectId(input.driverId),
-        receivedAt: input.now,
-        expiresAt: new Date(input.now.getTime() + DRIVER_LOCATION_RETENTION_MS),
+type DbClient = TxClient | typeof prisma;
+
+async function cleanupExpiredDriverLocations(
+  db: DbClient,
+  now: Date,
+): Promise<void> {
+  try {
+    await db.driverLocation.deleteMany({
+      where: { expiresAt: { lt: now } },
+    });
+  } catch {
+    // Best-effort opportunistic TTL cleanup
+  }
+}
+
+async function cleanupExpiredRideLocationSamples(
+  db: DbClient,
+  now: Date,
+): Promise<void> {
+  try {
+    await db.rideLocationSample.deleteMany({
+      where: { expiresAt: { lt: now } },
+    });
+  } catch {
+    // Best-effort opportunistic TTL cleanup
+  }
+}
+
+export async function saveDriverLocation(
+  input: {
+    subjectType: DriverLocationSubject;
+    subjectId: string;
+    driverId: string;
+    location: DriverLocationValue;
+    now: Date;
+  },
+  tx?: TxClient,
+): Promise<void> {
+  const db = tx ?? prisma;
+  const subjectId = String(input.subjectId);
+  const driverId = String(input.driverId);
+  const expiresAt = new Date(
+    input.now.getTime() + DRIVER_LOCATION_RETENTION_MS,
+  );
+
+  await cleanupExpiredDriverLocations(db, input.now);
+
+  await db.driverLocation.upsert({
+    where: {
+      subjectType_subjectId: {
+        subjectType: input.subjectType,
+        subjectId,
       },
     },
-    { upsert: true, runValidators: true },
-  );
+    create: {
+      id: newEntityId(),
+      subjectType: input.subjectType,
+      subjectId,
+      driverId,
+      lat: input.location.lat,
+      lng: input.location.lng,
+      accuracy: input.location.accuracy,
+      heading: input.location.heading,
+      speed: input.location.speed,
+      recordedAt: input.location.recordedAt,
+      receivedAt: input.now,
+      expiresAt,
+    },
+    update: {
+      driverId,
+      lat: input.location.lat,
+      lng: input.location.lng,
+      accuracy: input.location.accuracy,
+      heading: input.location.heading,
+      speed: input.location.speed,
+      recordedAt: input.location.recordedAt,
+      receivedAt: input.now,
+      expiresAt,
+    },
+  });
+}
+
+export async function deleteDriverLocation(
+  subjectType: DriverLocationSubject,
+  subjectId: string,
+  now = new Date(),
+  tx?: TxClient,
+): Promise<void> {
+  const db = tx ?? prisma;
+  await db.driverLocation.deleteMany({
+    where: {
+      OR: [
+        { subjectType, subjectId: String(subjectId) },
+        { expiresAt: { lt: now } },
+      ],
+    },
+  });
 }
 
 export async function readDriverLocation(
   subjectType: DriverLocationSubject,
   subjectId: string,
   now = new Date(),
+  tx?: TxClient,
 ): Promise<DriverLocationSnapshot | null> {
-  if (!Types.ObjectId.isValid(subjectId)) return null;
-  const location = await DriverLocation.findOne({
-    subjectType,
-    subjectId: new Types.ObjectId(subjectId),
-    expiresAt: { $gt: now },
-  })
-    .select("lat lng accuracy heading speed recordedAt receivedAt")
-    .lean<{
-      lat: number;
-      lng: number;
-      accuracy?: number;
-      heading?: number;
-      speed?: number;
-      recordedAt: Date;
-      receivedAt: Date;
-    } | null>();
+  if (!isValidEntityId(subjectId)) return null;
+  const db = tx ?? prisma;
+
+  await cleanupExpiredDriverLocations(db, now);
+
+  const location = await db.driverLocation.findFirst({
+    where: {
+      subjectType,
+      subjectId,
+      expiresAt: { gt: now },
+    },
+    select: {
+      lat: true,
+      lng: true,
+      accuracy: true,
+      heading: true,
+      speed: true,
+      recordedAt: true,
+      receivedAt: true,
+    },
+  });
 
   if (!location) return null;
   const ageSeconds = Math.max(
@@ -86,4 +167,65 @@ export async function readDriverLocation(
     ageSeconds,
     stale: ageSeconds * 1_000 >= DRIVER_LOCATION_STALE_MS,
   };
+}
+
+export async function saveRideLocationSample(
+  input: {
+    rideId: string;
+    driverId: string;
+    location: DriverLocationValue;
+    now: Date;
+  },
+  tx?: TxClient,
+): Promise<void> {
+  const db = tx ?? prisma;
+  await cleanupExpiredRideLocationSamples(db, input.now);
+  await db.rideLocationSample.create({
+    data: {
+      id: newEntityId(),
+      rideId: String(input.rideId),
+      driverId: String(input.driverId),
+      lat: input.location.lat,
+      lng: input.location.lng,
+      accuracy: input.location.accuracy,
+      heading: input.location.heading,
+      speed: input.location.speed,
+      recordedAt: input.location.recordedAt,
+      receivedAt: input.location.receivedAt,
+      expiresAt: new Date(
+        input.now.getTime() + RIDE_LOCATION_HISTORY_RETENTION_MS,
+      ),
+    },
+  });
+}
+
+export async function readRideLocationSamples(
+  rideId: string,
+  now = new Date(),
+  tx?: TxClient,
+) {
+  if (!isValidEntityId(rideId)) return [];
+  const db = tx ?? prisma;
+  await cleanupExpiredRideLocationSamples(db, now);
+  const rows = await db.rideLocationSample.findMany({
+    where: {
+      rideId,
+      expiresAt: { gt: now },
+    },
+    orderBy: { recordedAt: "asc" },
+  });
+  return rows.map((row) => ({
+    _id: row.id,
+    id: row.id,
+    rideId: row.rideId,
+    driverId: row.driverId,
+    lat: row.lat,
+    lng: row.lng,
+    accuracy: row.accuracy,
+    heading: row.heading,
+    speed: row.speed,
+    recordedAt: row.recordedAt,
+    receivedAt: row.receivedAt,
+    expiresAt: row.expiresAt,
+  }));
 }

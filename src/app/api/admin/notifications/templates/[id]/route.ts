@@ -1,8 +1,9 @@
 import { NextRequest, NextResponse } from "next/server";
-import { isValidObjectId } from "mongoose";
+import type { Prisma } from "@prisma/client";
 import { adminAuth } from "@/lib/middleware/adminAuth";
-import { connectDB } from "@/lib/db/mongoose";
-import { NotificationTemplate } from "@/models/NotificationTemplate";
+import { prisma } from "@/lib/db/prisma";
+import { isValidEntityId } from "@/lib/db/ids";
+import { mapNotificationTemplateToDto } from "@/lib/repositories/comms.repo";
 
 export async function PATCH(
   req: NextRequest,
@@ -11,10 +12,11 @@ export async function PATCH(
   const auth = await adminAuth();
   if (!auth.authorized) return auth.response;
   const { id } = await params;
-  if (!isValidObjectId(id))
+  if (!isValidEntityId(id))
     return NextResponse.json({ error: "Invalid template id" }, { status: 400 });
+
   const body = await req.json();
-  const update: Record<string, string> = {};
+  const data: Prisma.NotificationTemplateUpdateInput = {};
   for (const key of [
     "name",
     "title",
@@ -26,18 +28,23 @@ export async function PATCH(
     "linkUrl",
     "linkLabel",
     "linkLabelAr",
-  ]) {
-    if (typeof body[key] === "string") update[key] = body[key].trim();
+  ] as const) {
+    if (typeof body[key] === "string") {
+      data[key] = body[key].trim();
+    }
   }
-  await connectDB();
-  const template = await NotificationTemplate.findOneAndUpdate(
-    { _id: id, createdBy: auth.userId },
-    { $set: update },
-    { returnDocument: "after", runValidators: true },
-  ).lean();
-  if (!template)
+
+  const updated = await prisma.notificationTemplate.updateMany({
+    where: { id, createdById: auth.userId },
+    data,
+  });
+  if (updated.count === 0)
     return NextResponse.json({ error: "Template not found" }, { status: 404 });
-  return NextResponse.json({ data: { ...template, id: String(template._id) } });
+
+  const template = await prisma.notificationTemplate.findUniqueOrThrow({
+    where: { id },
+  });
+  return NextResponse.json({ data: mapNotificationTemplateToDto(template) });
 }
 
 export async function DELETE(
@@ -47,14 +54,13 @@ export async function DELETE(
   const auth = await adminAuth();
   if (!auth.authorized) return auth.response;
   const { id } = await params;
-  if (!isValidObjectId(id))
+  if (!isValidEntityId(id))
     return NextResponse.json({ error: "Invalid template id" }, { status: 400 });
-  await connectDB();
-  const result = await NotificationTemplate.deleteOne({
-    _id: id,
-    createdBy: auth.userId,
+
+  const result = await prisma.notificationTemplate.deleteMany({
+    where: { id, createdById: auth.userId },
   });
-  if (!result.deletedCount)
+  if (!result.count)
     return NextResponse.json({ error: "Template not found" }, { status: 404 });
   return NextResponse.json({ success: true });
 }

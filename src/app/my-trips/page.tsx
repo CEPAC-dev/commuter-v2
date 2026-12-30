@@ -25,7 +25,6 @@ import {
 } from "@/lib/i18n";
 import { isSharedVehicle } from "@/lib/geo/stations";
 import { getSession } from "@/lib/auth/session";
-import { connectDB } from "@/lib/db/mongoose";
 import {
   listUserTrips,
   listDriverTrips,
@@ -817,7 +816,7 @@ export default async function MyTripsPage({
   const session = await getSession();
   if (!session) redirect("/login?redirect=/my-trips");
   if (session.role === "admin") redirect("/admin/dashboard");
-  const [locale] = await Promise.all([getServerLocale(), connectDB()]);
+  const locale = await getServerLocale();
 
   const isDriver = session.role === "driver";
   const isPassenger = !isDriver;

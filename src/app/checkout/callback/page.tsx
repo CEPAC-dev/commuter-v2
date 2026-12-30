@@ -3,7 +3,7 @@ import { redirect } from "next/navigation";
 import { CheckCircle, Clock, XCircle, ArrowRight } from "lucide-react";
 import { getSession } from "@/lib/auth/session";
 import { getBookingStatus } from "@/lib/services/booking-status";
-import { Types } from "mongoose";
+import { isValidEntityId } from "@/lib/db/ids";
 import { verifyAndSettleBooking } from "@/lib/payments/kashier";
 
 interface SearchParams {
@@ -27,7 +27,7 @@ export default async function CallbackPage({
 
   const { bookingId, paymentId, status: kashierStatus } = await searchParams;
 
-  if (!bookingId || !Types.ObjectId.isValid(bookingId)) {
+  if (!bookingId || !isValidEntityId(bookingId)) {
     redirect("/my-trips");
   }
 

@@ -1,13 +1,10 @@
 import { NextRequest, NextResponse } from "next/server";
-import { Types } from "mongoose";
 import { adminAuth } from "@/lib/middleware/adminAuth";
-import { connectDB } from "@/lib/db/mongoose";
-import { Request } from "@/models/Request";
-import { Trip } from "@/models/Trip";
-import { PromoCode } from "@/models/PromoCode";
+import { prisma } from "@/lib/db/prisma";
+import { isValidEntityId } from "@/lib/db/ids";
+import { fromMinor } from "@/lib/db/money";
 import { getCairoNowParts } from "@/lib/cancellationPolicy";
 import {
-  WAITING_LIST_PASSENGER_SELECT,
   countWaitingListRows,
   hasPastWaitingListTrip,
   mapWaitingListRequest,
@@ -17,6 +14,7 @@ import {
   type WaitingListRequestRecord,
   type WaitingListTripRecord,
 } from "@/lib/admin/waitingList";
+
 export const dynamic = "force-dynamic";
 
 export async function GET(req: NextRequest) {
@@ -33,29 +31,108 @@ export async function GET(req: NextRequest) {
       ? Math.min(requestedLimit, 50)
       : 20;
 
-  await connectDB();
-
-  const query = { status: "waiting_list" };
   const fetchLimit = page * limit;
-  const [requests, standaloneTrips, requestCount, tripCount] =
+  const [requestRows, standaloneTripRows, requestCount, tripCount] =
     await Promise.all([
-      Request.find(query)
-        .select("_id userId dates amountEgp note tripIds createdAt")
-        .populate({ path: "userId", select: WAITING_LIST_PASSENGER_SELECT })
-        .sort({ createdAt: 1, _id: 1 })
-        .limit(fetchLimit)
-        .lean(),
-      Trip.find({ ...query, requestId: null })
-        .select(
-          "_id userId requestId date pickup dropoff pickupTime arrivalTime vehicleType numberOfPassengers priceEgp appliedPromoCode note createdAt status",
-        )
-        .populate({ path: "userId", select: WAITING_LIST_PASSENGER_SELECT })
-        .sort({ createdAt: 1, _id: 1 })
-        .limit(fetchLimit)
-        .lean(),
-      Request.countDocuments(query),
-      Trip.countDocuments({ ...query, requestId: null }),
+      prisma.request.findMany({
+        where: { status: "waiting_list" },
+        select: {
+          id: true,
+          userId: true,
+          dates: true,
+          amountMinor: true,
+          note: true,
+          createdAt: true,
+          user: {
+            select: { name: true, phone: true, email: true },
+          },
+          trips: {
+            select: { id: true },
+          },
+        },
+        orderBy: [{ createdAt: "asc" }, { id: "asc" }],
+        take: fetchLimit,
+      }),
+      prisma.trip.findMany({
+        where: { status: "waiting_list", requestId: null },
+        select: {
+          id: true,
+          userId: true,
+          requestId: true,
+          date: true,
+          pickupAddress: true,
+          pickupLat: true,
+          pickupLng: true,
+          dropoffAddress: true,
+          dropoffLat: true,
+          dropoffLng: true,
+          pickupTime: true,
+          arrivalTime: true,
+          vehicleType: true,
+          numberOfPassengers: true,
+          priceMinor: true,
+          appliedPromoCodeId: true,
+          note: true,
+          createdAt: true,
+          status: true,
+          user: {
+            select: { name: true, phone: true, email: true },
+          },
+        },
+        orderBy: [{ createdAt: "asc" }, { id: "asc" }],
+        take: fetchLimit,
+      }),
+      prisma.request.count({ where: { status: "waiting_list" } }),
+      prisma.trip.count({ where: { status: "waiting_list", requestId: null } }),
     ]);
+
+  const requests = requestRows.map((request) => ({
+    _id: request.id,
+    userId: request.user
+      ? ({
+          name: request.user.name,
+          phone: request.user.phone,
+          email: request.user.email ?? undefined,
+        } satisfies WaitingListPassengerRecord)
+      : null,
+    dates: request.dates,
+    amountEgp: fromMinor(request.amountMinor),
+    note: request.note,
+    tripIds: request.trips.map((t) => t.id),
+    createdAt: request.createdAt,
+  }));
+
+  const standaloneTrips = standaloneTripRows.map((trip) => ({
+    _id: trip.id,
+    userId: trip.user
+      ? ({
+          name: trip.user.name,
+          phone: trip.user.phone,
+          email: trip.user.email ?? undefined,
+        } satisfies WaitingListPassengerRecord)
+      : null,
+    requestId: trip.requestId,
+    date: trip.date,
+    pickup: {
+      address: trip.pickupAddress,
+      lat: trip.pickupLat,
+      lng: trip.pickupLng,
+    },
+    dropoff: {
+      address: trip.dropoffAddress,
+      lat: trip.dropoffLat,
+      lng: trip.dropoffLng,
+    },
+    pickupTime: trip.pickupTime,
+    arrivalTime: trip.arrivalTime,
+    vehicleType: trip.vehicleType,
+    numberOfPassengers: trip.numberOfPassengers,
+    priceEgp: fromMinor(trip.priceMinor),
+    appliedPromoCode: trip.appliedPromoCodeId,
+    note: trip.note ?? undefined,
+    createdAt: trip.createdAt,
+    status: trip.status,
+  }));
 
   const rows = [
     ...requests.map((request) => ({
@@ -71,45 +148,96 @@ export async function GET(req: NextRequest) {
   const selectedRequestIds = selectedRows
     .filter((row) => row.kind === "request")
     .map((row) => row.record._id);
-  const legacyTrips = selectedRequestIds.length
-    ? await Trip.find({
-        requestId: { $in: selectedRequestIds },
-        status: { $ne: "cancelled" },
+
+  const legacyTripRows = selectedRequestIds.length
+    ? await prisma.trip.findMany({
+        where: {
+          requestId: { in: selectedRequestIds },
+          status: { not: "cancelled" },
+        },
+        select: {
+          id: true,
+          requestId: true,
+          date: true,
+          pickupAddress: true,
+          pickupLat: true,
+          pickupLng: true,
+          dropoffAddress: true,
+          dropoffLat: true,
+          dropoffLng: true,
+          pickupTime: true,
+          arrivalTime: true,
+          vehicleType: true,
+          numberOfPassengers: true,
+          preferedGender: true,
+          priceMinor: true,
+          appliedPromoCodeId: true,
+          status: true,
+        },
+        orderBy: [{ date: "asc" }, { cycleIndex: "asc" }],
       })
-        .select(
-          "_id requestId date pickup dropoff pickupTime arrivalTime vehicleType numberOfPassengers preferedGender priceEgp appliedPromoCode status",
-        )
-        .sort({ date: 1, cycleIndex: 1 })
-        .lean()
     : [];
+
+  const legacyTrips = legacyTripRows.map((trip) => ({
+    _id: trip.id,
+    requestId: trip.requestId,
+    date: trip.date,
+    pickup: {
+      address: trip.pickupAddress,
+      lat: trip.pickupLat,
+      lng: trip.pickupLng,
+    },
+    dropoff: {
+      address: trip.dropoffAddress,
+      lat: trip.dropoffLat,
+      lng: trip.dropoffLng,
+    },
+    pickupTime: trip.pickupTime,
+    arrivalTime: trip.arrivalTime,
+    vehicleType: trip.vehicleType,
+    numberOfPassengers: trip.numberOfPassengers,
+    preferedGender: trip.preferedGender,
+    priceEgp: fromMinor(trip.priceMinor),
+    appliedPromoCode: trip.appliedPromoCodeId,
+    status: trip.status,
+  }));
+
   const promoIds = [
-    ...legacyTrips.map((trip) => trip.appliedPromoCode),
-    ...selectedRows
-      .filter((row) => row.kind === "trip")
-      .map((row) => row.record.appliedPromoCode),
-  ].filter(
-    (promoId): promoId is Types.ObjectId => promoId instanceof Types.ObjectId,
-  );
+    ...new Set(
+      [
+        ...legacyTrips.map((trip) => trip.appliedPromoCode),
+        ...selectedRows
+          .filter((row) => row.kind === "trip")
+          .map((row) => row.record.appliedPromoCode),
+      ].filter(
+        (promoId): promoId is string =>
+          typeof promoId === "string" && isValidEntityId(promoId),
+      ),
+    ),
+  ];
+
   const promoCodes = promoIds.length
-    ? await PromoCode.find({ _id: { $in: promoIds } })
-        .select("_id code")
-        .lean()
+    ? await prisma.promoCode.findMany({
+        where: { id: { in: promoIds } },
+        select: { id: true, code: true },
+      })
     : [];
   const promoCodeById = new Map(
-    promoCodes.map((promo) => [String(promo._id), promo.code]),
+    promoCodes.map((promo) => [promo.id, promo.code]),
   );
+
   const tripsByRequest = new Map<string, WaitingListTripRecord[]>();
   for (const trip of legacyTrips) {
     const requestId = String(trip.requestId);
     const groupedTrips = tripsByRequest.get(requestId) ?? [];
-    groupedTrips.push(trip as unknown as WaitingListTripRecord);
+    groupedTrips.push(trip);
     tripsByRequest.set(requestId, groupedTrips);
   }
 
   const cairoNow = getCairoNowParts();
   const data = selectedRows.map((row) => {
     if (row.kind === "trip") {
-      const trip = row.record as unknown as WaitingListTripRecord & {
+      const trip = row.record as WaitingListTripRecord & {
         createdAt: Date | string;
       };
       const promoCode = trip.appliedPromoCode
@@ -126,7 +254,7 @@ export async function GET(req: NextRequest) {
       });
     }
 
-    const request = row.record as unknown as WaitingListRequestRecord & {
+    const request = row.record as WaitingListRequestRecord & {
       userId: WaitingListPassengerRecord | null;
     };
     const requestTrips = tripsByRequest.get(String(request._id)) ?? [];

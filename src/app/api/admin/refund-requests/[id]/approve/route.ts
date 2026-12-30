@@ -1,26 +1,37 @@
 import { NextResponse } from "next/server";
+import type {
+  PaymentGatewayLegStatus,
+  PaymentOverallStatus,
+  PaymentWalletLegStatus,
+  Prisma,
+} from "@prisma/client";
 import { getSession } from "@/lib/auth/session";
-import { connectDB } from "@/lib/db/mongoose";
-import { RefundRequest } from "@/models/RefundRequest";
-import { Trip } from "@/models/Trip";
-import { Payment } from "@/models/Payment";
-import { Request } from "@/models/Request";
-import { WalletTransaction } from "@/models/WalletTransaction";
-import { Log } from "@/models/Log";
-import { Types } from "mongoose";
+import { prisma } from "@/lib/db/prisma";
+import { isValidEntityId, newEntityId } from "@/lib/db/ids";
+import { fromMinor, toMinor } from "@/lib/db/money";
+import {
+  addUniqueString,
+  appendPaymentTimeline,
+  mapRefundRequestToDto,
+  mergeJsonRecord,
+} from "@/lib/repositories/ledger.repo";
 import {
   disburseLegacyWalletRefund,
   disburseTripRefund,
 } from "@/lib/payments/refundDisbursement";
 import { reconcileRequestSummary } from "@/lib/payments/requestReconciliation";
 
-type ClaimedRefundRequest = {
-  _id: { toString(): string };
-  tripId: Types.ObjectId;
-  passengerId: Types.ObjectId;
-  refundAmount: number;
-  tier: string;
-};
+interface TripAdminRefundJson {
+  status?: string;
+  refundAmountEgp?: number;
+  compensationAmountEgp?: number;
+  retryAllowed?: boolean;
+}
+
+function asAdminRefund(val: Prisma.JsonValue | null): TripAdminRefundJson | null {
+  if (!val || typeof val !== "object" || Array.isArray(val)) return null;
+  return val as unknown as TripAdminRefundJson;
+}
 
 export async function POST(
   _req: Request,
@@ -32,8 +43,16 @@ export async function POST(
   }
 
   const { id } = await params;
-  await connectDB();
-  const refundRequest = await RefundRequest.findById(id).lean();
+  if (!isValidEntityId(id)) {
+    return NextResponse.json(
+      { error: "Invalid refund request ID." },
+      { status: 400 },
+    );
+  }
+
+  const refundRequest = await prisma.refundRequest.findUnique({
+    where: { id },
+  });
   if (!refundRequest) {
     return NextResponse.json(
       { error: "Refund request not found or has already been reviewed." },
@@ -41,45 +60,47 @@ export async function POST(
     );
   }
 
-  const trip = await Trip.findById(refundRequest.tripId).lean<{
-    _id: Types.ObjectId;
-    userId: Types.ObjectId;
-    requestId?: Types.ObjectId | null;
-    priceEgp: number;
-    status: string;
-    paymentStatus: string;
-    adminRefund?: {
-      status?: string;
-      refundAmountEgp?: number;
-      compensationAmountEgp?: number;
-      retryAllowed?: boolean;
-    } | null;
-  } | null>();
-  if (!trip) {
+  const tripRow = await prisma.trip.findUnique({
+    where: { id: refundRequest.tripId },
+    select: {
+      id: true,
+      userId: true,
+      requestId: true,
+      priceMinor: true,
+      status: true,
+      paymentStatus: true,
+      adminRefund: true,
+      cancellation: true,
+    },
+  });
+  if (!tripRow) {
     return NextResponse.json({ error: "Trip not found." }, { status: 404 });
   }
 
-  const bookingId = trip.requestId ?? trip._id;
-  const payment = await Payment.findOne({
-    bookingId,
-    overallStatus: { $in: ["paid", "partially_refunded"] },
-  })
-    .sort({ createdAt: -1 })
-    .lean();
+  const tripPriceEgp = fromMinor(tripRow.priceMinor);
+  const tripAdminRefund = asAdminRefund(tripRow.adminRefund);
+  const bookingId = tripRow.requestId ?? tripRow.id;
+
+  const payment = await prisma.payment.findFirst({
+    where: {
+      bookingId,
+      overallStatus: { in: ["paid", "partially_refunded"] },
+    },
+    orderBy: { createdAt: "desc" },
+  });
+
   if (!payment) {
-    const parentRequest = trip.requestId
-      ? await Request.findById(trip.requestId)
-          .select("status paymentStatus amountEgp")
-          .lean<{
-            status: string;
-            paymentStatus: string;
-            amountEgp: number;
-          } | null>()
+    const parentRequest = tripRow.requestId
+      ? await prisma.request.findUnique({
+          where: { id: tripRow.requestId },
+          select: { status: true, paymentStatus: true, amountMinor: true },
+        })
       : null;
     const legacyPaid =
-      trip.paymentStatus === "paid" ||
+      tripRow.paymentStatus === "paid" ||
       parentRequest?.paymentStatus === "paid" ||
       parentRequest?.paymentStatus === "partially_refunded";
+
     if (!legacyPaid || refundRequest.status !== "pending") {
       return NextResponse.json(
         {
@@ -89,120 +110,127 @@ export async function POST(
         { status: 409 },
       );
     }
-    const amountEgp = Number(refundRequest.refundAmount);
+
+    const amountEgp = fromMinor(refundRequest.refundMinor);
     if (
       !Number.isSafeInteger(amountEgp) ||
       amountEgp < 0 ||
-      amountEgp > trip.priceEgp
+      amountEgp > tripPriceEgp
     ) {
       return NextResponse.json(
         { error: "Refund exceeds the remaining Trip amount." },
         { status: 409 },
       );
     }
-    const claimedLegacyRequest = await RefundRequest.findOneAndUpdate(
-      { _id: id, status: "pending" },
-      {
-        $set: {
-          status: "approved",
-          reviewedAt: new Date(),
-          reviewedBy: session.userId,
-        },
+
+    const now = new Date();
+    const claimed = await prisma.refundRequest.updateMany({
+      where: { id, status: "pending" },
+      data: {
+        status: "approved",
+        reviewedAt: now,
+        reviewedById: session.userId,
       },
-      { returnDocument: "after" },
-    ).lean<ClaimedRefundRequest | null>();
-    if (!claimedLegacyRequest) {
+    });
+    if (claimed.count !== 1) {
       return NextResponse.json(
         { error: "Refund request not found or has already been reviewed." },
         { status: 409 },
       );
     }
+    const claimedLegacyRow = await prisma.refundRequest.findUniqueOrThrow({
+      where: { id },
+    });
 
-    const bookingId = String(trip.requestId ?? trip._id);
-    const operationId = `legacy:${bookingId}:${trip._id}`;
+    const operationId = `legacy:${bookingId}:${tripRow.id}`;
     let legacyRefund;
     try {
       legacyRefund = await disburseLegacyWalletRefund({
         operationId,
-        userId: String(claimedLegacyRequest.passengerId),
+        userId: claimedLegacyRow.passengerId,
         bookingId,
-        tripId: String(trip._id),
+        tripId: tripRow.id,
         amountEgp,
-        reason: `Passenger cancellation (${claimedLegacyRequest.tier})`,
+        reason: `Passenger cancellation (${claimedLegacyRow.tier})`,
       });
     } catch (error) {
-      await RefundRequest.updateOne(
-        { _id: id, status: "approved", reviewedBy: session.userId },
-        {
-          $set: { status: "pending" },
-          $unset: { reviewedAt: 1, reviewedBy: 1 },
+      await prisma.refundRequest.updateMany({
+        where: { id, status: "approved", reviewedById: session.userId },
+        data: {
+          status: "pending",
+          reviewedAt: null,
+          reviewedById: null,
         },
-      );
+      });
       throw error;
     }
 
-    await Trip.updateOne(
-      { _id: trip._id },
-      {
-        $set: {
-          "cancellation.refundStatus": "approved",
-          ...(legacyRefund.amountEgp >= trip.priceEgp
-            ? { paymentStatus: "refunded" }
-            : {}),
-        },
-      },
-    );
-    if (trip.requestId && parentRequest) {
-      const requestRefunds = await WalletTransaction.aggregate<{
-        amountEgp: number;
-      }>([
-        {
-          $match: {
-            bookingId: trip.requestId,
-            type: "refund",
-            status: "completed",
-          },
-        },
-        { $group: { _id: null, amountEgp: { $sum: "$amountEgp" } } },
-      ]);
-      const totalRefunded = requestRefunds[0]?.amountEgp ?? 0;
-      await Request.updateOne(
-        { _id: trip.requestId },
-        {
-          $set: {
-            paymentStatus:
-              totalRefunded >= parentRequest.amountEgp
-                ? "refunded"
-                : "partially_refunded",
-          },
-        },
-      );
-      await reconcileRequestSummary(String(trip.requestId));
-    }
-    await Log.create({
-      actor: session.userId,
-      actorType: "admin",
-      action: "refund_request_approved",
-      target: String(claimedLegacyRequest._id),
-      targetType: "refund_request",
-      details: {
-        tripId: trip._id,
-        passengerId: claimedLegacyRequest.passengerId,
-        refundAmount: amountEgp,
-        tier: claimedLegacyRequest.tier,
-        legacyWalletRefund: true,
+    await prisma.trip.update({
+      where: { id: tripRow.id },
+      data: {
+        cancellation: mergeJsonRecord(tripRow.cancellation, {
+          refundStatus: "approved",
+        }),
+        ...(legacyRefund.amountEgp >= tripPriceEgp
+          ? { paymentStatus: "refunded" }
+          : {}),
       },
     });
+
+    if (tripRow.requestId && parentRequest) {
+      const requestRefunds = await prisma.walletTransaction.aggregate({
+        where: {
+          bookingId: tripRow.requestId,
+          type: "refund",
+          status: "completed",
+        },
+        _sum: { amountMinor: true },
+      });
+      const totalRefundedMinor = requestRefunds._sum.amountMinor ?? BigInt(0);
+      await prisma.request.update({
+        where: { id: tripRow.requestId },
+        data: {
+          paymentStatus:
+            totalRefundedMinor >= parentRequest.amountMinor
+              ? "refunded"
+              : "partially_refunded",
+        },
+      });
+      await reconcileRequestSummary(tripRow.requestId);
+    }
+
+    await prisma.auditLog.create({
+      data: {
+        id: newEntityId(),
+        tripId: tripRow.id,
+        userId: claimedLegacyRow.passengerId,
+        status: "approved",
+        action: "refund_request_approved",
+        description: `Legacy refund request ${claimedLegacyRow.id} approved.`,
+        actorType: "admin",
+        actorId: session.userId,
+        metadata: {
+          refundRequestId: claimedLegacyRow.id,
+          tripId: tripRow.id,
+          passengerId: claimedLegacyRow.passengerId,
+          refundAmount: amountEgp,
+          tier: claimedLegacyRow.tier,
+          legacyWalletRefund: true,
+        },
+      },
+    });
+
     return NextResponse.json({
       success: true,
       message: `Legacy refund approved. ${legacyRefund.amountEgp} EGP credited to the passenger wallet.`,
-      refundRequest: claimedLegacyRequest,
+      refundRequest: mapRefundRequestToDto(claimedLegacyRow),
     });
   }
+
   const isRetry =
     refundRequest.status === "approved" &&
-    trip.adminRefund?.status === "failed" &&
-    trip.adminRefund.retryAllowed === true;
+    tripAdminRefund?.status === "failed" &&
+    tripAdminRefund.retryAllowed === true;
   if (refundRequest.status !== "pending" && !isRetry) {
     return NextResponse.json(
       { error: "This refund is not pending or safely retryable." },
@@ -211,83 +239,86 @@ export async function POST(
   }
 
   const now = new Date();
-  const refundLockToken = new Types.ObjectId().toString();
+  const refundLockToken = newEntityId();
   const staleLockCutoff = new Date(now.getTime() - 5 * 60_000);
   const cooldownCutoff = new Date(now.getTime() - 60_000);
-  const lockedPayment = await Payment.findOneAndUpdate(
-    {
-      _id: payment._id,
-      $and: [
+
+  const locked = await prisma.payment.updateMany({
+    where: {
+      id: payment.id,
+      AND: [
         {
-          $or: [
-            { refundLock: null },
-            { refundLock: { $exists: false } },
-            { "refundLock.acquiredAt": { $lte: staleLockCutoff } },
+          OR: [
+            { refundLockToken: null },
+            { refundLockAcquiredAt: null },
+            { refundLockAcquiredAt: { lte: staleLockCutoff } },
           ],
         },
         {
-          $or: [
+          OR: [
             { lastRefundAttemptAt: null },
-            { lastRefundAttemptAt: { $exists: false } },
-            { lastRefundAttemptAt: { $lte: cooldownCutoff } },
+            { lastRefundAttemptAt: { lte: cooldownCutoff } },
           ],
         },
       ],
     },
-    {
-      $set: {
-        refundLock: { token: refundLockToken, acquiredAt: now },
-        lastRefundAttemptAt: now,
-      },
+    data: {
+      refundLockToken,
+      refundLockAcquiredAt: now,
+      lastRefundAttemptAt: now,
     },
-    { returnDocument: "after" },
-  );
-  if (!lockedPayment) {
+  });
+  if (locked.count !== 1) {
     return NextResponse.json(
       { error: "A refund is already being processed for this Payment." },
       { status: 409 },
     );
   }
 
-  let claimedRequest: ClaimedRefundRequest | null = null;
   try {
-    claimedRequest = isRetry
-      ? (refundRequest as unknown as ClaimedRefundRequest)
-      : await RefundRequest.findOneAndUpdate(
-          { _id: id, status: "pending" },
-          {
-            $set: {
-              status: "approved",
-              reviewedAt: now,
-              reviewedBy: session.userId,
-            },
-          },
-          { returnDocument: "after" },
-        ).lean<ClaimedRefundRequest | null>();
-    if (!claimedRequest) {
-      return NextResponse.json(
-        { error: "Refund request not found or has already been reviewed." },
-        { status: 409 },
-      );
+    let claimedRow = refundRequest;
+    if (!isRetry) {
+      const claimed = await prisma.refundRequest.updateMany({
+        where: { id, status: "pending" },
+        data: {
+          status: "approved",
+          reviewedAt: now,
+          reviewedById: session.userId,
+        },
+      });
+      if (claimed.count !== 1) {
+        return NextResponse.json(
+          { error: "Refund request not found or has already been reviewed." },
+          { status: 409 },
+        );
+      }
+      claimedRow = await prisma.refundRequest.findUniqueOrThrow({
+        where: { id },
+      });
     }
 
-    const alreadyRefunded = payment.refundedAmountEgp ?? 0;
-    const tripRefunded = trip.adminRefund?.refundAmountEgp ?? 0;
-    const amountEgp = Number(claimedRequest.refundAmount) - tripRefunded;
+    const paymentTotalEgp = fromMinor(payment.totalMinor);
+    const alreadyRefunded = fromMinor(payment.refundedMinor);
+    const tripRefunded = tripAdminRefund?.refundAmountEgp ?? 0;
+    const requestedRefundEgp = fromMinor(claimedRow.refundMinor);
+    const amountEgp = requestedRefundEgp - tripRefunded;
+
     if (
       !Number.isSafeInteger(amountEgp) ||
       amountEgp < 0 ||
-      amountEgp > payment.totalEgp - alreadyRefunded ||
-      amountEgp > trip.priceEgp - tripRefunded
+      amountEgp > paymentTotalEgp - alreadyRefunded ||
+      amountEgp > tripPriceEgp - tripRefunded
     ) {
-      await RefundRequest.updateOne(
-        { _id: id, status: "approved", reviewedBy: session.userId },
-        {
-          $set: { status: "pending" },
-          $unset: { reviewedAt: 1, reviewedBy: 1 },
-        },
-      );
-      claimedRequest = null;
+      if (!isRetry) {
+        await prisma.refundRequest.updateMany({
+          where: { id, status: "approved", reviewedById: session.userId },
+          data: {
+            status: "pending",
+            reviewedAt: null,
+            reviewedById: null,
+          },
+        });
+      }
       return NextResponse.json(
         {
           error:
@@ -297,181 +328,198 @@ export async function POST(
       );
     }
 
-    const operationId = `${payment._id}:${trip._id}:${tripRefunded}`;
-    const previousCompensation = trip.adminRefund?.compensationAmountEgp ?? 0;
-    await Trip.updateOne(
-      { _id: trip._id },
-      {
-        $set: {
-          adminRefund: {
-            status: "processing",
-            paymentId: payment._id,
-            refundOperationId: operationId,
-            refundedBy: new Types.ObjectId(session.userId),
-            refundAmountEgp: tripRefunded,
-            gatewayRefundAmountEgp: 0,
-            compensationPercent: 0,
-            compensationAmountEgp: previousCompensation,
-            totalReturnEgp: tripRefunded + previousCompensation,
-            reason: `Passenger cancellation: ${claimedRequest.tier}`,
-            retryAllowed: false,
-          },
-          "cancellation.refundStatus": "pending",
-        },
+    const operationId = `${payment.id}:${tripRow.id}:${tripRefunded}`;
+    const previousCompensation =
+      tripAdminRefund?.compensationAmountEgp ?? 0;
+    const processingAdminRefund = {
+      status: "processing",
+      paymentId: payment.id,
+      refundOperationId: operationId,
+      refundedBy: session.userId,
+      refundAmountEgp: tripRefunded,
+      gatewayRefundAmountEgp: 0,
+      compensationPercent: 0,
+      compensationAmountEgp: previousCompensation,
+      totalReturnEgp: tripRefunded + previousCompensation,
+      reason: `Passenger cancellation: ${claimedRow.tier}`,
+      retryAllowed: false,
+    };
+
+    await prisma.trip.update({
+      where: { id: tripRow.id },
+      data: {
+        adminRefund: processingAdminRefund as Prisma.InputJsonValue,
+        cancellation: mergeJsonRecord(tripRow.cancellation, {
+          refundStatus: "pending",
+        }),
       },
-    );
+    });
 
     const disbursement = await disburseTripRefund({
       operationId,
       payment,
-      tripId: String(trip._id),
+      tripId: tripRow.id,
       amountEgp,
-      reason: `Passenger cancellation (${claimedRequest.tier})`,
+      reason: `Passenger cancellation (${claimedRow.tier})`,
     });
     const confirmedRefundEgp =
       disbursement.walletRefundEgp + disbursement.confirmedGatewayRefundEgp;
-    const refundLedger = await WalletTransaction.aggregate<{
-      _id: string;
-      amountEgp: number;
-    }>([
-      {
-        $match: {
-          paymentId: payment._id,
-          status: "completed",
-          type: { $in: ["refund", "payment_refund_partial"] },
-        },
-      },
-      { $group: { _id: "$type", amountEgp: { $sum: "$amountEgp" } } },
-    ]);
-    const walletRefundedTotal =
-      refundLedger.find((entry) => entry._id === "refund")?.amountEgp ?? 0;
-    const gatewayRefundedTotal =
-      refundLedger.find((entry) => entry._id === "payment_refund_partial")
-        ?.amountEgp ?? 0;
+
+    const [walletRefundAgg, gatewayRefundAgg, tripRefundAgg] =
+      await Promise.all([
+        prisma.walletTransaction.aggregate({
+          where: {
+            paymentId: payment.id,
+            status: "completed",
+            type: "refund",
+          },
+          _sum: { amountMinor: true },
+        }),
+        prisma.walletTransaction.aggregate({
+          where: {
+            paymentId: payment.id,
+            status: "completed",
+            type: "payment_refund_partial",
+          },
+          _sum: { amountMinor: true },
+        }),
+        prisma.walletTransaction.aggregate({
+          where: {
+            paymentId: payment.id,
+            tripId: tripRow.id,
+            status: "completed",
+            type: { in: ["refund", "payment_refund_partial"] },
+          },
+          _sum: { amountMinor: true },
+        }),
+      ]);
+
+    const walletRefundedTotal = fromMinor(
+      walletRefundAgg._sum.amountMinor ?? BigInt(0),
+    );
+    const gatewayRefundedTotal = fromMinor(
+      gatewayRefundAgg._sum.amountMinor ?? BigInt(0),
+    );
     const refundedAmountEgp = Math.min(
-      payment.totalEgp,
+      paymentTotalEgp,
       walletRefundedTotal + gatewayRefundedTotal || alreadyRefunded,
     );
-    const paymentFullyRefunded = refundedAmountEgp >= payment.totalEgp;
-    const tripRefundLedger = await WalletTransaction.aggregate<{
-      amountEgp: number;
-    }>([
-      {
-        $match: {
-          paymentId: payment._id,
-          tripId: trip._id,
-          status: "completed",
-          type: { $in: ["refund", "payment_refund_partial"] },
-        },
+    const paymentFullyRefunded = refundedAmountEgp >= paymentTotalEgp;
+    const tripRefundedTotal =
+      tripRefundAgg._sum.amountMinor != null
+        ? fromMinor(tripRefundAgg._sum.amountMinor)
+        : tripRefunded;
+    const tripFullyRefunded = tripRefundedTotal >= tripPriceEgp;
+
+    await prisma.payment.update({
+      where: { id: payment.id },
+      data: {
+        ...(confirmedRefundEgp > 0
+          ? {
+              refundedAt: now,
+              refundedMinor: toMinor(refundedAmountEgp),
+              overallStatus: (paymentFullyRefunded
+                ? "refunded"
+                : "partially_refunded") as PaymentOverallStatus,
+            }
+          : {}),
+        ...(disbursement.walletCapturedEgp > 0 &&
+        walletRefundedTotal >= disbursement.walletCapturedEgp
+          ? { walletStatus: "refunded" as PaymentWalletLegStatus }
+          : {}),
+        ...(payment.gatewayAmountMinor > BigInt(0) &&
+        gatewayRefundedTotal >= fromMinor(payment.gatewayAmountMinor)
+          ? { gatewayStatus: "refunded" as PaymentGatewayLegStatus }
+          : {}),
+        ...(disbursement.walletRefundTxId
+          ? {
+              walletRefundTxIds: addUniqueString(
+                payment.walletRefundTxIds,
+                disbursement.walletRefundTxId,
+              ),
+            }
+          : {}),
+        ...(disbursement.kashierRefundId
+          ? {
+              kashierRefundIds: addUniqueString(
+                payment.kashierRefundIds,
+                disbursement.kashierRefundId,
+              ),
+            }
+          : {}),
       },
-      { $group: { _id: null, amountEgp: { $sum: "$amountEgp" } } },
+    });
+    await appendPaymentTimeline(prisma, payment.id, [
+      ...disbursement.timelineEvents,
+      {
+        event: "passenger_cancellation_refund_approved",
+        detail: `${confirmedRefundEgp} EGP confirmed for Trip ${tripRow.id}`,
+        actor: "admin",
+      },
     ]);
-    const tripRefundedTotal = tripRefundLedger[0]?.amountEgp ?? tripRefunded;
-    const tripFullyRefunded = tripRefundedTotal >= trip.priceEgp;
 
-    await Payment.updateOne(
-      { _id: payment._id, "refundLock.token": refundLockToken },
-      {
-        $set: {
-          ...(confirmedRefundEgp > 0
-            ? {
-                refundedAt: now,
-                refundedAmountEgp,
-                overallStatus: paymentFullyRefunded
-                  ? "refunded"
-                  : "partially_refunded",
-              }
-            : {}),
-          ...(disbursement.walletCapturedEgp > 0 &&
-          walletRefundedTotal >= disbursement.walletCapturedEgp
-            ? { walletStatus: "refunded" }
-            : {}),
-          ...(payment.gatewayAmountEgp > 0 &&
-          gatewayRefundedTotal >= payment.gatewayAmountEgp
-            ? { gatewayStatus: "refunded" }
-            : {}),
-        },
-        $addToSet: {
-          ...(disbursement.walletRefundTxId
-            ? { walletRefundTxIds: disbursement.walletRefundTxId }
-            : {}),
-          ...(disbursement.kashierRefundId
-            ? { kashierRefundIds: disbursement.kashierRefundId }
-            : {}),
-        },
-        $push: {
-          timeline: {
-            $each: [
-              ...disbursement.timelineEvents,
-              {
-                event: "passenger_cancellation_refund_approved",
-                detail: `${confirmedRefundEgp} EGP confirmed for Trip ${trip._id}`,
-                actor: "admin",
-              },
-            ],
-          },
-        },
-      },
-    );
+    const finalAdminRefund = mergeJsonRecord(processingAdminRefund, {
+      status: disbursement.gatewayRefundPending
+        ? "processing"
+        : disbursement.gatewayRefundFailed
+          ? "failed"
+          : "completed",
+      refundAmountEgp: tripRefundedTotal,
+      gatewayRefundAmountEgp: disbursement.gatewayRefundEgp,
+      totalReturnEgp: tripRefundedTotal + previousCompensation,
+      retryAllowed: disbursement.gatewayRefundRetrySafe,
+      ...(disbursement.attemptedKashierRefundId
+        ? { kashierRefundId: disbursement.attemptedKashierRefundId }
+        : {}),
+      ...(disbursement.gatewayRefundFailed
+        ? { failureReason: "Kashier refund failed; retry is safe" }
+        : disbursement.gatewayRefundPending
+          ? {
+              failureReason:
+                "Kashier refund outcome requires reconciliation",
+            }
+          : {}),
+    });
 
-    await Trip.updateOne(
-      { _id: trip._id, "adminRefund.refundOperationId": operationId },
-      {
-        $set: {
-          "adminRefund.status": disbursement.gatewayRefundPending
-            ? "processing"
-            : disbursement.gatewayRefundFailed
-              ? "failed"
-              : "completed",
-          "adminRefund.refundAmountEgp": tripRefundedTotal,
-          "adminRefund.gatewayRefundAmountEgp": disbursement.gatewayRefundEgp,
-          "adminRefund.totalReturnEgp":
-            tripRefundedTotal + previousCompensation,
-          "adminRefund.retryAllowed": disbursement.gatewayRefundRetrySafe,
-          ...(disbursement.attemptedKashierRefundId
-            ? {
-                "adminRefund.kashierRefundId":
-                  disbursement.attemptedKashierRefundId,
-              }
-            : {}),
-          "cancellation.refundStatus":
+    await prisma.trip.update({
+      where: { id: tripRow.id },
+      data: {
+        adminRefund: finalAdminRefund,
+        cancellation: mergeJsonRecord(tripRow.cancellation, {
+          refundStatus:
             disbursement.gatewayRefundPending ||
             disbursement.gatewayRefundFailed
               ? "pending"
               : "approved",
-          ...(tripFullyRefunded && !disbursement.gatewayRefundPending
-            ? { paymentStatus: "refunded" }
-            : {}),
-          ...(disbursement.gatewayRefundFailed
-            ? {
-                "adminRefund.failureReason":
-                  "Kashier refund failed; retry is safe",
-              }
-            : disbursement.gatewayRefundPending
-              ? {
-                  "adminRefund.failureReason":
-                    "Kashier refund outcome requires reconciliation",
-                }
-              : {}),
-        },
+        }),
+        ...(tripFullyRefunded && !disbursement.gatewayRefundPending
+          ? { paymentStatus: "refunded" }
+          : {}),
       },
-    );
+    });
 
-    if (trip.requestId) {
-      await reconcileRequestSummary(String(trip.requestId));
+    if (tripRow.requestId) {
+      await reconcileRequestSummary(tripRow.requestId);
     }
-    await Log.create({
-      actor: session.userId,
-      actorType: "admin",
-      action: "refund_request_approved",
-      target: String(claimedRequest._id),
-      targetType: "refund_request",
-      details: {
-        tripId: trip._id,
-        passengerId: claimedRequest.passengerId,
-        refundAmount: amountEgp,
-        confirmedRefundEgp,
-        tier: claimedRequest.tier,
+
+    await prisma.auditLog.create({
+      data: {
+        id: newEntityId(),
+        tripId: tripRow.id,
+        userId: claimedRow.passengerId,
+        status: "approved",
+        action: "refund_request_approved",
+        description: `Refund request ${claimedRow.id} approved.`,
+        actorType: "admin",
+        actorId: session.userId,
+        metadata: {
+          refundRequestId: claimedRow.id,
+          tripId: tripRow.id,
+          passengerId: claimedRow.passengerId,
+          refundAmount: amountEgp,
+          confirmedRefundEgp,
+          tier: claimedRow.tier,
+        },
       },
     });
 
@@ -482,7 +530,7 @@ export async function POST(
         : disbursement.gatewayRefundFailed
           ? "Refund approved; the Kashier portion needs reconciliation."
           : `Refund approved. ${confirmedRefundEgp} EGP returned through the original payment sources.`,
-      refundRequest: claimedRequest,
+      refundRequest: mapRefundRequestToDto(claimedRow),
       walletRefundEgp: disbursement.walletRefundEgp,
       gatewayRefundEgp: disbursement.confirmedGatewayRefundEgp,
       paymentStatus: paymentFullyRefunded
@@ -500,9 +548,9 @@ export async function POST(
       { status: 500 },
     );
   } finally {
-    await Payment.updateOne(
-      { _id: payment._id, "refundLock.token": refundLockToken },
-      { $unset: { refundLock: 1 } },
-    );
+    await prisma.payment.updateMany({
+      where: { id: payment.id, refundLockToken },
+      data: { refundLockToken: null, refundLockAcquiredAt: null },
+    });
   }
 }

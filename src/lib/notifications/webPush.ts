@@ -1,8 +1,7 @@
 import "server-only";
 import { sendNotification, setVapidDetails } from "web-push";
-import { connectDB } from "@/lib/db/mongoose";
-import { Notification } from "@/models/Notification";
-import { PushSubscription } from "@/models/PushSubscription";
+import { prisma } from "@/lib/db/prisma";
+import { isValidEntityId } from "@/lib/db/ids";
 
 let configurationState: "unchecked" | "valid" | "invalid" = "unchecked";
 
@@ -47,11 +46,12 @@ export async function sendPushPayloadToUser(
     url?: string;
   },
 ) {
-  if (!configureWebPush()) return;
+  if (!configureWebPush() || !isValidEntityId(userId)) return;
 
   try {
-    await connectDB();
-    const subscriptions = await PushSubscription.find({ userId }).lean();
+    const subscriptions = await prisma.pushSubscription.findMany({
+      where: { userId },
+    });
     if (!subscriptions.length) return;
 
     const serializedPayload = JSON.stringify(payload);
@@ -63,7 +63,10 @@ export async function sendPushPayloadToUser(
             {
               endpoint: subscription.endpoint,
               expirationTime: subscription.expirationTime ?? null,
-              keys: subscription.keys,
+              keys: {
+                p256dh: subscription.keyP256dh,
+                auth: subscription.keyAuth,
+              },
             },
             serializedPayload,
             { TTL: 60 * 60 * 24 * 7 },
@@ -74,7 +77,9 @@ export async function sendPushPayloadToUser(
               ? Number((error as { statusCode?: unknown }).statusCode)
               : 0;
           if (statusCode === 404 || statusCode === 410) {
-            await PushSubscription.deleteOne({ _id: subscription._id });
+            await prisma.pushSubscription.deleteMany({
+              where: { id: subscription.id },
+            });
           } else {
             console.error("Web Push delivery failed:", error);
           }
@@ -87,20 +92,28 @@ export async function sendPushPayloadToUser(
 }
 
 export async function sendPushToUserNotification(notificationId: string) {
+  if (!isValidEntityId(notificationId)) return;
   try {
-    await connectDB();
-    const notification = await Notification.findById(notificationId).lean();
+    const notification = await prisma.notification.findUnique({
+      where: { id: notificationId },
+    });
     if (!notification) return;
-    await sendPushPayloadToUser(String(notification.userId), {
-      id: String(notification._id),
+    const dataObj =
+      notification.data &&
+      typeof notification.data === "object" &&
+      !Array.isArray(notification.data)
+        ? (notification.data as Record<string, unknown>)
+        : {};
+    await sendPushPayloadToUser(notification.userId, {
+      id: notification.id,
       title: notification.title,
       body: notification.body,
       titleAr: notification.titleAr ?? "",
       bodyAr: notification.bodyAr ?? "",
-      data: notification.data ?? {},
+      data: dataObj,
       url:
-        typeof notification.data?.linkUrl === "string"
-          ? notification.data.linkUrl
+        typeof dataObj.linkUrl === "string"
+          ? dataObj.linkUrl
           : "/user/notifications",
     });
   } catch (error) {

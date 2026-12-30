@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
-import { connectDB } from "@/lib/db/mongoose";
-import { Log } from "@/models/Log";
-import { Trip } from "@/models/Trip";
+import { prisma } from "@/lib/db/prisma";
+import { isValidEntityId } from "@/lib/db/ids";
+import { mapAuditLogToDto } from "@/lib/repositories/comms.repo";
 import { getSession } from "@/lib/auth/session";
 
 /**
@@ -24,13 +24,20 @@ export async function GET(
       );
     }
 
-    await connectDB();
-
     const { tripId } = await params;
     if (session.role !== "admin") {
-      const ownedTrip = await Trip.exists({
-        _id: tripId,
-        $or: [{ userId: session.userId }, { driverId: session.userId }],
+      if (!isValidEntityId(tripId)) {
+        return NextResponse.json(
+          { success: false, error: "Forbidden" },
+          { status: 403 },
+        );
+      }
+      const ownedTrip = await prisma.trip.findFirst({
+        where: {
+          id: tripId,
+          OR: [{ userId: session.userId }, { driverId: session.userId }],
+        },
+        select: { id: true },
       });
       if (!ownedTrip) {
         return NextResponse.json(
@@ -43,19 +50,21 @@ export async function GET(
     const limit = parseInt(searchParams.get("limit") || "100");
     const skip = parseInt(searchParams.get("skip") || "0");
 
-    const logs = await Log.find({ tripId })
-      .sort({ createdAt: -1 })
-      .limit(limit)
-      .skip(skip)
-      .lean();
-
-    const total = await Log.countDocuments({ tripId });
+    const [logs, total] = await Promise.all([
+      prisma.auditLog.findMany({
+        where: { tripId },
+        orderBy: { createdAt: "desc" },
+        take: limit,
+        skip,
+      }),
+      prisma.auditLog.count({ where: { tripId } }),
+    ]);
 
     return NextResponse.json(
       {
         success: true,
         tripId,
-        data: logs,
+        data: logs.map(mapAuditLogToDto),
         pagination: {
           total,
           limit,

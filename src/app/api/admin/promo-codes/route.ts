@@ -1,19 +1,19 @@
 import { NextRequest, NextResponse } from "next/server";
-import { Types } from "mongoose";
+import type { DiscountType } from "@prisma/client";
 import { adminAuth } from "@/lib/middleware/adminAuth";
-import { connectDB } from "@/lib/db/mongoose";
+import { prisma } from "@/lib/db/prisma";
+import { newEntityId } from "@/lib/db/ids";
+import { isPrismaUniqueViolation } from "@/lib/repositories/ledger.repo";
+import { mapPromoCodeToDto } from "@/lib/repositories/growth.repo";
 import { generatePromoCode, normalizePromoCode } from "@/lib/promoCode";
 import {
   computePromoExpiryFromDuration,
   hasPromoLimitingFactor,
 } from "@/lib/promoCodeShared";
-import { PromoCode } from "@/models/PromoCode";
 
 export async function GET(req: NextRequest) {
   const auth = await adminAuth();
   if (!auth.authorized) return auth.response;
-
-  await connectDB();
 
   const { searchParams } = new URL(req.url);
   const page = Number.parseInt(searchParams.get("page") ?? "1", 10);
@@ -23,20 +23,17 @@ export async function GET(req: NextRequest) {
     Number.isFinite(limit) && limit > 0 ? Math.min(limit, 100) : 20;
   const skip = (safePage - 1) * safeLimit;
 
-  const [items, totalCount] = await Promise.all([
-    PromoCode.find()
-      .sort({ createdAt: -1 })
-      .skip(skip)
-      .limit(safeLimit)
-      .select(
-        "code discountType discountValue maxUses usedCount expiresAt isActive createdAt",
-      )
-      .lean(),
-    PromoCode.countDocuments(),
+  const [rows, totalCount] = await Promise.all([
+    prisma.promoCode.findMany({
+      orderBy: { createdAt: "desc" },
+      skip,
+      take: safeLimit,
+    }),
+    prisma.promoCode.count(),
   ]);
 
   return NextResponse.json({
-    items,
+    items: rows.map(mapPromoCodeToDto),
     totalCount,
     page: safePage,
     limit: safeLimit,
@@ -63,7 +60,8 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ error: "Invalid JSON" }, { status: 400 });
   }
 
-  const discountType = body.discountType === "fixed" ? "fixed" : "percentage";
+  const discountType: DiscountType =
+    body.discountType === "fixed" ? "fixed" : "percentage";
   const discountValue = Number(body.discountValue);
   const unlimitedUses = body.unlimitedUses === true;
   const maxUses = Number(body.maxUses);
@@ -132,26 +130,28 @@ export async function POST(req: NextRequest) {
     );
   }
 
-  await connectDB();
   const code = customCode
     ? normalizePromoCode(customCode)
     : await generatePromoCode();
 
   try {
-    const promoCode = await PromoCode.create({
-      code,
-      discountType,
-      discountValue,
-      maxUses: resolvedMaxUses,
-      expiresAt,
-      usedCount: 0,
-      isActive: true,
-      createdBy: new Types.ObjectId(auth.userId),
+    const promoCode = await prisma.promoCode.create({
+      data: {
+        id: newEntityId(),
+        code,
+        discountType,
+        discountValue,
+        maxUses: resolvedMaxUses,
+        expiresAt,
+        usedCount: 0,
+        isActive: true,
+        createdById: auth.userId,
+      },
     });
     return NextResponse.json(
       {
         data: {
-          id: String(promoCode._id),
+          id: promoCode.id,
           code: promoCode.code,
           discountType: promoCode.discountType,
           discountValue: promoCode.discountValue,
@@ -165,7 +165,7 @@ export async function POST(req: NextRequest) {
       { status: 201 },
     );
   } catch (error) {
-    if ((error as { code?: number }).code === 11000) {
+    if (isPrismaUniqueViolation(error)) {
       return NextResponse.json(
         { error: "Promo code already exists." },
         { status: 409 },

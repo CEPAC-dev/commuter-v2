@@ -1,16 +1,25 @@
 import { NextRequest, NextResponse } from "next/server";
-import { connectDB } from "@/lib/db/mongoose";
-import { WalletTransaction } from "@/models/WalletTransaction";
-import { Payment } from "@/models/Payment";
-import { Trip } from "@/models/Trip";
-import { User } from "@/models/User";
+import { prisma } from "@/lib/db/prisma";
+import { isValidEntityId } from "@/lib/db/ids";
+import { fromMinor, fromOptionalMinor } from "@/lib/db/money";
+import {
+  findPaymentWithTimeline,
+  mapPaymentToDto,
+  mapWalletTxToDto,
+} from "@/lib/repositories/ledger.repo";
 import { adminAuth } from "@/lib/middleware/adminAuth";
 import { PERMISSIONS } from "@/lib/auth/permissions";
-import { Types } from "mongoose";
 import { resolvePayableBooking } from "@/lib/payments/resolveBooking";
 
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
+
+const LATE_CHARGE_EVENTS = new Set([
+  "blocked_trip_payment_webhook",
+  "blocked_trip_payment_callback",
+  "request_payment_manual_review",
+  "request_payment_amount_mismatch",
+]);
 
 export async function GET(
   _req: NextRequest,
@@ -20,116 +29,116 @@ export async function GET(
   if (!auth.authorized) return auth.response;
 
   const { id } = await params;
-  if (!id || !Types.ObjectId.isValid(id))
+  if (!id || !isValidEntityId(id))
     return NextResponse.json({ error: "Invalid id" }, { status: 400 });
 
-  await connectDB();
-
-  const walletTransaction = await WalletTransaction.findById(id).lean<
-    Record<string, unknown> | null
-  >();
-  const paymentCandidate = walletTransaction
+  const walletTxRow = await prisma.walletTransaction.findUnique({
+    where: { id },
+  });
+  const paymentCandidateRow = walletTxRow
     ? null
-    : await Payment.findById(id).lean<Record<string, unknown> | null>();
-  const paymentTimeline = paymentCandidate?.timeline as
-    | { event?: string }[]
-    | undefined;
-  const paymentHasLateCharge = paymentTimeline?.some((event) =>
-    [
-      "blocked_trip_payment_webhook",
-      "blocked_trip_payment_callback",
-      "request_payment_manual_review",
-      "request_payment_amount_mismatch",
-    ].includes(event.event ?? ""),
-  );
+    : await findPaymentWithTimeline(id);
+  const paymentCandidate = paymentCandidateRow
+    ? mapPaymentToDto(paymentCandidateRow)
+    : null;
+  const paymentHasLateCharge =
+    paymentCandidate?.timeline?.some((ev) =>
+      LATE_CHARGE_EVENTS.has(ev.event ?? ""),
+    ) ?? false;
   const paymentForId = paymentHasLateCharge ? paymentCandidate : null;
-  const tx =
-    walletTransaction ??
-    (paymentForId
-      ? ({
-          _id: paymentForId._id,
+
+  const tx = walletTxRow
+    ? mapWalletTxToDto(walletTxRow)
+    : paymentForId
+      ? {
+          _id: paymentForId.id,
+          id: paymentForId.id,
           type: "kashier_payment",
           status: "completed",
           amountEgp: paymentForId.gatewayAmountEgp,
           description: "Kashier payment flagged for manual review.",
-          balanceAfterEgp: null,
+          balanceAfterEgp: null as number | null,
           createdAt: paymentForId.createdAt,
           kashierOrderId: paymentForId.kashierOrderId,
           kashierTransactionIds: paymentForId.kashierTransactionIds,
           userId: paymentForId.userId,
           bookingId: paymentForId.bookingId,
-          paymentId: paymentForId._id,
-        } as Record<string, unknown>)
-      : null);
+          paymentId: paymentForId.id,
+        }
+      : null;
+
   if (!tx) return NextResponse.json({ error: "Not found" }, { status: 404 });
 
-  // This admin detail lookup intentionally skips userId. Standalone Trips
-  // resolve first; Request-backed payments fall back through the shared helper.
   const booking = tx.bookingId
     ? await resolvePayableBooking(String(tx.bookingId))
     : null;
 
-  const [user, payment, trips] = await Promise.all([
+  const [user, paymentRow, tripRows] = await Promise.all([
     tx.userId
-      ? User.findById(tx.userId)
-          .select("name email phone role")
-          .lean<Record<string, unknown> | null>()
-      : null,
+      ? prisma.user.findUnique({
+          where: { id: tx.userId },
+          select: {
+            id: true,
+            name: true,
+            email: true,
+            phone: true,
+            role: true,
+          },
+        })
+      : Promise.resolve(null),
     tx.paymentId
-      ? Payment.findById(tx.paymentId).lean<Record<string, unknown> | null>()
-      : null,
+      ? paymentForId && paymentForId.id === tx.paymentId
+        ? Promise.resolve(paymentCandidateRow)
+        : findPaymentWithTimeline(tx.paymentId)
+      : Promise.resolve(null),
     tx.bookingId && booking
       ? booking.kind === "trip"
-        ? Trip.find({ _id: booking.doc._id, requestId: null })
-            .select(
-              "tripNumber date cycleIndex pickup.address dropoff.address vehicleType rideType pickupTime arrivalTime priceEgp paymentStatus status cancellation adminRefund",
-            )
-            .lean<Record<string, unknown>[]>()
-        : Trip.find({ requestId: tx.bookingId })
-          .select(
-            "tripNumber date cycleIndex pickup.address dropoff.address vehicleType rideType pickupTime arrivalTime priceEgp preferedGender paymentStatus status cancellation adminRefund",
-          )
-          .sort({ date: 1, cycleIndex: 1 })
-          .lean<Record<string, unknown>[]>()
-      : [],
+        ? prisma.trip.findMany({
+            where: { id: booking.doc.id, requestId: null },
+          })
+        : prisma.trip.findMany({
+            where: { requestId: tx.bookingId },
+            orderBy: [{ date: "asc" }, { cycleIndex: "asc" }],
+          })
+      : Promise.resolve([]),
   ]);
 
-  // If we have a Payment, include all its related ledger rows so the
-  // frontend can render the full financial breakdown.
-  let siblings: Record<string, unknown>[] = [];
-  if (payment) {
-    siblings = await WalletTransaction.find({ paymentId: payment._id })
-      .sort({ createdAt: 1 })
-      .lean<Record<string, unknown>[]>();
-  }
+  const payment = paymentRow ? mapPaymentToDto(paymentRow) : null;
 
-  // Build a unified timeline: Payment.timeline events + sibling ledger rows.
+  const siblingRows = payment
+    ? await prisma.walletTransaction.findMany({
+        where: { paymentId: payment.id },
+        orderBy: { createdAt: "asc" },
+      })
+    : [];
+
   const timeline: {
     at: Date | string;
     event: string;
     detail?: string;
     ref?: string;
   }[] = [];
-  for (const ev of (payment?.timeline as {
-    at: Date;
-    event: string;
-    detail?: string;
-  }[]) ?? []) {
-    timeline.push({ at: ev.at, event: ev.event, detail: ev.detail });
-  }
-  for (const s of siblings) {
+
+  for (const ev of payment?.timeline ?? []) {
     timeline.push({
-      at: s.createdAt as Date,
+      at: ev.at,
+      event: ev.event,
+      detail: ev.detail ?? undefined,
+    });
+  }
+  for (const s of siblingRows) {
+    timeline.push({
+      at: s.createdAt,
       event: `ledger_${s.type}_${s.status}`,
-      detail: `${s.amountEgp} EGP`,
-      ref: String(s._id),
+      detail: `${fromMinor(s.amountMinor)} EGP`,
+      ref: s.id,
     });
   }
   timeline.sort((a, b) => new Date(a.at).getTime() - new Date(b.at).getTime());
 
   return NextResponse.json({
     transaction: {
-      id: String(tx._id),
+      id: tx.id,
       type: tx.type,
       status: tx.status,
       amountEgp: tx.amountEgp,
@@ -142,7 +151,7 @@ export async function GET(
     },
     user: user
       ? {
-          id: String(user._id),
+          id: user.id,
           name: user.name,
           email: user.email ?? null,
           phone: user.phone ?? null,
@@ -156,24 +165,22 @@ export async function GET(
           paymentStatus: booking.paymentStatus,
           status: booking.status,
           dates:
-            booking.kind === "trip"
-              ? [booking.doc.date]
-              : booking.doc.dates,
+            booking.kind === "trip" ? [booking.doc.date] : booking.doc.dates,
           note: booking.doc.note,
         }
       : null,
-    trips: trips.map((trip) => ({
-      id: String(trip._id),
+    trips: tripRows.map((trip) => ({
+      id: trip.id,
       tripNumber: trip.tripNumber ?? null,
       date: trip.date,
       cycleIndex: trip.cycleIndex,
-      pickup: (trip.pickup as { address?: string } | undefined)?.address ?? "—",
-      dropoff: (trip.dropoff as { address?: string } | undefined)?.address ?? "—",
+      pickup: trip.pickupAddress || "—",
+      dropoff: trip.dropoffAddress || "—",
       vehicleType: trip.vehicleType,
       rideType: trip.rideType,
       pickupTime: trip.pickupTime,
       arrivalTime: trip.arrivalTime,
-      priceEgp: trip.priceEgp,
+      priceEgp: fromMinor(trip.priceMinor),
       preferedGender: trip.preferedGender ?? null,
       paymentStatus: trip.paymentStatus,
       status: trip.status,
@@ -182,7 +189,7 @@ export async function GET(
     })),
     payment: payment
       ? {
-          id: String(payment._id),
+          id: payment.id,
           totalEgp: payment.totalEgp,
           walletAmountEgp: payment.walletAmountEgp,
           gatewayAmountEgp: payment.gatewayAmountEgp,
@@ -196,25 +203,19 @@ export async function GET(
           kashierOrderId: payment.kashierOrderId ?? null,
           kashierTransactionIds: payment.kashierTransactionIds ?? [],
           kashierRefundIds: payment.kashierRefundIds ?? [],
-          lateGatewayCharge: (payment.timeline as {
-            event?: string;
-          }[] | undefined)?.some((event) =>
-            [
-              "blocked_trip_payment_webhook",
-              "blocked_trip_payment_callback",
-              "request_payment_manual_review",
-              "request_payment_amount_mismatch",
-            ].includes(event.event ?? ""),
-          ) ?? false,
+          lateGatewayCharge:
+            payment.timeline?.some((ev) =>
+              LATE_CHARGE_EVENTS.has(ev.event ?? ""),
+            ) ?? false,
         }
       : null,
-    ledger: siblings.map((s) => ({
-      id: String(s._id),
+    ledger: siblingRows.map((s) => ({
+      id: s.id,
       type: s.type,
       status: s.status,
-      amountEgp: s.amountEgp,
+      amountEgp: fromMinor(s.amountMinor),
       description: s.description,
-      balanceAfterEgp: s.balanceAfterEgp ?? null,
+      balanceAfterEgp: fromOptionalMinor(s.balanceAfterMinor) ?? null,
       createdAt: s.createdAt,
     })),
     timeline,

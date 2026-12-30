@@ -1,12 +1,11 @@
 import { NextRequest, NextResponse } from "next/server";
 import { adminAuth } from "@/lib/middleware/adminAuth";
-import { connectDB } from "@/lib/db/mongoose";
-import { Station } from "@/models/Station";
-import { StationAuditLog } from "@/models/StationAuditLog";
-import { StationOverride } from "@/models/StationOverride";
+import { prisma, withTx } from "@/lib/db/prisma";
+import { newEntityId } from "@/lib/db/ids";
+import { mapStationToDto } from "@/lib/mappers/dto";
 import { PERMISSIONS } from "@/lib/auth/permissions";
+import type { Prisma } from "@prisma/client";
 
-// Admin — update a station point (by its objectId, not Mongo _id)
 export async function PATCH(
   req: NextRequest,
   { params }: { params: Promise<{ id: string }> },
@@ -20,7 +19,7 @@ export async function PATCH(
 
   const { id } = await params;
   const objectId = Number(id);
-  if (!isFinite(objectId)) {
+  if (!Number.isFinite(objectId)) {
     return NextResponse.json({ error: "Invalid id" }, { status: 400 });
   }
 
@@ -31,51 +30,125 @@ export async function PATCH(
     return NextResponse.json({ error: "Invalid JSON" }, { status: 400 });
   }
 
-  const patch: Record<string, unknown> = {};
-  if (body.name !== undefined) patch.name = String(body.name);
-  if (body.direction !== undefined) patch.direction = String(body.direction);
-  if (body.zones !== undefined) patch.zones = String(body.zones);
-  if (body.description !== undefined)
+  const patch: Prisma.StationUpdateInput = {};
+  const overrideFields: Record<string, unknown> = {};
+
+  if (body.name !== undefined) {
+    patch.name = String(body.name);
+    overrideFields.name = patch.name;
+  }
+  if (body.direction !== undefined) {
+    patch.direction = String(body.direction);
+    overrideFields.direction = patch.direction;
+  }
+  if (body.zones !== undefined) {
+    patch.zones = String(body.zones);
+    overrideFields.zones = patch.zones;
+  }
+  if (body.description !== undefined) {
     patch.description = String(body.description);
-  if (body.landmark !== undefined) patch.landmark = String(body.landmark);
-  if (body.stationType !== undefined)
+    overrideFields.description = patch.description;
+  }
+  if (body.landmark !== undefined) {
+    patch.landmark = String(body.landmark);
+    overrideFields.landmark = patch.landmark;
+  }
+  if (body.stationType !== undefined) {
     patch.stationType = String(body.stationType);
-  if (body.active !== undefined) patch.active = Boolean(body.active);
+    overrideFields.stationType = patch.stationType;
+  }
+  if (body.active !== undefined) {
+    patch.active = Boolean(body.active);
+    overrideFields.active = patch.active;
+  }
   if (body.lat !== undefined) {
     const lat = Number(body.lat);
-    if (!isFinite(lat))
+    if (!Number.isFinite(lat))
       return NextResponse.json({ error: "Invalid lat" }, { status: 400 });
+    if (lat < -90 || lat > 90)
+      return NextResponse.json(
+        { error: "Coordinates are outside valid ranges." },
+        { status: 400 },
+      );
     patch.lat = lat;
+    overrideFields.lat = lat;
   }
   if (body.lng !== undefined) {
     const lng = Number(body.lng);
-    if (!isFinite(lng))
+    if (!Number.isFinite(lng))
       return NextResponse.json({ error: "Invalid lng" }, { status: 400 });
+    if (lng < -180 || lng > 180)
+      return NextResponse.json(
+        { error: "Coordinates are outside valid ranges." },
+        { status: 400 },
+      );
     patch.lng = lng;
+    overrideFields.lng = lng;
   }
 
-  if (patch.lat !== undefined && (Number(patch.lat) < -90 || Number(patch.lat) > 90) || patch.lng !== undefined && (Number(patch.lng) < -180 || Number(patch.lng) > 180)) return NextResponse.json({ error: "Coordinates are outside valid ranges." }, { status: 400 });
-  await connectDB();
-  const before = await Station.findOne({
-    objectId,
-    regionCode: auth.region.code,
-    cityCode: auth.region.cityCode,
+  const intObjId = Math.trunc(objectId);
+  const before = await prisma.station.findUnique({
+    where: {
+      regionCode_cityCode_objectId: {
+        regionCode: auth.region.code,
+        cityCode: auth.region.cityCode,
+        objectId: intObjId,
+      },
+    },
   });
-  if (!before) return NextResponse.json({ error: "Not found" }, { status: 404 });
-  const station = await Station.findByIdAndUpdate(before._id, { $set: patch }, { returnDocument: "after" });
-  await StationOverride.findOneAndUpdate(
-    { regionCode: auth.region.code, cityCode: auth.region.cityCode, objectId },
-    { $set: { stationId: before._id, fields: patch, actorId: auth.userId, sourceRemoved: false } },
-    { upsert: true },
-  );
+  if (!before)
+    return NextResponse.json({ error: "Not found" }, { status: 404 });
 
-  await StationAuditLog.create({
-    action: "manual_update",
-    regionCode: auth.region.code,
-    cityCode: auth.region.cityCode,
-    actorId: auth.userId,
-    stationId: before._id,
-    metadata: { objectId, fields: Object.keys(patch), before: before.toObject(), after: station?.toObject() },
+  const station = await withTx(async (tx) => {
+    const updated = await tx.station.update({
+      where: { id: before.id },
+      data: patch,
+    });
+
+    await tx.stationOverride.upsert({
+      where: {
+        regionCode_cityCode_objectId: {
+          regionCode: auth.region.code,
+          cityCode: auth.region.cityCode,
+          objectId: intObjId,
+        },
+      },
+      create: {
+        id: newEntityId(),
+        regionCode: auth.region.code,
+        cityCode: auth.region.cityCode,
+        stationId: before.id,
+        objectId: intObjId,
+        fields: overrideFields as Prisma.InputJsonValue,
+        actorId: auth.userId,
+        sourceRemoved: false,
+      },
+      update: {
+        stationId: before.id,
+        fields: overrideFields as Prisma.InputJsonValue,
+        actorId: auth.userId,
+        sourceRemoved: false,
+      },
+    });
+
+    await tx.stationAuditLog.create({
+      data: {
+        id: newEntityId(),
+        action: "manual_update",
+        regionCode: auth.region.code,
+        cityCode: auth.region.cityCode,
+        actorId: auth.userId,
+        stationId: before.id,
+        metadata: {
+          objectId: intObjId,
+          fields: Object.keys(overrideFields),
+          before: JSON.parse(JSON.stringify(mapStationToDto(before))),
+          after: JSON.parse(JSON.stringify(mapStationToDto(updated))),
+        },
+      },
+    });
+
+    return updated;
   });
 
   return NextResponse.json({
@@ -90,7 +163,6 @@ export async function PATCH(
   });
 }
 
-// Admin — remove a station point
 export async function DELETE(
   req: NextRequest,
   { params }: { params: Promise<{ id: string }> },
@@ -104,29 +176,40 @@ export async function DELETE(
 
   const { id } = await params;
   const objectId = Number(id);
-  if (!isFinite(objectId)) {
+  if (!Number.isFinite(objectId)) {
     return NextResponse.json({ error: "Invalid id" }, { status: 400 });
   }
 
-  await connectDB();
-  const station = await Station.findOneAndUpdate(
-    {
-      objectId,
-      regionCode: auth.region.code,
-      cityCode: auth.region.cityCode,
+  const intObjId = Math.trunc(objectId);
+  const existing = await prisma.station.findUnique({
+    where: {
+      regionCode_cityCode_objectId: {
+        regionCode: auth.region.code,
+        cityCode: auth.region.cityCode,
+        objectId: intObjId,
+      },
     },
-    { $set: { active: false } },
-  );
-  if (!station)
+    select: { id: true },
+  });
+  if (!existing)
     return NextResponse.json({ error: "Not found" }, { status: 404 });
 
-  await StationAuditLog.create({
-    action: "manual_deactivate",
-    regionCode: auth.region.code,
-    cityCode: auth.region.cityCode,
-    actorId: auth.userId,
-    stationId: station._id,
-    metadata: { objectId, softDeactivate: true },
+  await withTx(async (tx) => {
+    await tx.station.update({
+      where: { id: existing.id },
+      data: { active: false },
+    });
+    await tx.stationAuditLog.create({
+      data: {
+        id: newEntityId(),
+        action: "manual_deactivate",
+        regionCode: auth.region.code,
+        cityCode: auth.region.cityCode,
+        actorId: auth.userId,
+        stationId: existing.id,
+        metadata: { objectId: intObjId, softDeactivate: true },
+      },
+    });
   });
 
   return NextResponse.json({ ok: true });

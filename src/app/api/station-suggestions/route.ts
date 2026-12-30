@@ -1,9 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { getSession } from "@/lib/auth/session";
-import { connectDB } from "@/lib/db/mongoose";
-import { nextSequence } from "@/models/Counter";
-import { StationSuggestion } from "@/models/StationSuggestion";
-import { User } from "@/models/User";
+import { prisma } from "@/lib/db/prisma";
+import { isValidEntityId, newEntityId, nextPublicNumber } from "@/lib/db/ids";
 import { resolveActiveRegion } from "@/lib/regions/resolveActiveRegion";
 import { createNotification } from "@/lib/notifications/createNotification";
 import { notifyAdmins } from "@/lib/notifications/adminActivity";
@@ -28,7 +26,7 @@ function validPoint(value: unknown): value is { lat: number; lng: number } {
 
 export async function POST(req: NextRequest) {
   const session = await getSession();
-  if (!session) {
+  if (!session || !isValidEntityId(session.userId)) {
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
   }
 
@@ -65,7 +63,6 @@ export async function POST(req: NextRequest) {
     );
   }
 
-  await connectDB();
   const region = await resolveActiveRegion({ userId: session.userId });
   const mapSettings = await getMapSettings(region.code, region.cityCode);
   if (!mapSettings.showZones) {
@@ -74,6 +71,7 @@ export async function POST(req: NextRequest) {
       { status: 400 },
     );
   }
+
   const zones = await loadServiceZones(region.code, region.cityCode);
   const containingZone = findZoneAtPoint(
     [suggestedPoint.lng, suggestedPoint.lat],
@@ -86,34 +84,44 @@ export async function POST(req: NextRequest) {
       { status: 400 },
     );
   }
-  const requester = await User.findById(session.userId)
-    .select("userNumber name email phone")
-    .lean();
+
+  const requester = await prisma.user.findUnique({
+    where: { id: session.userId },
+    select: { id: true, userNumber: true, name: true, email: true, phone: true },
+  });
   if (!requester) {
     return NextResponse.json({ error: "User not found" }, { status: 404 });
   }
 
-  const requestNumber = await nextSequence("station-suggestion-request");
-  const request = await StationSuggestion.create({
-    requestNumber,
-    requesterId: requester._id,
-    requester: {
-      userNumber: requester.userNumber,
-      name: requester.name,
-      email: requester.email ?? "",
-      phone: requester.phone,
+  const requestNumber = await nextPublicNumber("station_suggestion");
+  const requesterSnapshot = {
+    userNumber: requester.userNumber,
+    name: requester.name,
+    email: requester.email ?? "",
+    phone: requester.phone,
+  };
+
+  const created = await prisma.stationSuggestion.create({
+    data: {
+      id: newEntityId(),
+      requestNumber,
+      requesterId: requester.id,
+      requesterSnapshot,
+      regionCode: region.code,
+      cityCode: region.cityCode,
+      locationType,
+      targetLocation: {
+        address: targetLocationRecord.address.trim(),
+        lat: targetLocation.lat,
+        lng: targetLocation.lng,
+      },
+      suggestedPoint: {
+        lat: suggestedPoint.lat,
+        lng: suggestedPoint.lng,
+      },
+      zoneName,
+      description,
     },
-    regionCode: region.code,
-    cityCode: region.cityCode,
-    locationType,
-    targetLocation: {
-      address: targetLocationRecord.address.trim(),
-      lat: targetLocation.lat,
-      lng: targetLocation.lng,
-    },
-    suggestedPoint,
-    zoneName,
-    description,
   });
 
   await Promise.all([
@@ -131,14 +139,14 @@ export async function POST(req: NextRequest) {
     }),
     notifyAdmins({
       eventType: "station_suggestion_requested",
-      dedupeKey: `station-suggestion:${request._id}`,
+      dedupeKey: `station-suggestion:${created.id}`,
       title: `New station suggestion request #${requestNumber}`,
-      body: `Requester user code ${request.requester.userNumber}; ${request.requester.name}; ${request.requester.email || "No email"}; ${request.requester.phone}. Go to stations center.`,
+      body: `Requester user code ${requesterSnapshot.userNumber}; ${requesterSnapshot.name}; ${requesterSnapshot.email || "No email"}; ${requesterSnapshot.phone}. Go to stations center.`,
       data: {
         href: "/admin/stations-suggestion",
-        requestId: String(request._id),
+        requestId: created.id,
         requestNumber,
-        requester: request.requester,
+        requester: requesterSnapshot,
         regionCode: region.code,
         cityCode: region.cityCode,
       },

@@ -1,5 +1,5 @@
-import type { ClientSession, HydratedDocument } from "mongoose";
-import type { RequestDoc } from "@/models/Request";
+import type { Prisma } from "@prisma/client";
+import type { TxClient } from "./db/prisma.ts";
 import {
   createTripBatchWith,
   type TripBatchCreationStore,
@@ -138,14 +138,104 @@ export async function createRequestGroupWith<
   return { ...result, request: requestRef.value };
 }
 
+export type RequestGroupCreateRecord =
+  | Prisma.RequestUncheckedCreateInput
+  | (Omit<Prisma.RequestUncheckedCreateInput, "amountMinor"> & {
+      _id?: string | { toString(): string };
+      amountMinor?: bigint;
+      amountEgp?: number;
+      tripIds?: readonly unknown[];
+    });
+
+function isPrismaTxClient(value: unknown): value is TxClient {
+  return (
+    Boolean(value) &&
+    typeof value === "object" &&
+    "request" in (value as Record<string, unknown>) &&
+    typeof (value as { request?: { create?: unknown } }).request?.create ===
+      "function"
+  );
+}
+
 export async function saveRequestGroup(
-  request: HydratedDocument<RequestDoc>,
-  session: ClientSession,
+  request: RequestGroupCreateRecord,
+  txOrSession: TxClient | unknown,
 ): Promise<void> {
-  if (!session.inTransaction()) {
+  if (!isPrismaTxClient(txOrSession)) {
     throw new Error("Request group creation requires an active transaction");
   }
-  request.$locals.groupCreationApproved = true;
-  request.$session(session);
-  await request.save({ session });
+
+  const raw = request as Record<string, unknown>;
+  const id =
+    typeof raw.id === "string"
+      ? raw.id
+      : raw._id != null
+        ? String(raw._id)
+        : undefined;
+  const amountMinor =
+    typeof raw.amountMinor === "bigint"
+      ? raw.amountMinor
+      : typeof raw.amountEgp === "number"
+        ? BigInt(Math.round(raw.amountEgp * 100))
+        : BigInt(0);
+
+  const data: Prisma.RequestUncheckedCreateInput = {
+    ...(id ? { id } : {}),
+    userId: String(raw.userId),
+    ...(typeof raw.organizationId === "string" || raw.organizationId === null
+      ? { organizationId: raw.organizationId }
+      : {}),
+    ...(typeof raw.employeeProfileId === "string" ||
+    raw.employeeProfileId === null
+      ? { employeeProfileId: raw.employeeProfileId }
+      : {}),
+    ...(raw.billingSource === "B2C" || raw.billingSource === "B2B_ALLOWANCE"
+      ? { billingSource: raw.billingSource }
+      : {}),
+    ...(raw.regionCode === "EGY" ||
+    raw.regionCode === "KSA" ||
+    raw.regionCode === "UAE" ||
+    raw.regionCode === null
+      ? { regionCode: raw.regionCode }
+      : {}),
+    ...(typeof raw.cityCode === "string" || raw.cityCode === null
+      ? { cityCode: raw.cityCode }
+      : {}),
+    ...(raw.currencyCode === "EGP" ||
+    raw.currencyCode === "SAR" ||
+    raw.currencyCode === "AED"
+      ? { currencyCode: raw.currencyCode }
+      : {}),
+    dates: Array.isArray(raw.dates) ? raw.dates.map(String) : [],
+    amountMinor,
+    ...(typeof raw.note === "string" ? { note: raw.note } : {}),
+    ...(typeof raw.reviewedById === "string" || raw.reviewedById === null
+      ? { reviewedById: raw.reviewedById }
+      : {}),
+    ...(raw.reviewedAt instanceof Date || raw.reviewedAt === null
+      ? { reviewedAt: raw.reviewedAt }
+      : {}),
+    ...(typeof raw.rejectionReason === "string" || raw.rejectionReason === null
+      ? { rejectionReason: raw.rejectionReason }
+      : {}),
+    ...(typeof raw.paymentStatus === "string"
+      ? { paymentStatus: raw.paymentStatus }
+      : {}),
+    ...(typeof raw.kashierSessionId === "string" ||
+    raw.kashierSessionId === null
+      ? { kashierSessionId: raw.kashierSessionId }
+      : {}),
+    ...(typeof raw.kashierOrderId === "string" || raw.kashierOrderId === null
+      ? { kashierOrderId: raw.kashierOrderId }
+      : {}),
+    ...(Array.isArray(raw.kashierTransactionIds)
+      ? { kashierTransactionIds: raw.kashierTransactionIds.map(String) }
+      : {}),
+    ...(raw.paidAt instanceof Date || raw.paidAt === null
+      ? { paidAt: raw.paidAt }
+      : {}),
+    ...(typeof raw.status === "string" ? { status: raw.status } : {}),
+  };
+
+  await txOrSession.request.create({ data });
 }

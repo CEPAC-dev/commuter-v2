@@ -1,7 +1,8 @@
 import { redirect } from "next/navigation";
 import { getSession } from "@/lib/auth/session";
 import { getProfile } from "@/lib/services/profile";
-import { User } from "@/models/User";
+import { prisma } from "@/lib/db/prisma";
+import { isValidEntityId } from "@/lib/db/ids";
 import { getMapSettings } from "@/lib/maps/settings";
 import { isMultiDayRequestsEnabled } from "@/lib/config/featureFlags";
 import CreateClient from "@/components/create/CreateClient";
@@ -13,11 +14,13 @@ export default async function CreatePage() {
   if (session.role === "admin") redirect("/admin/dashboard");
   const profile = await getProfile(session.userId, session.role);
   const userGender =
-    session.role === "driver"
-      ? ((await User.findById(session.userId)
-          .select("gender")
-          .lean<{ gender?: "male" | "female" | null } | null>())?.gender ??
-        null)
+    session.role === "driver" && isValidEntityId(session.userId)
+      ? ((
+          await prisma.user.findUnique({
+            where: { id: session.userId },
+            select: { gender: true },
+          })
+        )?.gender ?? null)
       : (profile?.gender ?? null);
   const activeRegion = await resolveActiveRegion({ userId: session.userId });
   const region = activeRegion.code;

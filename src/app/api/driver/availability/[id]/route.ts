@@ -1,6 +1,6 @@
 import { NextResponse } from "next/server";
-import { connectDB } from "@/lib/db/mongoose";
-import { Availability } from "@/models/Availability";
+import { prisma } from "@/lib/db/prisma";
+import { isValidEntityId } from "@/lib/db/ids";
 import { getSession } from "@/lib/auth/session";
 import { resolveActiveRegion } from "@/lib/regions/resolveActiveRegion";
 
@@ -13,18 +13,21 @@ export async function DELETE(
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
 
   const { id } = await params;
-  await connectDB();
+  if (!isValidEntityId(id))
+    return NextResponse.json({ error: "Not found." }, { status: 404 });
+
   const region = await resolveActiveRegion({ userId: session.userId });
-  const result = await Availability.deleteOne({
-    _id: id,
-    driverId: session.userId,
-    regionCode: region.code,
-    cityCode: region.cityCode,
+  const result = await prisma.availability.deleteMany({
+    where: {
+      id,
+      driverId: session.userId,
+      regionCode: region.code,
+      cityCode: region.cityCode,
+    },
   });
 
-  if (result.deletedCount === 0)
+  if (result.count === 0)
     return NextResponse.json({ error: "Not found." }, { status: 404 });
 
   return NextResponse.json({ ok: true });
 }
-

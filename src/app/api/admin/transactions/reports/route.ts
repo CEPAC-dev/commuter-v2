@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
-import { connectDB } from "@/lib/db/mongoose";
-import { WalletTransaction } from "@/models/WalletTransaction";
-import { Payment } from "@/models/Payment";
+import type { Prisma } from "@prisma/client";
+import { prisma } from "@/lib/db/prisma";
+import { fromMinor } from "@/lib/db/money";
 import { adminAuth } from "@/lib/middleware/adminAuth";
 import { PERMISSIONS } from "@/lib/auth/permissions";
 
@@ -10,26 +10,37 @@ export const runtime = "nodejs";
 
 /**
  * Financial reports. All aggregates are computed from COMPLETED / SUCCESS
- * statuses only — reserved and pending money is reported separately, never
- * mixed into "collected" totals.
+ * statuses only — reserved and pending money is reported separately.
  */
 export async function GET(req: NextRequest) {
   const auth = await adminAuth(PERMISSIONS.TRANSACTIONS_REPORTS);
   if (!auth.authorized) return auth.response;
 
-  await connectDB();
   const sp = req.nextUrl.searchParams;
   const financialView = (sp.get("financialView") ?? "all") as
     | "all"
     | "refundable"
     | "net_collected";
-  const dateFrom = sp.get("dateFrom") ? new Date(sp.get("dateFrom")!) : null;
-  const dateTo = sp.get("dateTo") ? new Date(sp.get("dateTo")!) : null;
+  const rawFrom = sp.get("dateFrom") ? new Date(sp.get("dateFrom")!) : null;
+  const rawTo = sp.get("dateTo") ? new Date(sp.get("dateTo")!) : null;
+  const dateFrom =
+    rawFrom && !Number.isNaN(rawFrom.getTime()) ? rawFrom : null;
+  const dateTo = rawTo && !Number.isNaN(rawTo.getTime()) ? rawTo : null;
 
-  const range: Record<string, Date> = {};
-  if (dateFrom && !Number.isNaN(dateFrom.getTime())) range.$gte = dateFrom;
-  if (dateTo && !Number.isNaN(dateTo.getTime())) range.$lte = dateTo;
-  const dateMatch = Object.keys(range).length ? { createdAt: range } : {};
+  const createdAtFilter: Prisma.DateTimeFilter | undefined =
+    dateFrom || dateTo
+      ? {
+          ...(dateFrom ? { gte: dateFrom } : {}),
+          ...(dateTo ? { lte: dateTo } : {}),
+        }
+      : undefined;
+
+  const txDateWhere: Prisma.WalletTransactionWhereInput = createdAtFilter
+    ? { createdAt: createdAtFilter }
+    : {};
+  const payDateWhere: Prisma.PaymentWhereInput = createdAtFilter
+    ? { createdAt: createdAtFilter }
+    : {};
 
   const [
     walletCollected,
@@ -42,145 +53,125 @@ export async function GET(req: NextRequest) {
     failed,
     byType,
     paidPayments,
-    refundableRemaining,
+    refundableCandidates,
   ] = await Promise.all([
-    WalletTransaction.aggregate([
-      {
-        $match: { ...dateMatch, type: "payment_captured", status: "completed" },
+    prisma.walletTransaction.aggregate({
+      where: { ...txDateWhere, type: "payment_captured", status: "completed" },
+      _sum: { amountMinor: true },
+      _count: { _all: true },
+    }),
+    prisma.payment.aggregate({
+      where: { ...payDateWhere, overallStatus: "paid" },
+      _sum: { gatewayAmountMinor: true },
+      _count: { _all: true },
+    }),
+    prisma.walletTransaction.aggregate({
+      where: { ...txDateWhere, type: "refund", status: "completed" },
+      _sum: { amountMinor: true },
+      _count: { _all: true },
+    }),
+    prisma.walletTransaction.aggregate({
+      where: {
+        ...txDateWhere,
+        type: "payment_refund_partial",
+        status: "completed",
       },
-      {
-        $group: { _id: null, sum: { $sum: "$amountEgp" }, count: { $sum: 1 } },
+      _sum: { amountMinor: true },
+      _count: { _all: true },
+    }),
+    prisma.walletTransaction.aggregate({
+      where: {
+        ...txDateWhere,
+        type: { in: ["refund", "payment_refund_partial"] },
+        status: "completed",
       },
-    ]),
-    Payment.aggregate([
-      { $match: { ...dateMatch, overallStatus: "paid" } },
-      {
-        $group: {
-          _id: null,
-          sum: { $sum: "$gatewayAmountEgp" },
-          count: { $sum: 1 },
-        },
+      _sum: { amountMinor: true },
+      _count: { _all: true },
+    }),
+    prisma.walletTransaction.aggregate({
+      where: { ...txDateWhere, type: "payment_reserved", status: "pending" },
+      _sum: { amountMinor: true },
+      _count: { _all: true },
+    }),
+    prisma.walletTransaction.count({
+      where: { ...txDateWhere, status: "pending" },
+    }),
+    prisma.walletTransaction.count({
+      where: { ...txDateWhere, status: "failed" },
+    }),
+    prisma.walletTransaction.groupBy({
+      by: ["type", "status"],
+      where: txDateWhere,
+      _sum: { amountMinor: true },
+      _count: { _all: true },
+    }),
+    prisma.payment.aggregate({
+      where: { ...payDateWhere, overallStatus: "paid" },
+      _sum: {
+        totalMinor: true,
+        walletAmountMinor: true,
+        gatewayAmountMinor: true,
       },
-    ]),
-    WalletTransaction.aggregate([
-      {
-        $match: {
-          ...dateMatch,
-          type: "refund",
-          status: "completed",
-        },
+      _count: { _all: true },
+    }),
+    prisma.payment.findMany({
+      where: {
+        ...payDateWhere,
+        overallStatus: { in: ["paid", "partially_refunded"] },
       },
-      {
-        $group: { _id: null, sum: { $sum: "$amountEgp" }, count: { $sum: 1 } },
-      },
-    ]),
-    WalletTransaction.aggregate([
-      {
-        $match: {
-          ...dateMatch,
-          type: "payment_refund_partial",
-          status: "completed",
-        },
-      },
-      {
-        $group: { _id: null, sum: { $sum: "$amountEgp" }, count: { $sum: 1 } },
-      },
-    ]),
-    WalletTransaction.aggregate([
-      {
-        $match: {
-          ...dateMatch,
-          type: { $in: ["refund", "payment_refund_partial"] },
-          status: "completed",
-        },
-      },
-      {
-        $group: { _id: null, sum: { $sum: "$amountEgp" }, count: { $sum: 1 } },
-      },
-    ]),
-    WalletTransaction.aggregate([
-      { $match: { ...dateMatch, type: "payment_reserved", status: "pending" } },
-      {
-        $group: { _id: null, sum: { $sum: "$amountEgp" }, count: { $sum: 1 } },
-      },
-    ]),
-    WalletTransaction.countDocuments({ ...dateMatch, status: "pending" }),
-    WalletTransaction.countDocuments({ ...dateMatch, status: "failed" }),
-    WalletTransaction.aggregate([
-      { $match: dateMatch },
-      {
-        $group: {
-          _id: { type: "$type", status: "$status" },
-          sum: { $sum: "$amountEgp" },
-          count: { $sum: 1 },
-        },
-      },
-    ]),
-    Payment.aggregate([
-      { $match: { ...dateMatch, overallStatus: "paid" } },
-      {
-        $group: {
-          _id: null,
-          totalCollected: { $sum: "$totalEgp" },
-          walletPortion: { $sum: "$walletAmountEgp" },
-          gatewayPortion: { $sum: "$gatewayAmountEgp" },
-          count: { $sum: 1 },
-        },
-      },
-    ]),
-    Payment.aggregate([
-      {
-        $match: {
-          ...dateMatch,
-          overallStatus: { $in: ["paid", "partially_refunded"] },
-        },
-      },
-      {
-        $group: {
-          _id: null,
-          refundableEgp: {
-            $sum: {
-              $max: [{ $subtract: ["$totalEgp", "$refundedAmountEgp"] }, 0],
-            },
-          },
-          count: { $sum: 1 },
-        },
-      },
-    ]),
+      select: { totalMinor: true, refundedMinor: true },
+    }),
   ]);
 
-  const totalCollectedEgp = paidPayments[0]?.totalCollected ?? 0;
-  const totalRefundedEgp = refunds[0]?.sum ?? 0;
-  const totalWalletRefundedEgp = walletRefunded[0]?.sum ?? 0;
-  const totalKashierRefundedEgp = kashierRefunded[0]?.sum ?? 0;
+  let refundableMinor = BigInt(0);
+  for (const p of refundableCandidates) {
+    const diff = p.totalMinor - p.refundedMinor;
+    if (diff > BigInt(0)) {
+      refundableMinor += diff;
+    }
+  }
+
+  const totalCollectedEgp = fromMinor(
+    paidPayments._sum.totalMinor ?? BigInt(0),
+  );
+  const totalRefundedEgp = fromMinor(refunds._sum.amountMinor ?? BigInt(0));
+  const totalWalletRefundedEgp = fromMinor(
+    walletRefunded._sum.amountMinor ?? BigInt(0),
+  );
+  const totalKashierRefundedEgp = fromMinor(
+    kashierRefunded._sum.amountMinor ?? BigInt(0),
+  );
   const netCollectedEgp = totalCollectedEgp - totalRefundedEgp;
 
   return NextResponse.json({
     view: financialView,
     dateFrom: dateFrom?.toISOString() ?? null,
     dateTo: dateTo?.toISOString() ?? null,
-    // Completed (settled) money only.
     completed: {
-      walletVolumeEgp: walletCollected[0]?.sum ?? 0,
-      walletTxCount: walletCollected[0]?.count ?? 0,
-      kashierVolumeEgp: kashierCollected[0]?.sum ?? 0,
-      kashierTxCount: kashierCollected[0]?.count ?? 0,
+      walletVolumeEgp: fromMinor(
+        walletCollected._sum.amountMinor ?? BigInt(0),
+      ),
+      walletTxCount: walletCollected._count._all,
+      kashierVolumeEgp: fromMinor(
+        kashierCollected._sum.gatewayAmountMinor ?? BigInt(0),
+      ),
+      kashierTxCount: kashierCollected._count._all,
       totalCollectedEgp,
-      paidPaymentsCount: paidPayments[0]?.count ?? 0,
+      paidPaymentsCount: paidPayments._count._all,
     },
     refunds: {
       totalWalletRefundedEgp,
       totalKashierRefundedEgp,
       totalRefundedEgp,
-      refundCount: refunds[0]?.count ?? 0,
+      refundCount: refunds._count._all,
     },
     refundable: {
-      refundableEgp: refundableRemaining[0]?.refundableEgp ?? 0,
-      refundablePaymentsCount: refundableRemaining[0]?.count ?? 0,
+      refundableEgp: fromMinor(refundableMinor),
+      refundablePaymentsCount: refundableCandidates.length,
     },
     inflight: {
-      reservedEgp: reservationsHeld[0]?.sum ?? 0,
-      reservationCount: reservationsHeld[0]?.count ?? 0,
+      reservedEgp: fromMinor(reservationsHeld._sum.amountMinor ?? BigInt(0)),
+      reservationCount: reservationsHeld._count._all,
       pendingTxCount: pending,
     },
     failures: { failedTxCount: failed },
@@ -188,10 +179,10 @@ export async function GET(req: NextRequest) {
       netCollectedEgp,
     },
     breakdown: byType.map((b) => ({
-      type: b._id.type,
-      status: b._id.status,
-      sumEgp: b.sum,
-      count: b.count,
+      type: b.type,
+      status: b.status,
+      sumEgp: fromMinor(b._sum.amountMinor ?? BigInt(0)),
+      count: b._count._all,
     })),
   });
 }

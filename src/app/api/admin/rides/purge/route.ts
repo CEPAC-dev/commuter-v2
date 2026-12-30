@@ -1,7 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { adminAuth } from "@/lib/middleware/adminAuth";
-import { connectDB } from "@/lib/db/mongoose";
-import { Ride } from "@/models/Ride";
+import { prisma } from "@/lib/db/prisma";
 
 function isValidDate(value: string) {
   return /^\d{4}-\d{2}-\d{2}$/.test(value);
@@ -13,7 +12,7 @@ function requireAdminPassword(req: NextRequest) {
 
   if (!expectedPassword) {
     return {
-      ok: false,
+      ok: false as const,
       response: NextResponse.json(
         { error: "ADMIN_PASSWORD is not configured on the server." },
         { status: 500 },
@@ -23,7 +22,7 @@ function requireAdminPassword(req: NextRequest) {
 
   if (!providedPassword || providedPassword !== expectedPassword) {
     return {
-      ok: false,
+      ok: false as const,
       response: NextResponse.json(
         { error: "Invalid admin password." },
         { status: 401 },
@@ -31,7 +30,7 @@ function requireAdminPassword(req: NextRequest) {
     };
   }
 
-  return { ok: true };
+  return { ok: true as const };
 }
 
 export async function DELETE(req: NextRequest) {
@@ -40,8 +39,6 @@ export async function DELETE(req: NextRequest) {
 
   const passwordCheck = requireAdminPassword(req);
   if (!passwordCheck.ok) return passwordCheck.response;
-
-  await connectDB();
 
   const { searchParams } = new URL(req.url);
   const date = searchParams.get("date")?.trim();
@@ -53,12 +50,13 @@ export async function DELETE(req: NextRequest) {
     );
   }
 
-  const filter = date ? { date } : {};
-  const result = await Ride.deleteMany(filter);
+  const result = await prisma.ride.deleteMany({
+    where: date ? { date } : {},
+  });
 
   return NextResponse.json({
     ok: true,
-    deletedCount: result.deletedCount ?? 0,
+    deletedCount: result.count,
     scope: date ? "date" : "all",
     date: date ?? null,
   });

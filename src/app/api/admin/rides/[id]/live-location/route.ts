@@ -1,9 +1,9 @@
-import { Types } from "mongoose";
 import { NextResponse } from "next/server";
 import { adminAuth } from "@/lib/middleware/adminAuth";
+import { prisma } from "@/lib/db/prisma";
+import { isValidEntityId } from "@/lib/db/ids";
 import { readDriverLocation } from "@/lib/liveLocation/store";
 import { logLiveShareFailure } from "@/lib/liveShare/errors";
-import { Ride } from "@/models/Ride";
 
 export async function GET(
   _request: Request,
@@ -13,12 +13,15 @@ export async function GET(
   if (!auth.authorized) return auth.response;
 
   const { id } = await params;
-  if (!Types.ObjectId.isValid(id)) {
+  if (!isValidEntityId(id)) {
     return NextResponse.json({ error: "Ride not found." }, { status: 404 });
   }
 
   try {
-    const ride = await Ride.findById(id).select("_id status").lean();
+    const ride = await prisma.ride.findUnique({
+      where: { id },
+      select: { id: true, status: true },
+    });
     if (!ride) {
       return NextResponse.json({ error: "Ride not found." }, { status: 404 });
     }
@@ -29,7 +32,7 @@ export async function GET(
       );
     }
 
-    const location = await readDriverLocation("ride", String(ride._id));
+    const location = await readDriverLocation("ride", ride.id);
     return NextResponse.json(
       { active: true, location },
       { headers: { "Cache-Control": "private, no-store" } },

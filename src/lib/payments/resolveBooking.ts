@@ -1,11 +1,11 @@
-import { Types } from "mongoose";
-import { Request } from "@/models/Request";
-import { Trip } from "@/models/Trip";
+import { prisma } from "@/lib/db/prisma";
+import { isValidEntityId } from "@/lib/db/ids";
+import { mapRequestToDto, mapTripToDto } from "@/lib/mappers/dto";
 import { isTripSettlementBlockedStatus } from "@/lib/payments/tripSettlement";
 import {
-  isApprovedTripPickupPast,
   resolvePayableBookingWith,
 } from "@/lib/payments/resolvePayableBookingRecord";
+
 export {
   isApprovedTripPickupPast,
   isStandaloneTripPayable,
@@ -13,17 +13,20 @@ export {
   resolvePayableBookingWith,
 } from "@/lib/payments/resolvePayableBookingRecord";
 
+export type PayableTripDto = ReturnType<typeof mapTripToDto>;
+export type PayableRequestDto = ReturnType<typeof mapRequestToDto>;
+
 export type PayableBooking =
   | {
       kind: "trip";
-      doc: ReturnType<typeof Trip.hydrate>;
+      doc: PayableTripDto;
       amountEgp: number;
       paymentStatus: string;
       status: string;
     }
   | {
       kind: "request";
-      doc: ReturnType<typeof Request.hydrate>;
+      doc: PayableRequestDto;
       amountEgp: number;
       paymentStatus: string;
       status: string;
@@ -33,23 +36,35 @@ export async function resolvePayableBooking(
   bookingId: string,
   userId?: string,
 ): Promise<PayableBooking | null> {
-  if (!Types.ObjectId.isValid(bookingId)) return null;
+  if (!isValidEntityId(bookingId)) return null;
+  if (userId && !isValidEntityId(userId)) return null;
 
-  const ownerFilter = userId
-    ? { userId: new Types.ObjectId(userId) }
-    : {};
   return resolvePayableBookingWith(
-    () =>
-      Trip.findOne({
-        _id: new Types.ObjectId(bookingId),
-        requestId: null,
-        ...ownerFilter,
-      }),
-    () =>
-      Request.findOne({
-        _id: new Types.ObjectId(bookingId),
-        ...ownerFilter,
-      }),
+    async () => {
+      const trip = await prisma.trip.findFirst({
+        where: {
+          id: bookingId,
+          requestId: null,
+          ...(userId ? { userId } : {}),
+        },
+      });
+      return trip ? mapTripToDto(trip) : null;
+    },
+    async () => {
+      const req = await prisma.request.findFirst({
+        where: {
+          id: bookingId,
+          ...(userId ? { userId } : {}),
+        },
+        include: {
+          trips: {
+            select: { id: true },
+            orderBy: [{ date: "asc" }, { cycleIndex: "asc" }],
+          },
+        },
+      });
+      return req ? mapRequestToDto(req) : null;
+    },
   );
 }
 

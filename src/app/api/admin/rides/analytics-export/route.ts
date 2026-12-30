@@ -1,13 +1,9 @@
 import ExcelJS from "exceljs";
-import { Types } from "mongoose";
+import type { Prisma } from "@prisma/client";
 import { NextRequest, NextResponse } from "next/server";
 import { adminAuth } from "@/lib/middleware/adminAuth";
-import { connectDB } from "@/lib/db/mongoose";
-import { Log } from "@/models/Log";
-import { Ride } from "@/models/Ride";
-import { RideLocationSample } from "@/models/RideLocationSample";
-import { Trip } from "@/models/Trip";
-import { User } from "@/models/User";
+import { prisma } from "@/lib/db/prisma";
+import { fromMinor } from "@/lib/db/money";
 import { VEHICLES } from "@/lib/config/vehicles";
 
 export const dynamic = "force-dynamic";
@@ -30,27 +26,8 @@ type RouteStop = {
   boardingNumber?: number;
   alightingNumber?: number;
 };
-type RideRecord = {
-  _id: Types.ObjectId;
-  rideNumber: number;
-  regionCode?: string | null;
-  cityCode?: string;
-  date: string;
-  rideType: string;
-  vehicleType: string;
-  status: string;
-  driverId?: Types.ObjectId | null;
-  assignedDriver?: { name?: string; carType?: string; plate?: string } | null;
-  startTime: string;
-  endTime: string;
-  completedAt?: Date | null;
-  route?: RouteStop[];
-  passengers?: Array<{ tripNumber?: number; status?: string }>;
-  passengersCount?: number;
-  totalCost?: number;
-};
 type SampleRecord = {
-  rideId: Types.ObjectId;
+  rideId: string;
   lat: number;
   lng: number;
   accuracy?: number | null;
@@ -60,11 +37,11 @@ type SampleRecord = {
   receivedAt: Date;
 };
 type StopEvent = {
-  stationIndex: number;
+  stationIndex: number | null;
   stationName?: string | null;
   actionTimestamp?: Date;
   createdAt?: Date;
-  metadata?: { currentLocation?: Point };
+  metadata?: unknown;
 };
 
 function isValidDateOnly(value: string): boolean {
@@ -144,8 +121,13 @@ function setWidths(sheet: ExcelJS.Worksheet, maxWidth = 34) {
 function getStopEventsByIndex(events: StopEvent[]): Map<number, StopEvent> {
   const result = new Map<number, StopEvent>();
   for (const event of events) {
-    if (!Number.isInteger(event.stationIndex) || event.stationIndex < 1)
+    if (
+      typeof event.stationIndex !== "number" ||
+      !Number.isInteger(event.stationIndex) ||
+      event.stationIndex < 1
+    ) {
       continue;
+    }
     const existing = result.get(event.stationIndex);
     const eventTime = toDate(event.actionTimestamp) ?? toDate(event.createdAt);
     const existingTime = existing
@@ -230,12 +212,12 @@ function estimateLegDistance(
       const recordedAt = toDate(sample.recordedAt);
       return Boolean(
         recordedAt &&
-        startAt &&
-        endAt &&
-        recordedAt >= startAt &&
-        recordedAt <= endAt &&
-        typeof sample.accuracy === "number" &&
-        sample.accuracy <= MAX_DISTANCE_ACCURACY_METERS,
+          startAt &&
+          endAt &&
+          recordedAt >= startAt &&
+          recordedAt <= endAt &&
+          typeof sample.accuracy === "number" &&
+          sample.accuracy <= MAX_DISTANCE_ACCURACY_METERS,
       );
     })
     .map((sample) => ({
@@ -354,21 +336,30 @@ export async function GET(req: NextRequest) {
     );
   }
 
-  await connectDB();
-  const rideFilter: Record<string, unknown> = {
+  const now = new Date();
+  await prisma.rideLocationSample
+    .deleteMany({ where: { expiresAt: { lt: now } } })
+    .catch(() => null);
+
+  const rideWhere: Prisma.RideWhereInput = {
     regionCode: auth.region.code,
     cityCode: auth.region.cityCode,
-    date: { $gte: fromDate, $lte: endDate },
+    date: { gte: fromDate, lte: endDate },
+    ...(statusFilter === "completed" ? { status: "completed" } : {}),
+    ...(vehicleType ? { vehicleType } : {}),
+    ...(rideNumber !== null ? { rideNumber } : {}),
   };
-  if (statusFilter === "completed") rideFilter.status = "completed";
-  if (vehicleType) rideFilter.vehicleType = vehicleType;
-  if (rideNumber !== null) rideFilter.rideNumber = rideNumber;
 
-  const rides = await Ride.find(rideFilter)
-    .sort({ date: 1, startTime: 1, rideNumber: 1 })
-    .limit(MAX_RIDES + 1)
-    .lean<RideRecord[]>();
-  if (rides.length > MAX_RIDES) {
+  const rideRows = await prisma.ride.findMany({
+    where: rideWhere,
+    orderBy: [{ date: "asc" }, { startTime: "asc" }, { rideNumber: "asc" }],
+    take: MAX_RIDES + 1,
+    include: {
+      stops: { orderBy: { idx: "asc" } },
+      passengers: { select: { tripNumber: true, status: true } },
+    },
+  });
+  if (rideRows.length > MAX_RIDES) {
     return NextResponse.json(
       {
         error: `More than ${MAX_RIDES} rides match. Narrow the date or vehicle filters.`,
@@ -377,26 +368,42 @@ export async function GET(req: NextRequest) {
     );
   }
 
-  const rideIds = rides.map((ride) => ride._id);
+  const rideIds = rideRows.map((ride) => ride.id);
   const driverIds = Array.from(
-    new Set(rides.map((ride) => String(ride.driverId ?? "")).filter(Boolean)),
+    new Set(rideRows.map((ride) => ride.driverId ?? "").filter(Boolean)),
   );
   const [drivers, trips, samples] = await Promise.all([
     driverIds.length
-      ? User.find({ _id: { $in: driverIds } })
-          .select("userNumber name")
-          .lean<{ _id: unknown; userNumber?: number; name?: string }[]>()
+      ? prisma.user.findMany({
+          where: { id: { in: driverIds } },
+          select: { id: true, userNumber: true, name: true },
+        })
       : Promise.resolve([]),
     rideIds.length
-      ? Trip.find({ rideId: { $in: rideIds } })
-          .select("_id rideId")
-          .lean<{ _id: Types.ObjectId; rideId?: Types.ObjectId | null }[]>()
+      ? prisma.trip.findMany({
+          where: { rideId: { in: rideIds } },
+          select: { id: true, rideId: true },
+        })
       : Promise.resolve([]),
     rideIds.length
-      ? RideLocationSample.find({ rideId: { $in: rideIds } })
-          .sort({ rideId: 1, recordedAt: 1 })
-          .limit(MAX_LOCATION_SAMPLES + 1)
-          .lean<SampleRecord[]>()
+      ? prisma.rideLocationSample.findMany({
+          where: {
+            rideId: { in: rideIds },
+            expiresAt: { gt: now },
+          },
+          orderBy: [{ rideId: "asc" }, { recordedAt: "asc" }],
+          take: MAX_LOCATION_SAMPLES + 1,
+          select: {
+            rideId: true,
+            lat: true,
+            lng: true,
+            accuracy: true,
+            heading: true,
+            speed: true,
+            recordedAt: true,
+            receivedAt: true,
+          },
+        })
       : Promise.resolve([]),
   ]);
   if (samples.length > MAX_LOCATION_SAMPLES) {
@@ -408,33 +415,31 @@ export async function GET(req: NextRequest) {
       { status: 413 },
     );
   }
-  const driverById = new Map(
-    drivers.map((driver) => [String(driver._id), driver]),
-  );
+  const driverById = new Map(drivers.map((driver) => [driver.id, driver]));
   const tripToRideId = new Map(
-    trips.map((trip) => [String(trip._id), String(trip.rideId ?? "")]),
+    trips.map((trip) => [trip.id, String(trip.rideId ?? "")]),
   );
-  const tripIds = trips.map((trip) => trip._id);
+  const tripIds = trips.map((trip) => trip.id);
   const logs = rideIds.length
-    ? await Log.find({
-        action: "station_arrived",
-        $or: [
-          { rideId: { $in: rideIds } },
-          ...(tripIds.length ? [{ tripId: { $in: tripIds } }] : []),
-        ],
+    ? await prisma.auditLog.findMany({
+        where: {
+          action: "station_arrived",
+          OR: [
+            { rideId: { in: rideIds } },
+            ...(tripIds.length ? [{ tripId: { in: tripIds } }] : []),
+          ],
+        },
+        select: {
+          rideId: true,
+          tripId: true,
+          stationIndex: true,
+          stationName: true,
+          actionTimestamp: true,
+          createdAt: true,
+          metadata: true,
+        },
+        orderBy: [{ actionTimestamp: "asc" }, { createdAt: "asc" }],
       })
-        .select(
-          "rideId tripId stationIndex stationName actionTimestamp createdAt metadata",
-        )
-        .sort({ actionTimestamp: 1, createdAt: 1 })
-        .lean<
-          Array<
-            StopEvent & {
-              rideId?: Types.ObjectId | null;
-              tripId?: Types.ObjectId | null;
-            }
-          >
-        >()
     : [];
 
   const eventsByRide = new Map<string, StopEvent[]>();
@@ -449,7 +454,7 @@ export async function GET(req: NextRequest) {
   }
   const samplesByRide = new Map<string, SampleRecord[]>();
   for (const sample of samples) {
-    const key = String(sample.rideId);
+    const key = sample.rideId;
     const grouped = samplesByRide.get(key) ?? [];
     grouped.push(sample);
     samplesByRide.set(key, grouped);
@@ -522,12 +527,27 @@ export async function GET(req: NextRequest) {
     "Phone_Reported_Speed_Kmh",
   ]);
 
-  for (const ride of rides) {
-    const rideId = String(ride._id);
-    const driver = driverById.get(String(ride.driverId ?? ""));
+  for (const ride of rideRows) {
+    const rideId = ride.id;
+    const driver = driverById.get(ride.driverId ?? "");
     const rideSamples = samplesByRide.get(rideId) ?? [];
     const eventsByIndex = getStopEventsByIndex(eventsByRide.get(rideId) ?? []);
-    const route = Array.isArray(ride.route) ? ride.route : [];
+    const assignedDriver =
+      ride.assignedDriver && typeof ride.assignedDriver === "object"
+        ? (ride.assignedDriver as { name?: string })
+        : null;
+    const route: RouteStop[] = ride.stops.map((stop) => ({
+      point: {
+        address: stop.pointAddress,
+        lat: stop.pointLat,
+        lng: stop.pointLng,
+      },
+      arrival: stop.arrival ?? undefined,
+      departure: stop.departure ?? undefined,
+      waitingMinutes: stop.waitingMinutes,
+      boardingNumber: stop.boardingNumber,
+      alightingNumber: stop.alightingNumber,
+    }));
 
     ridesSheet.addRow([
       rideId,
@@ -536,14 +556,14 @@ export async function GET(req: NextRequest) {
       ride.status,
       ride.rideType,
       ride.vehicleType,
-      ride.driverId ? String(ride.driverId) : "",
+      ride.driverId ?? "",
       driver?.userNumber ?? "",
-      ride.assignedDriver?.name ?? driver?.name ?? "",
+      assignedDriver?.name ?? driver?.name ?? "",
       ride.startTime,
       ride.endTime,
       ride.completedAt ?? "",
-      ride.passengersCount ?? ride.passengers?.length ?? 0,
-      ride.totalCost ?? 0,
+      ride.passengersCount ?? ride.passengers.length,
+      fromMinor(ride.totalCostMinor),
     ]);
 
     route.forEach((stop, index) => {
@@ -607,10 +627,10 @@ export async function GET(req: NextRequest) {
         const recordedAt = toDate(sample.recordedAt);
         return Boolean(
           recordedAt &&
-          departure.time &&
-          legEndAt &&
-          recordedAt >= departure.time &&
-          recordedAt <= legEndAt,
+            departure.time &&
+            legEndAt &&
+            recordedAt >= departure.time &&
+            recordedAt <= legEndAt,
         );
       });
       const distance = estimateLegDistance(

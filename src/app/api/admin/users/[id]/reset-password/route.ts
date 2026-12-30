@@ -1,9 +1,8 @@
 import { NextRequest, NextResponse } from "next/server";
 import bcrypt from "bcryptjs";
-import { Types } from "mongoose";
 import { adminAuth } from "@/lib/middleware/adminAuth";
-import { connectDB } from "@/lib/db/mongoose";
-import { User } from "@/models/User";
+import { prisma } from "@/lib/db/prisma";
+import { isValidEntityId } from "@/lib/db/ids";
 import { validateMutationRequest } from "@/lib/security/request";
 
 export async function POST(
@@ -39,23 +38,24 @@ export async function POST(
   }
 
   const { id } = await params;
-  if (!Types.ObjectId.isValid(id)) {
+  if (!isValidEntityId(id)) {
     return NextResponse.json({ error: "Invalid user id" }, { status: 400 });
   }
 
-  await connectDB();
-  const user = await User.findByIdAndUpdate(
-    id,
-    {
-      $set: {
-        passwordHash: await bcrypt.hash(defaultPassword, 12),
-        resetPassword: true,
-      },
-    },
-    { returnDocument: "after" },
-  ).select("_id");
-  if (!user)
+  const existing = await prisma.user.findUnique({
+    where: { id },
+    select: { id: true },
+  });
+  if (!existing)
     return NextResponse.json({ error: "User not found" }, { status: 404 });
+
+  await prisma.user.update({
+    where: { id },
+    data: {
+      passwordHash: await bcrypt.hash(defaultPassword, 12),
+      resetPassword: true,
+    },
+  });
 
   return NextResponse.json({ ok: true });
 }

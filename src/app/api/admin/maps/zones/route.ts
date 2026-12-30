@@ -1,11 +1,11 @@
 import { NextRequest, NextResponse } from "next/server";
 import { adminAuth } from "@/lib/middleware/adminAuth";
-import { connectDB } from "@/lib/db/mongoose";
+import { prisma } from "@/lib/db/prisma";
 import { isRegionCode } from "@/lib/config/regions";
 import type { ZoneFeature } from "@/lib/geo/zones";
 import { getServiceZoneConfig } from "@/lib/geo/zones.server";
-import { OperatingCity } from "@/models/OperatingCity";
 import { validateMutationRequest } from "@/lib/security/request";
+import type { Prisma } from "@prisma/client";
 
 const MAX_GEOJSON_BYTES = 8 * 1024 * 1024;
 const MAX_FEATURES = 5000;
@@ -61,7 +61,10 @@ function isValidGeometry(feature: Record<string, unknown>): boolean {
 function countPositions(value: unknown): number {
   if (!Array.isArray(value)) return 0;
   if (value.length >= 2 && typeof value[0] === "number") return 1;
-  return value.reduce<number>((count, item) => count + countPositions(item), 0);
+  return value.reduce<number>(
+    (count, item) => count + countPositions(item),
+    0,
+  );
 }
 
 function normalizeFeatures(value: unknown): ZoneFeature[] | null {
@@ -114,9 +117,15 @@ function normalizeFeatures(value: unknown): ZoneFeature[] | null {
 
 export async function GET(request: NextRequest) {
   const regionCode = request.nextUrl.searchParams.get("regionCode");
-  const cityCode = request.nextUrl.searchParams.get("cityCode")?.trim().toLowerCase();
+  const cityCode = request.nextUrl.searchParams
+    .get("cityCode")
+    ?.trim()
+    .toLowerCase();
   if (!isRegionCode(regionCode) || !cityCode) {
-    return NextResponse.json({ error: "Choose a valid Region and City/State." }, { status: 400 });
+    return NextResponse.json(
+      { error: "Choose a valid Region and City/State." },
+      { status: 400 },
+    );
   }
   const auth = await adminAuth(undefined, regionCode, cityCode);
   if (!auth.authorized) return auth.response;
@@ -140,13 +149,18 @@ export async function PUT(request: NextRequest) {
     const body = JSON.parse(rawBody) as Record<string, unknown>;
     const regionCode = body.regionCode;
     const cityCode =
-      typeof body.cityCode === "string" ? body.cityCode.trim().toLowerCase() : "";
+      typeof body.cityCode === "string"
+        ? body.cityCode.trim().toLowerCase()
+        : "";
     if (!isRegionCode(regionCode) || !cityCode) {
-      return NextResponse.json({ error: "Choose a valid Region and City/State." }, { status: 400 });
+      return NextResponse.json(
+        { error: "Choose a valid Region and City/State." },
+        { status: 400 },
+      );
     }
     const auth = await adminAuth(undefined, regionCode, cityCode);
     if (!auth.authorized) return auth.response;
-    await connectDB();
+
     const features = normalizeFeatures(body.geojson);
     if (!features) {
       return NextResponse.json(
@@ -162,22 +176,25 @@ export async function PUT(request: NextRequest) {
         ? body.sourceName.trim().slice(0, 160)
         : "admin-upload.geojson";
 
-    const data = await OperatingCity.findOneAndUpdate(
-      { regionCode, cityCode },
-      {
-        $set: {
-          zoneFeatures: features,
-          zoneSourceName: sourceName,
-        },
-      },
-      { returnDocument: "after", runValidators: true },
-    ).lean();
-    if (!data) {
+    const existing = await prisma.operatingCity.findUnique({
+      where: { regionCode_cityCode: { regionCode, cityCode } },
+      select: { id: true },
+    });
+    if (!existing) {
       return NextResponse.json(
         { error: "Invalid City/State for this Region." },
         { status: 400 },
       );
     }
+
+    await prisma.operatingCity.update({
+      where: { id: existing.id },
+      data: {
+        zoneFeatures: features as unknown as Prisma.InputJsonValue,
+        zoneSourceName: sourceName,
+      },
+    });
+
     return NextResponse.json({
       data: {
         regionCode,

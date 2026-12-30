@@ -1,15 +1,15 @@
 import { NextRequest, NextResponse } from "next/server";
-import { connectDB } from "@/lib/db/mongoose";
+import { Prisma } from "@prisma/client";
+import { prisma } from "@/lib/db/prisma";
+import { isValidEntityId } from "@/lib/db/ids";
 import { enforceRateLimit } from "@/lib/security/rateLimit";
 import {
   INVALID_PUBLIC_SHARE,
   readPublicShare,
 } from "@/lib/liveShare/public";
+import type { LocationInput, PublicTripSnapshot } from "@/lib/liveShare/logic";
 import { assertLiveShareSecret, verifyShareToken } from "@/lib/liveShare/token";
 import { logLiveShareFailure } from "@/lib/liveShare/errors";
-import { Ride } from "@/models/Ride";
-import { Trip } from "@/models/Trip";
-import { TripShare } from "@/models/TripShare";
 import { readDriverLocation } from "@/lib/liveLocation/store";
 
 interface RouteContext {
@@ -33,6 +33,38 @@ function publicJson(
   });
 }
 
+function parseLastLocation(
+  raw: Prisma.JsonValue | null | undefined,
+): (LocationInput & { receivedAt: Date }) | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const obj = raw as Record<string, unknown>;
+  if (
+    typeof obj.lat !== "number" ||
+    typeof obj.lng !== "number" ||
+    (typeof obj.recordedAt !== "string" && !(obj.recordedAt instanceof Date)) ||
+    (typeof obj.receivedAt !== "string" && !(obj.receivedAt instanceof Date))
+  ) {
+    return null;
+  }
+  const recordedAt = new Date(obj.recordedAt);
+  const receivedAt = new Date(obj.receivedAt);
+  if (
+    !Number.isFinite(recordedAt.getTime()) ||
+    !Number.isFinite(receivedAt.getTime())
+  ) {
+    return null;
+  }
+  return {
+    lat: obj.lat,
+    lng: obj.lng,
+    accuracy: typeof obj.accuracy === "number" ? obj.accuracy : null,
+    heading: typeof obj.heading === "number" ? obj.heading : null,
+    speed: typeof obj.speed === "number" ? obj.speed : null,
+    recordedAt,
+    receivedAt,
+  };
+}
+
 export async function GET(request: NextRequest, { params }: RouteContext) {
   try {
     const secret = assertLiveShareSecret();
@@ -40,51 +72,92 @@ export async function GET(request: NextRequest, { params }: RouteContext) {
     if (!verifyShareToken(token, secret)) {
       return publicJson(INVALID_PUBLIC_SHARE, 404);
     }
-    await connectDB();
+
+    const now = new Date();
+    await prisma.tripShare
+      .deleteMany({ where: { deleteAt: { lt: now } } })
+      .catch(() => {});
+
     const result = await readPublicShare(
-      { token, secret, now: new Date() },
+      { token, secret, now },
       {
         async load(shareId) {
-          const share = await TripShare.findById(shareId)
-            .select(
-              "tripId active revokedAt endedAt expiresAt lastLocation viewCount lastViewedAt",
-            )
-            .lean();
+          if (!isValidEntityId(shareId)) return null;
+          const share = await prisma.tripShare.findFirst({
+            where: {
+              id: shareId,
+              deleteAt: { gt: now },
+            },
+            select: {
+              id: true,
+              tripId: true,
+              active: true,
+              revokedAt: true,
+              endedAt: true,
+              expiresAt: true,
+              lastLocation: true,
+              viewCount: true,
+              lastViewedAt: true,
+            },
+          });
           if (!share) return null;
 
-          const trip = await Trip.findById(share.tripId)
-            .select(
-              "userId driverId status pickup dropoff rideId assignedDriver updatedAt",
-            )
-            .lean();
+          const trip = await prisma.trip.findUnique({
+            where: { id: share.tripId },
+            select: {
+              id: true,
+              userId: true,
+              driverId: true,
+              status: true,
+              pickupLat: true,
+              pickupLng: true,
+              dropoffLat: true,
+              dropoffLng: true,
+              rideId: true,
+              assignedDriver: true,
+              updatedAt: true,
+            },
+          });
           if (!trip) return null;
           const ride = trip.rideId
-            ? await Ride.findById(trip.rideId)
-                .select("status updatedAt")
-                .lean()
+            ? await prisma.ride.findUnique({
+                where: { id: trip.rideId },
+                select: { status: true, driverId: true, updatedAt: true },
+              })
             : null;
           const trackingActive =
             trip.status === "active" || ride?.status === "active";
           const driverLocation = trackingActive
             ? await readDriverLocation(
                 trip.rideId ? "ride" : "trip",
-                String(trip.rideId ?? trip._id),
+                trip.rideId ?? trip.id,
               )
             : null;
           return {
             share: {
-              id: String(share._id),
+              id: share.id,
               active: share.active,
               revokedAt: share.revokedAt,
               endedAt: share.endedAt,
               expiresAt: share.expiresAt,
-              lastLocation: share.lastLocation,
+              lastLocation: parseLastLocation(share.lastLocation),
               viewCount: share.viewCount,
               lastViewedAt: share.lastViewedAt,
             },
             trip: {
-              ...trip,
-              tripId: String(trip._id),
+              userId: trip.userId,
+              driverId: trip.driverId,
+              status: trip.status,
+              updatedAt: trip.updatedAt,
+              pickup: { lat: trip.pickupLat, lng: trip.pickupLng },
+              dropoff: { lat: trip.dropoffLat, lng: trip.dropoffLng },
+              assignedDriver:
+                trip.assignedDriver &&
+                typeof trip.assignedDriver === "object" &&
+                !Array.isArray(trip.assignedDriver)
+                  ? (trip.assignedDriver as PublicTripSnapshot["assignedDriver"])
+                  : null,
+              tripId: trip.id,
               trackingActive,
               driverLocation,
             },
@@ -92,26 +165,29 @@ export async function GET(request: NextRequest, { params }: RouteContext) {
           };
         },
         async markEnded(shareId, endedAt) {
-          await TripShare.updateOne(
-            { _id: shareId, endedAt: null },
-            { $set: { endedAt }, $unset: { lastLocation: 1 } },
-          );
+          await prisma.tripShare.updateMany({
+            where: { id: shareId, endedAt: null },
+            data: { endedAt, lastLocation: Prisma.DbNull },
+          });
         },
-        async touchViewer(shareId, now, earliestLastViewedAt) {
-          await TripShare.updateOne(
-            {
-              _id: shareId,
+        async touchViewer(shareId, touchNow, earliestLastViewedAt) {
+          await prisma.tripShare.updateMany({
+            where: {
+              id: shareId,
               active: true,
               revokedAt: null,
-              expiresAt: { $gt: now },
-              $or: [
-                { lastViewedAt: { $exists: false } },
+              expiresAt: { gt: touchNow },
+              deleteAt: { gt: touchNow },
+              OR: [
                 { lastViewedAt: null },
-                { lastViewedAt: { $lte: earliestLastViewedAt } },
+                { lastViewedAt: { lte: earliestLastViewedAt } },
               ],
             },
-            { $inc: { viewCount: 1 }, $set: { lastViewedAt: now } },
-          );
+            data: {
+              viewCount: { increment: 1 },
+              lastViewedAt: touchNow,
+            },
+          });
         },
       },
       async () => {

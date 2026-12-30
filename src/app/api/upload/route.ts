@@ -1,11 +1,15 @@
 import { NextRequest, NextResponse } from "next/server";
 import { randomUUID } from "crypto";
-import { GridFSBucket } from "mongodb";
 import { getSession } from "@/lib/auth/session";
-import { connectDB } from "@/lib/db/mongoose";
-import { ALLOWED_UPLOAD_EXTENSIONS } from "@/lib/uploads";
+import { newEntityId } from "@/lib/db/ids";
+import { putMediaObject } from "@/lib/storage/mediaStorage";
+import {
+  ALLOWED_UPLOAD_EXTENSIONS,
+  UPLOAD_CONTENT_TYPES,
+  type AllowedUploadExtension,
+} from "@/lib/uploads";
 
-const ALLOWED_TYPES: Record<string, string> = {
+const ALLOWED_TYPES: Record<string, AllowedUploadExtension> = {
   "image/jpeg": ".jpg",
   "image/jpg": ".jpg",
   "image/png": ".png",
@@ -16,28 +20,27 @@ const ALLOWED_TYPES: Record<string, string> = {
 
 const MAX_SIZE = 5 * 1024 * 1024; // 5MB
 
-function getFileExtension(file: File): string | null {
-  // Try MIME type first
+function getFileExtension(file: File): AllowedUploadExtension | null {
   if (file.type && ALLOWED_TYPES[file.type]) {
     return ALLOWED_TYPES[file.type];
   }
 
-  // Fallback: extract extension from filename
   const name = file.name.toLowerCase();
   const lastDot = name.lastIndexOf(".");
   if (lastDot === -1) return null;
 
-  const ext = name.slice(lastDot);
-  return ALLOWED_UPLOAD_EXTENSIONS.includes(ext as (typeof ALLOWED_UPLOAD_EXTENSIONS)[number])
-    ? ext
-    : null;
+  const ext = name.slice(lastDot) as AllowedUploadExtension;
+  return ALLOWED_UPLOAD_EXTENSIONS.includes(ext) ? ext : null;
 }
 
 export async function POST(req: NextRequest) {
   const session = await getSession();
   if (!session)
     return NextResponse.json(
-      { error: "Unauthorized", errorAr: "انتهت الجلسة. يرجى تسجيل الدخول مرة أخرى." },
+      {
+        error: "Unauthorized",
+        errorAr: "انتهت الجلسة. يرجى تسجيل الدخول مرة أخرى.",
+      },
       { status: 401 },
     );
 
@@ -59,8 +62,8 @@ export async function POST(req: NextRequest) {
           errorAr: "نوع الملف غير مدعوم. استخدم JPG أو PNG أو WEBP.",
           debug: {
             mimeType: file.type || "empty",
-            filename: file.name
-          }
+            filename: file.name,
+          },
         },
         { status: 400 },
       );
@@ -76,19 +79,14 @@ export async function POST(req: NextRequest) {
 
     const filename = `${randomUUID()}${ext}`;
     const buffer = Buffer.from(await file.arrayBuffer());
-    const mongoose = await connectDB();
-    const db = mongoose.connection.db;
-    if (!db) throw new Error("Database connection is unavailable");
-    const bucket = new GridFSBucket(db, {
-      bucketName: "uploads",
-    });
-    await new Promise<void>((resolve, reject) => {
-      const uploadStream = bucket.openUploadStream(filename, {
-        metadata: { contentType: file.type, originalName: file.name },
-      });
-      uploadStream.once("error", reject);
-      uploadStream.once("finish", () => resolve());
-      uploadStream.end(buffer);
+
+    await putMediaObject({
+      id: newEntityId(),
+      filename,
+      buffer,
+      contentType: file.type || UPLOAD_CONTENT_TYPES[ext],
+      originalName: file.name,
+      uploadedById: session.userId,
     });
 
     const relativePath = `/api/upload/${filename}`;

@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import Image from "next/image";
 import {
@@ -69,6 +69,19 @@ import {
   FleetManagement,
   OperationsRecords,
 } from "./B2BOperations";
+import {
+  CorporateBulkImportModal,
+  CorporateLiveModulePage,
+} from "./CorporateLiveModules";
+import {
+  ProviderLiveModulePage,
+  type ProviderLiveSection,
+} from "./ProviderLiveModules";
+import {
+  formatB2bMoney,
+  type B2bLivePortalPayload,
+  type B2bProviderLivePortalPayload,
+} from "@/types/b2b";
 import { Badge as UiBadge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -518,7 +531,17 @@ export default function B2BExperience({
   initialSection = "overview",
   initialRole = "corporate",
   initialLang = "ar",
+  liveEmployees,
+  liveTrips,
+  livePortal,
+  liveProvider,
+  liveProviderTrips,
 }: {
+  liveEmployees?: Employee[];
+  liveTrips?: Trip[];
+  livePortal?: B2bLivePortalPayload;
+  liveProvider?: B2bProviderLivePortalPayload;
+  liveProviderTrips?: Trip[];
   initialSection?: Key;
   initialRole?: B2BRole;
   initialLang?: B2BLang;
@@ -530,8 +553,24 @@ export default function B2BExperience({
   const [collapsed, setCollapsed] = useState(false);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [search, setSearch] = useState("");
-  const [employees, setEmployees] = useState<Employee[]>(initialEmployees);
-  const [trips, setTrips] = useState<Trip[]>(initialTrips);
+  const [employees, setEmployees] = useState<Employee[]>(
+    liveEmployees ?? initialEmployees,
+  );
+  const [trips, setTrips] = useState<Trip[]>(
+    role === "operations"
+      ? (liveProviderTrips ?? liveTrips ?? initialTrips)
+      : (liveTrips ?? initialTrips),
+  );
+  const [portalState, setPortalState] = useState<
+    B2bLivePortalPayload | undefined
+  >(livePortal);
+  const [providerState, setProviderState] = useState<
+    B2bProviderLivePortalPayload | undefined
+  >(liveProvider);
+  const isLive = Boolean(liveEmployees || livePortal || liveProvider);
+  const syncedRef = useRef<Map<string, string>>(
+    new Map((liveEmployees ?? []).map((e) => [e.id, JSON.stringify(e)])),
+  );
   const [dialog, setDialog] = useState<
     "employee" | "dispatch" | "import" | null
   >(null);
@@ -539,6 +578,37 @@ export default function B2BExperience({
   const t = (key: string) => copy[lang][key] ?? key;
   const rtl = lang === "ar";
   useEffect(() => {
+    if (!isLive) return;
+    for (const emp of employees) {
+      const snap = JSON.stringify(emp);
+      const prev = syncedRef.current.get(emp.id);
+      if (prev === snap) continue;
+      const isNew = prev === undefined;
+      syncedRef.current.set(emp.id, snap);
+      void fetch(
+        isNew
+          ? "/api/b2b/employees"
+          : `/api/b2b/employees/${encodeURIComponent(emp.id)}`,
+        {
+          method: isNew ? "POST" : "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            employeeCode: emp.id,
+            name: emp.name,
+            nameAr: emp.nameAr,
+            phone: emp.phone,
+            department: emp.department,
+            departmentAr: emp.departmentAr,
+            eligible: emp.eligible,
+            eligibilityStartDate: emp.eligibilityStartDate ?? null,
+            budget: emp.budget,
+          }),
+        },
+      ).catch(() => syncedRef.current.delete(emp.id));
+    }
+  }, [employees, isLive]);
+  useEffect(() => {
+    if (isLive) return;
     const stored = localStorage.getItem("commuter-b2b-demo");
     if (stored) {
       try {
@@ -551,11 +621,12 @@ export default function B2BExperience({
     }
   }, []);
   useEffect(() => {
+    if (isLive) return;
     localStorage.setItem(
       "commuter-b2b-demo",
       JSON.stringify({ employees, trips }),
     );
-  }, [employees, trips]);
+  }, [employees, trips, isLive]);
   useEffect(() => {
     if (!toast) return;
     const id = window.setTimeout(() => setToast(""), 2600);
@@ -632,12 +703,36 @@ export default function B2BExperience({
               </div>
               <div className="mt-7 rounded-2xl border border-[#cde9e4] bg-[#eaf8f6] p-3">
                 <p className="text-[11px] font-bold text-[#087d70]">
-                  {t("demo")}
+                  {role === "operations" && providerState
+                    ? lang === "ar"
+                      ? "مزوّد أسطول مباشر"
+                      : "LIVE FLEET PROVIDER"
+                    : portalState
+                      ? lang === "ar"
+                        ? "بيانات مؤسسية مباشرة"
+                        : "LIVE ORGANIZATION"
+                      : t("demo")}
                 </p>
                 <p className="mt-1 text-sm font-bold text-[#0B1E3D]">
-                  الهيئة العامة للخدمات
+                  {role === "operations" && providerState
+                    ? lang === "ar"
+                      ? providerState.provider.nameAr ||
+                        providerState.provider.name
+                      : providerState.provider.name
+                    : portalState
+                      ? lang === "ar"
+                        ? portalState.organization.nameAr ||
+                          portalState.organization.name
+                        : portalState.organization.name
+                      : "الهيئة العامة للخدمات"}
                 </p>
-                <p className="mt-1 text-xs text-slate-500">Riyadh · KSA</p>
+                <p className="mt-1 text-xs text-slate-500">
+                  {role === "operations" && providerState
+                    ? `${providerState.provider.cityCode.toUpperCase()} · ${providerState.provider.regionCode} (${providerState.provider.currencyCode})`
+                    : portalState
+                      ? `${portalState.organization.cityCode.toUpperCase()} · ${portalState.organization.regionCode} (${portalState.organization.currencyCode})`
+                      : "Riyadh · KSA"}
+                </p>
               </div>
               <nav className="mt-6 flex-1 space-y-1">
                 {navItems.map((item) => {
@@ -705,12 +800,36 @@ export default function B2BExperience({
           {!collapsed && (
             <div className="mt-7 rounded-2xl border border-[#cde9e4] bg-[#eaf8f6] p-3">
               <p className="text-[11px] font-bold text-[#087d70]">
-                {t("demo")}
+                {role === "operations" && providerState
+                  ? lang === "ar"
+                    ? "مزوّد أسطول مباشر"
+                    : "LIVE FLEET PROVIDER"
+                  : portalState
+                    ? lang === "ar"
+                      ? "بيانات مؤسسية مباشرة"
+                      : "LIVE ORGANIZATION"
+                    : t("demo")}
               </p>
               <p className="mt-1 text-sm font-bold text-[#0B1E3D]">
-                الهيئة العامة للخدمات
+                {role === "operations" && providerState
+                  ? lang === "ar"
+                    ? providerState.provider.nameAr ||
+                      providerState.provider.name
+                    : providerState.provider.name
+                  : portalState
+                    ? lang === "ar"
+                      ? portalState.organization.nameAr ||
+                        portalState.organization.name
+                      : portalState.organization.name
+                    : "الهيئة العامة للخدمات"}
               </p>
-              <p className="mt-1 text-xs text-slate-500">Riyadh · KSA</p>
+              <p className="mt-1 text-xs text-slate-500">
+                {role === "operations" && providerState
+                  ? `${providerState.provider.cityCode.toUpperCase()} · ${providerState.provider.regionCode} (${providerState.provider.currencyCode})`
+                  : portalState
+                    ? `${portalState.organization.cityCode.toUpperCase()} · ${portalState.organization.regionCode} (${portalState.organization.currencyCode})`
+                    : "Riyadh · KSA"}
+              </p>
             </div>
           )}
           <nav className="mt-6 flex-1 space-y-1">
@@ -803,9 +922,13 @@ export default function B2BExperience({
                   {title}
                 </h1>
                 <p className="mt-1 text-sm text-slate-500">
-                  {section === "overview"
-                    ? t("subtitle")
-                    : "Commuter Mobility-as-a-Service · Riyadh"}
+                  {role === "operations" && providerState
+                    ? `${lang === "ar" ? providerState.provider.nameAr || providerState.provider.name : providerState.provider.name} · ${providerState.provider.cityCode.toUpperCase()} (${providerState.provider.currencyCode})`
+                    : portalState
+                      ? `${lang === "ar" ? portalState.organization.nameAr || portalState.organization.name : portalState.organization.name} · ${portalState.organization.cityCode.toUpperCase()} (${portalState.organization.currencyCode})`
+                      : section === "overview"
+                        ? t("subtitle")
+                        : "Commuter Mobility-as-a-Service · Riyadh"}
                 </p>
               </div>
               <div className="flex gap-2">
@@ -813,18 +936,42 @@ export default function B2BExperience({
                   <CalendarDays className="mx-1 inline" size={15} />
                   {t("date")}
                 </button>
-                {section === "employees" && (
+                {section === "employees" &&
+                  (!portalState || portalState.capabilities.canManageEmployees) && (
+                    <Button
+                      onClick={() => setDialog("employee")}
+                      className="h-10 rounded-2xl bg-[#087d70] px-3 text-xs font-bold text-white shadow-lg shadow-[#087d70]/20 hover:bg-[#06685f]"
+                    >
+                      <Plus className="mx-1 inline" size={15} />
+                      {t("addEmployee")}
+                    </Button>
+                  )}
+                {(["reports", "wallet"].includes(section) ||
+                  (role === "operations" &&
+                    providerState?.capabilities.canExportReports &&
+                    ["fleet", "drivers", "shifts", "contracts", "pricing", "settings"].includes(
+                      section,
+                    ))) && (
                   <Button
-                    onClick={() => setDialog("employee")}
-                    className="h-10 rounded-2xl bg-[#087d70] px-3 text-xs font-bold text-white shadow-lg shadow-[#087d70]/20 hover:bg-[#06685f]"
-                  >
-                    <Plus className="mx-1 inline" size={15} />
-                    {t("addEmployee")}
-                  </Button>
-                )}
-                {["reports", "wallet"].includes(section) && (
-                  <Button
-                    onClick={() => downloadReport(lang)}
+                    onClick={() => {
+                      if (role === "operations" && providerState) {
+                        const providerType =
+                          section === "drivers"
+                            ? "driver_compliance"
+                            : section === "shifts"
+                              ? "shifts"
+                              : section === "contracts" || section === "pricing"
+                                ? "payout_ledger"
+                                : "fleet_inventory";
+                        window.location.href = `/api/provider/reports/export?provider=${encodeURIComponent(providerState.provider.slug)}&type=${providerType}&format=xlsx`;
+                      } else if (portalState) {
+                        const reportType =
+                          section === "wallet" ? "wallet_ledger" : "mobility";
+                        window.location.href = `/api/b2b/reports/export?org=${encodeURIComponent(portalState.organization.slug)}&type=${reportType}&format=xlsx`;
+                      } else {
+                        downloadReport(lang);
+                      }
+                    }}
                     className="h-10 rounded-2xl bg-[#00C2A8] px-3 text-xs font-bold text-[#0B1E3D] hover:bg-[#18d3bb]"
                   >
                     <ArrowDownToLine className="mx-1 inline" size={15} />
@@ -840,6 +987,8 @@ export default function B2BExperience({
                 t={t}
                 trips={trips}
                 employees={employees}
+                livePortal={portalState}
+                liveProvider={providerState}
                 onNavigate={sectionKey}
               />
             ) : section === "live" ? (
@@ -847,6 +996,7 @@ export default function B2BExperience({
                 lang={lang}
                 t={t}
                 trips={trips}
+                liveProvider={providerState}
                 onDispatch={() => setDialog("dispatch")}
               />
             ) : section === "employees" ? (
@@ -878,17 +1028,61 @@ export default function B2BExperience({
                 lang={lang}
                 onToast={setDemo}
                 showVehicles={false}
+                liveProvider={providerState}
+                onProviderChange={setProviderState}
               />
             ) : section === "fleet" ? (
-              <FleetManagement lang={lang} onToast={setDemo} />
+              <FleetManagement
+                lang={lang}
+                onToast={setDemo}
+                liveProvider={providerState}
+                onProviderChange={setProviderState}
+              />
             ) : section === "coverage" ? (
               <CoverageManagement lang={lang} onToast={setDemo} />
+            ) : providerState &&
+              role === "operations" &&
+              ["shifts", "contracts", "pricing", "settings"].includes(
+                section,
+              ) ? (
+              <ProviderLiveModulePage
+                section={section as ProviderLiveSection}
+                lang={lang}
+                providerPortal={providerState}
+                onProviderChange={setProviderState}
+                onToast={setDemo}
+              />
             ) : role === "operations" &&
               ["shifts", "support", "contracts", "pricing", "settings"].includes(section) ? (
               <OperationsRecords
                 key={section}
                 section={section as "shifts" | "support" | "contracts" | "pricing" | "settings"}
                 lang={lang}
+                onToast={setDemo}
+              />
+            ) : portalState &&
+              role === "corporate" &&
+              [
+                "wallet",
+                "purchaseOrders",
+                "reports",
+                "complaints",
+                "permissions",
+                "settings",
+              ].includes(section) ? (
+              <CorporateLiveModulePage
+                section={
+                  section as
+                    | "wallet"
+                    | "purchaseOrders"
+                    | "reports"
+                    | "complaints"
+                    | "permissions"
+                    | "settings"
+                }
+                lang={lang}
+                portal={portalState}
+                onPortalChange={setPortalState}
                 onToast={setDemo}
               />
             ) : (
@@ -902,18 +1096,33 @@ export default function B2BExperience({
           </div>
         </main>
       </div>
-      {dialog && (
-        <Dialog
-          type={dialog}
+      {dialog === "import" && portalState ? (
+        <CorporateBulkImportModal
           lang={lang}
-          t={t}
-          close={() => setDialog(null)}
-          employees={employees}
-          setEmployees={setEmployees}
-          trips={trips}
-          setTrips={setTrips}
-          toast={setDemo}
+          orgSlug={portalState.organization.slug}
+          onClose={() => setDialog(null)}
+          onImported={(nextEmployees) => {
+            syncedRef.current = new Map(
+              nextEmployees.map((e) => [e.id, JSON.stringify(e)]),
+            );
+            setEmployees(nextEmployees);
+          }}
+          onToast={setDemo}
         />
+      ) : (
+        dialog && (
+          <Dialog
+            type={dialog}
+            lang={lang}
+            t={t}
+            close={() => setDialog(null)}
+            employees={employees}
+            setEmployees={setEmployees}
+            trips={trips}
+            setTrips={setTrips}
+            toast={setDemo}
+          />
+        )
       )}{" "}
       {toast && (
         <div className="fixed bottom-6 left-1/2 z-50 -translate-x-1/2 rounded-xl bg-[#087d70] px-5 py-3 text-sm font-bold text-white shadow-2xl">
@@ -959,6 +1168,8 @@ function Overview({
   t,
   trips,
   employees,
+  livePortal,
+  liveProvider,
   onNavigate,
 }: {
   role: B2BRole;
@@ -966,41 +1177,126 @@ function Overview({
   t: (x: string) => string;
   trips: Trip[];
   employees: Employee[];
+  livePortal?: B2bLivePortalPayload;
+  liveProvider?: B2bProviderLivePortalPayload;
   onNavigate: (x: Key) => void;
 }) {
   const operational = role === "operations";
+  const currency = operational
+    ? (liveProvider?.provider.currencyCode ?? "EGP")
+    : (livePortal?.organization.currencyCode ?? "SAR");
+  const completedCount = trips.filter((tr) => tr.status === "completed").length;
+  const cancelledCount = trips.filter((tr) => tr.status === "cancelled").length;
+  const eligibleCount = employees.filter((e) => e.eligible).length;
+  const totalSpent = employees.reduce((acc, e) => acc + e.spent, 0);
+  const totalReserved = livePortal?.wallet
+    ? livePortal.wallet.reserved
+    : employees.reduce((acc, e) => acc + (e.reserved ?? 0), 0);
+  const remainingWallet = livePortal?.wallet
+    ? livePortal.wallet.available
+    : 661530;
+
+  const activeFleetCount = liveProvider
+    ? liveProvider.vehicles.filter(
+        (v) => v.status === "Available" || v.status === "On trip",
+      ).length
+    : 0;
+  const compliantDriversCount = liveProvider
+    ? liveProvider.drivers.filter((d) => d.compliant).length
+    : 0;
+  const onlineDriversCount = liveProvider
+    ? liveProvider.drivers.filter((d) => d.status !== "Offline").length
+    : 0;
+  const withdrawableEarnings = liveProvider?.wallet?.withdrawable ?? 0;
+
   return (
     <>
       <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
         <Metric
           icon={operational ? Car : Route}
           label={operational ? t("liveVehicles") : t("totalTrips")}
-          value={operational ? "42" : "2,842"}
-          note="+12.8%"
+          value={
+            operational
+              ? liveProvider
+                ? `${activeFleetCount} / ${liveProvider.vehicles.length}`
+                : "42"
+              : livePortal
+                ? String(trips.length)
+                : "2,842"
+          }
+          note={
+            operational && liveProvider
+              ? liveProvider.provider.currencyCode
+              : livePortal
+                ? currency
+                : "+12.8%"
+          }
         />
         <Metric
           icon={Check}
-          label={operational ? t("completed") : t("completed")}
-          value={operational ? "186" : "2,605"}
-          note="+8.4%"
+          label={
+            operational && liveProvider
+              ? lang === "ar"
+                ? "سائقون مطابقون"
+                : "Compliant drivers"
+              : t("completed")
+          }
+          value={
+            operational
+              ? liveProvider
+                ? `${compliantDriversCount} / ${liveProvider.drivers.length}`
+                : "186"
+              : livePortal
+                ? String(completedCount)
+                : "2,605"
+          }
+          note={liveProvider || livePortal ? "Live" : "+8.4%"}
           color="#24a36c"
         />
         <Metric
           icon={Activity}
-          label={operational ? t("ongoing") : t("eligible")}
+          label={
+            operational && liveProvider
+              ? lang === "ar"
+                ? "سائقون متصلون الآن"
+                : "Active shift drivers"
+              : operational
+                ? t("ongoing")
+                : t("eligible")
+          }
           value={
             operational
-              ? "18"
-              : String(employees.filter((e) => e.eligible).length * 106)
+              ? liveProvider
+                ? String(onlineDriversCount)
+                : "18"
+              : livePortal
+                ? `${eligibleCount} / ${employees.length}`
+                : String(eligibleCount * 106)
           }
           note="Live"
           color="#2d6cdf"
         />
         <Metric
           icon={CircleDollarSign}
-          label={operational ? t("arrival") : t("budget")}
-          value={operational ? "6.4 min" : sar(284650, lang)}
-          note="-1.2%"
+          label={
+            operational && liveProvider
+              ? lang === "ar"
+                ? "أرباح قابلة للسحب"
+                : "Withdrawable earnings"
+              : operational
+                ? t("arrival")
+                : t("budget")
+          }
+          value={
+            operational
+              ? liveProvider
+                ? formatB2bMoney(withdrawableEarnings, lang, currency)
+                : "6.4 min"
+              : livePortal
+                ? formatB2bMoney(totalSpent, lang, currency)
+                : sar(284650, lang)
+          }
+          note={liveProvider || livePortal ? "Live" : "-1.2%"}
           color="#F5A623"
         />
       </div>
@@ -1011,20 +1307,37 @@ function Overview({
               {lang === "ar" ? "الرحلات الملغاة" : "Cancelled trips"}
             </p>
             <p className="mt-1 text-lg font-extrabold">
-              84 <span className="text-xs font-medium text-rose-600">2.9%</span>
+              {livePortal ? (
+                String(cancelledCount)
+              ) : (
+                <>
+                  84{" "}
+                  <span className="text-xs font-medium text-rose-600">
+                    2.9%
+                  </span>
+                </>
+              )}
             </p>
           </div>
           <div>
             <p className="text-xs text-slate-500">
               {lang === "ar" ? "الرصيد المحجوز" : "Reserved balance"}
             </p>
-            <p className="mt-1 text-lg font-extrabold">{sar(38920, lang)}</p>
+            <p className="mt-1 text-lg font-extrabold">
+              {livePortal
+                ? formatB2bMoney(totalReserved, lang, currency)
+                : sar(38920, lang)}
+            </p>
           </div>
           <div>
             <p className="text-xs text-slate-500">
               {lang === "ar" ? "المتبقي من الميزانية" : "Remaining budget"}
             </p>
-            <p className="mt-1 text-lg font-extrabold">{sar(661530, lang)}</p>
+            <p className="mt-1 text-lg font-extrabold">
+              {livePortal
+                ? formatB2bMoney(remainingWallet, lang, currency)
+                : sar(661530, lang)}
+            </p>
           </div>
           <div>
             <p className="text-xs text-slate-500">
@@ -2523,13 +2836,27 @@ function LiveDispatch({
   lang,
   t,
   trips,
+  liveProvider,
   onDispatch,
 }: {
   lang: B2BLang;
   t: (x: string) => string;
   trips: Trip[];
+  liveProvider?: B2bProviderLivePortalPayload;
   onDispatch: () => void;
 }) {
+  const liveDriverRows: string[][] = liveProvider
+    ? liveProvider.drivers.map((d) => {
+        const linked = liveProvider.vehicles.find((v) => v.driverId === d.id);
+        return [
+          d.name,
+          d.phone,
+          linked?.plate ?? (lang === "ar" ? "غير معيّن" : "Unassigned"),
+          d.status,
+          d.rating.toFixed(1),
+        ];
+      })
+    : drivers;
   return (
     <div className="grid gap-5 xl:grid-cols-[330px_minmax(0,1fr)_310px]">
       <section className="order-2 rounded-2xl border border-slate-100 bg-white p-4 shadow-sm xl:order-1">
@@ -2589,10 +2916,14 @@ function LiveDispatch({
       <section className="order-3 rounded-2xl border border-slate-100 bg-white p-5 shadow-sm">
         <h2 className="font-extrabold">{t("liveVehicles")}</h2>
         <p className="mt-1 text-xs text-slate-500">
-          Realistic demo dispatch view
+          {liveProvider
+            ? lang === "ar"
+              ? `أسطول مباشر · ${liveProvider.provider.nameAr || liveProvider.provider.name}`
+              : `Live fleet · ${liveProvider.provider.name}`
+            : "Realistic demo dispatch view"}
         </p>
         <div className="mt-5 space-y-4">
-          {drivers.map((d) => (
+          {liveDriverRows.map((d) => (
             <div
               key={d[0]}
               className="flex gap-3 border-b border-slate-100 pb-4"

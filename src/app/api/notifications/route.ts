@@ -1,7 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { getSession } from "@/lib/auth/session";
-import { connectDB } from "@/lib/db/mongoose";
-import { Notification } from "@/models/Notification";
+import { prisma } from "@/lib/db/prisma";
 
 const PAGE_SIZE = 20;
 
@@ -17,21 +16,21 @@ export async function GET(req: NextRequest) {
   );
   const page = Number.isFinite(pageParam) && pageParam > 0 ? pageParam : 1;
 
-  await connectDB();
-  const filter = { userId: session.userId };
+  const where = { userId: session.userId };
   const [items, total] = await Promise.all([
-    Notification.find(filter)
-      .sort({ createdAt: -1 })
-      .skip((page - 1) * PAGE_SIZE)
-      .limit(PAGE_SIZE)
-      .lean(),
-    Notification.countDocuments(filter),
+    prisma.notification.findMany({
+      where,
+      orderBy: { createdAt: "desc" },
+      skip: (page - 1) * PAGE_SIZE,
+      take: PAGE_SIZE,
+    }),
+    prisma.notification.count({ where }),
   ]);
 
   return NextResponse.json({
     success: true,
     data: items.map((item) => ({
-      id: String(item._id),
+      id: item.id,
       type: item.type,
       title: item.title,
       body: item.body,
@@ -39,8 +38,8 @@ export async function GET(req: NextRequest) {
       bodyAr: item.bodyAr ?? "",
       data: item.data ?? {},
       isRead: Boolean(item.isRead),
-      readAt: item.readAt?.toISOString?.() ?? null,
-      createdAt: item.createdAt?.toISOString?.() ?? new Date().toISOString(),
+      readAt: item.readAt?.toISOString() ?? null,
+      createdAt: item.createdAt.toISOString(),
     })),
     meta: {
       currentPage: page,

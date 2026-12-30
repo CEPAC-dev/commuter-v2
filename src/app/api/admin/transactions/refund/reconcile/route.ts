@@ -1,22 +1,41 @@
 import { NextRequest, NextResponse } from "next/server";
-import { connectDB } from "@/lib/db/mongoose";
-import { Payment } from "@/models/Payment";
+import type { Prisma } from "@prisma/client";
+import { prisma } from "@/lib/db/prisma";
+import { isValidEntityId } from "@/lib/db/ids";
+import { fromMinor, toMinor } from "@/lib/db/money";
+import {
+  appendPaymentTimeline,
+  findPaymentWithTimeline,
+  mergeJsonRecord,
+} from "@/lib/repositories/ledger.repo";
 import { adminAuth } from "@/lib/middleware/adminAuth";
 import { PERMISSIONS } from "@/lib/auth/permissions";
-import { Types } from "mongoose";
 import { reconcileKashierRefund } from "@/lib/payments/kashierRefundReconciliation";
 import {
   queryKashierRefundTransaction,
   queryKashierRefundsForOrder,
 } from "@/lib/payments/kashier";
-import { Trip } from "@/models/Trip";
-import { WalletTransaction } from "@/models/WalletTransaction";
 import { resolvePayableBooking } from "@/lib/payments/resolveBooking";
 
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
 const REFUND_RECONCILIATION_GRACE_MS = 5 * 60_000;
 const REFUND_LOCK_STALE_MS = 5 * 60_000;
+
+interface TripAdminRefundJson {
+  paymentId?: string;
+  status?: string;
+  refundAmountEgp?: number;
+  gatewayRefundAmountEgp?: number;
+  kashierRefundId?: string;
+  refundedAt?: string | Date;
+  failureReason?: string;
+}
+
+function asAdminRefund(val: Prisma.JsonValue | null): TripAdminRefundJson | null {
+  if (!val || typeof val !== "object" || Array.isArray(val)) return null;
+  return val as unknown as TripAdminRefundJson;
+}
 
 export async function POST(req: NextRequest) {
   const auth = await adminAuth(PERMISSIONS.TRANSACTIONS_REFUND);
@@ -29,23 +48,23 @@ export async function POST(req: NextRequest) {
   } catch {
     return NextResponse.json({ error: "Invalid request" }, { status: 400 });
   }
-  if (!paymentId || !Types.ObjectId.isValid(paymentId))
+  if (!paymentId || !isValidEntityId(paymentId))
     return NextResponse.json({ error: "Invalid paymentId" }, { status: 400 });
 
-  await connectDB();
-  const payment = await Payment.findById(paymentId);
+  const payment = await findPaymentWithTimeline(paymentId);
   if (!payment)
     return NextResponse.json({ error: "Payment not found" }, { status: 404 });
-  // Admin reconciliation intentionally does not apply a passenger userId filter.
-  const payableBooking = await resolvePayableBooking(String(payment.bookingId));
+
+  const payableBooking = await resolvePayableBooking(payment.bookingId);
   if (!payableBooking)
     return NextResponse.json(
       { error: "Payment booking not found" },
       { status: 404 },
     );
-  if (payment.refundLock) {
+
+  if (payment.refundLockToken && payment.refundLockAcquiredAt) {
     if (
-      Date.now() - payment.refundLock.acquiredAt.getTime() <
+      Date.now() - payment.refundLockAcquiredAt.getTime() <
       REFUND_LOCK_STALE_MS
     ) {
       return NextResponse.json(
@@ -53,17 +72,13 @@ export async function POST(req: NextRequest) {
         { status: 409 },
       );
     }
-    await Payment.updateOne(
-      { _id: payment._id, "refundLock.token": payment.refundLock.token },
-      { $unset: { refundLock: 1 } },
-    );
+    await prisma.payment.updateMany({
+      where: { id: payment.id, refundLockToken: payment.refundLockToken },
+      data: { refundLockToken: null, refundLockAcquiredAt: null },
+    });
   }
 
-  const timeline = payment.timeline as {
-    at: Date | string;
-    event: string;
-    detail?: string;
-  }[];
+  const timeline = payment.timeline;
   const successfulEvents = timeline.filter((entry) =>
     [
       "kashier_refund_webhook_success",
@@ -79,7 +94,7 @@ export async function POST(req: NextRequest) {
     const match = entry.detail?.match(/^(\d+(?:\.\d+)?) EGP ref (.+)$/);
     if (!match) continue;
     const result = await reconcileKashierRefund(
-      String(payment._id),
+      payment.id,
       Number(match[1]),
       match[2],
       payment.kashierOrderId ?? null,
@@ -88,44 +103,33 @@ export async function POST(req: NextRequest) {
     else reconciled += 1;
   }
 
-  const unresolvedTrips = await Trip.find({
-    ...(payableBooking.kind === "trip"
-      ? { _id: payment.bookingId, requestId: null }
-      : { requestId: payment.bookingId }),
-    "adminRefund.paymentId": payment._id,
-    $or: [
-      {
-        "adminRefund.status": "processing",
-        "adminRefund.gatewayRefundAmountEgp": { $gt: 0 },
-      },
-      {
-        "adminRefund.failureReason": {
-          $regex: "existing refund reference|outcome is unconfirmed",
-          $options: "i",
-        },
-      },
-      {
-        "adminRefund.status": "failed",
-        "adminRefund.gatewayRefundAmountEgp": { $gt: 0 },
-        "adminRefund.failureReason": { $regex: "Kashier", $options: "i" },
-      },
-    ],
-  })
-    .select("_id priceEgp adminRefund")
-    .lean<
-      {
-        _id: Types.ObjectId;
-        priceEgp: number;
-        adminRefund?: {
-          status?: string;
-          refundAmountEgp?: number;
-          gatewayRefundAmountEgp?: number;
-          kashierRefundId?: string;
-          refundedAt?: Date;
-          failureReason?: string;
-        };
-      }[]
-    >();
+  const scopedTrips = await prisma.trip.findMany({
+    where:
+      payableBooking.kind === "trip"
+        ? { id: payment.bookingId, requestId: null }
+        : { requestId: payment.bookingId },
+    select: { id: true, priceMinor: true, adminRefund: true },
+  });
+
+  const unresolvedTrips = scopedTrips
+    .map((t) => ({
+      id: t.id,
+      priceEgp: fromMinor(t.priceMinor),
+      rawAdminRefund: t.adminRefund,
+      adminRefund: asAdminRefund(t.adminRefund),
+    }))
+    .filter((t) => {
+      const ar = t.adminRefund;
+      if (!ar || String(ar.paymentId ?? "") !== payment.id) return false;
+      const gw = Number(ar.gatewayRefundAmountEgp ?? 0);
+      const fr = String(ar.failureReason ?? "");
+      return (
+        (ar.status === "processing" && gw > 0) ||
+        /existing refund reference|outcome is unconfirmed/i.test(fr) ||
+        (ar.status === "failed" && gw > 0 && /Kashier/i.test(fr))
+      );
+    });
+
   let providerChecked = 0;
   let providerUnavailable = 0;
   let retryReady = 0;
@@ -133,13 +137,34 @@ export async function POST(req: NextRequest) {
   let historicalReference = 0;
   let ambiguousReference = 0;
 
+  async function markTripRefundRetryable(
+    tripId: string,
+    failureReason: string,
+  ) {
+    const latest = await prisma.trip.findUnique({
+      where: { id: tripId },
+      select: { adminRefund: true },
+    });
+    const ar = asAdminRefund(latest?.adminRefund ?? null);
+    if (!ar || !["processing", "failed"].includes(String(ar.status ?? ""))) {
+      return;
+    }
+    await prisma.trip.update({
+      where: { id: tripId },
+      data: {
+        adminRefund: mergeJsonRecord(latest?.adminRefund, {
+          status: "failed",
+          failureReason,
+          retryAllowed: true,
+        }),
+      },
+    });
+  }
+
   for (const trip of unresolvedTrips) {
     const expectedAmount =
       trip.adminRefund?.gatewayRefundAmountEgp ??
-      Math.max(
-        0,
-        trip.priceEgp - (trip.adminRefund?.refundAmountEgp ?? 0),
-      );
+      Math.max(0, trip.priceEgp - (trip.adminRefund?.refundAmountEgp ?? 0));
     const attemptAt =
       trip.adminRefund?.refundedAt ?? payment.lastRefundAttemptAt ?? null;
     const referenceFromTimeline = timeline
@@ -153,8 +178,9 @@ export async function POST(req: NextRequest) {
           (attemptAt &&
             new Date(entry.at).getTime() <
               new Date(attemptAt).getTime() - 10_000)
-        )
+        ) {
           return [];
+        }
         return [
           {
             amountEgp: Number(match[1]),
@@ -165,6 +191,7 @@ export async function POST(req: NextRequest) {
       })
       .filter((entry) => entry.amountEgp === expectedAmount)
       .sort((left, right) => right.at - left.at)[0];
+
     const refundId =
       trip.adminRefund?.kashierRefundId ?? referenceFromTimeline?.refundId;
     if (expectedAmount <= 0) continue;
@@ -186,16 +213,9 @@ export async function POST(req: NextRequest) {
       providerChecked += 1;
       if (orderLookup.status === "not_found") {
         if (!attemptIsRecent) {
-          await Trip.updateOne(
-            { _id: trip._id, "adminRefund.status": { $in: ["processing", "failed"] } },
-            {
-              $set: {
-                "adminRefund.status": "failed",
-                "adminRefund.failureReason":
-                  "Kashier confirms no successful refund for this order and attempt",
-                "adminRefund.retryAllowed": true,
-              },
-            },
+          await markTripRefundRetryable(
+            trip.id,
+            "Kashier confirms no successful refund for this order and attempt",
           );
           retryReady += 1;
         }
@@ -208,8 +228,7 @@ export async function POST(req: NextRequest) {
           transaction.transactionStatus === "approved" &&
           transaction.date != null &&
           attemptAt != null &&
-          transaction.date.getTime() >=
-            new Date(attemptAt).getTime() - 10_000,
+          transaction.date.getTime() >= new Date(attemptAt).getTime() - 10_000,
       );
       if (sameAttempt.length > 1) {
         ambiguousReference += 1;
@@ -219,7 +238,7 @@ export async function POST(req: NextRequest) {
       if (sameAttempt.length === 1) {
         const transaction = sameAttempt[0];
         await reconcileKashierRefund(
-          String(payment._id),
+          payment.id,
           transaction.amountEgp!,
           transaction.transactionId,
           payment.kashierOrderId,
@@ -235,8 +254,7 @@ export async function POST(req: NextRequest) {
           transaction.amountEgp !== expectedAmount &&
           transaction.date != null &&
           attemptAt != null &&
-          transaction.date.getTime() >=
-            new Date(attemptAt).getTime() - 10_000,
+          transaction.date.getTime() >= new Date(attemptAt).getTime() - 10_000,
       );
       if (sameAttemptAmountMismatch) {
         amountMismatch += 1;
@@ -249,49 +267,35 @@ export async function POST(req: NextRequest) {
           transaction.transactionStatus === "failed" &&
           transaction.date != null &&
           attemptAt != null &&
-          transaction.date.getTime() >=
-            new Date(attemptAt).getTime() - 10_000,
+          transaction.date.getTime() >= new Date(attemptAt).getTime() - 10_000,
       );
       if (sameAttemptFailed && !attemptIsRecent) {
-        await Trip.updateOne(
-          { _id: trip._id, "adminRefund.status": { $in: ["processing", "failed"] } },
-          {
-            $set: {
-              "adminRefund.status": "failed",
-              "adminRefund.failureReason":
-                "Kashier confirms this refund attempt failed",
-              "adminRefund.retryAllowed": true,
-            },
-          },
+        await markTripRefundRetryable(
+          trip.id,
+          "Kashier confirms this refund attempt failed",
         );
         retryReady += 1;
       }
       continue;
     }
 
-    const existingConfirmedRefund = await WalletTransaction.findOne({
-      paymentId: payment._id,
-      type: "payment_refund_partial",
-      status: "completed",
-      amountEgp: expectedAmount,
-      kashierTransactionIds: refundId,
-    })
-      .select("_id")
-      .lean();
-    if (existingConfirmedRefund && referenceFromTimeline?.refundId === refundId) {
-      await Trip.updateOne(
-        {
-          _id: trip._id,
-          "adminRefund.status": { $in: ["processing", "failed"] },
-        },
-        {
-          $set: {
-            "adminRefund.status": "failed",
-            "adminRefund.failureReason":
-              `Kashier returned ${refundId}, which is already recorded for an earlier refund. This attempt did not refund this trip; it is safe to retry.`,
-            "adminRefund.retryAllowed": true,
-          },
-        },
+    const existingConfirmedRefund = await prisma.walletTransaction.findFirst({
+      where: {
+        paymentId: payment.id,
+        type: "payment_refund_partial",
+        status: "completed",
+        amountMinor: toMinor(expectedAmount),
+        kashierTransactionIds: { has: refundId },
+      },
+      select: { id: true },
+    });
+    if (
+      existingConfirmedRefund &&
+      referenceFromTimeline?.refundId === refundId
+    ) {
+      await markTripRefundRetryable(
+        trip.id,
+        `Kashier returned ${refundId}, which is already recorded for an earlier refund. This attempt did not refund this trip; it is safe to retry.`,
       );
       const eventAlreadyRecorded = timeline.some(
         (entry) =>
@@ -299,27 +303,17 @@ export async function POST(req: NextRequest) {
           entry.detail?.includes(refundId),
       );
       if (!eventAlreadyRecorded) {
-        await Payment.updateOne(
-          { _id: payment._id },
-          {
-            $push: {
-              timeline: {
-                event: "refund_retry_enabled_duplicate_reference",
-                detail: `Trip ${String(trip._id)} returned previously recorded Kashier refund ref ${refundId}; no additional refund was counted.`,
-                actor: "admin",
-              },
-            },
-          },
-        );
+        await appendPaymentTimeline(prisma, payment.id, {
+          event: "refund_retry_enabled_duplicate_reference",
+          detail: `Trip ${trip.id} returned previously recorded Kashier refund ref ${refundId}; no additional refund was counted.`,
+          actor: "admin",
+        });
       }
       retryReady += 1;
       continue;
     }
 
-    const lookup = await queryKashierRefundTransaction(
-      refundId,
-      String(payment._id),
-    );
+    const lookup = await queryKashierRefundTransaction(refundId, payment.id);
     if (lookup.status === "unavailable") {
       providerUnavailable += 1;
       continue;
@@ -337,7 +331,7 @@ export async function POST(req: NextRequest) {
         lookup.date.getTime() >= new Date(attemptAt).getTime();
       if (lookup.amountEgp !== expectedAmount) amountMismatch += 1;
       await reconcileKashierRefund(
-        String(payment._id),
+        payment.id,
         lookup.amountEgp,
         lookup.transactionId,
         payment.kashierOrderId ?? null,
@@ -351,19 +345,11 @@ export async function POST(req: NextRequest) {
     if (
       !attemptIsRecent &&
       (lookup.status === "not_found" ||
-        (lookup.status === "found" &&
-          lookup.transactionStatus === "failed"))
+        (lookup.status === "found" && lookup.transactionStatus === "failed"))
     ) {
-      await Trip.updateOne(
-        { _id: trip._id, "adminRefund.status": { $in: ["processing", "failed"] } },
-        {
-          $set: {
-            "adminRefund.status": "failed",
-            "adminRefund.failureReason":
-              "Kashier confirms no successful refund for this reference",
-            "adminRefund.retryAllowed": true,
-          },
-        },
+      await markTripRefundRetryable(
+        trip.id,
+        "Kashier confirms no successful refund for this reference",
       );
       retryReady += 1;
     }

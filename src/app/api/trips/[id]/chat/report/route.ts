@@ -1,7 +1,10 @@
-import { Types } from "mongoose";
 import { NextResponse } from "next/server";
+import type { Prisma } from "@prisma/client";
 import { getSession } from "@/lib/auth/session";
-import { connectDB } from "@/lib/db/mongoose";
+import { prisma } from "@/lib/db/prisma";
+import { isValidEntityId, newEntityId } from "@/lib/db/ids";
+import { isPrismaUniqueViolation } from "@/lib/repositories/ledger.repo";
+import { findRideDto, findTripDto } from "@/lib/repositories/booking.repo";
 import {
   buildChatReportSnapshot,
   isAlreadyReported,
@@ -10,22 +13,9 @@ import {
 import { getTripChatAccess } from "@/lib/tripChatAccess";
 import { enforceRateLimitByIdentity } from "@/lib/security/rateLimit";
 import { notifyAdmins } from "@/lib/notifications/adminActivity";
-import { ChatReport } from "@/models/ChatReport";
-import { Message } from "@/models/Message";
-import { Ride } from "@/models/Ride";
-import { Trip } from "@/models/Trip";
 
 interface RouteContext {
   params: Promise<{ id: string }>;
-}
-
-function isDuplicateKeyError(error: unknown): boolean {
-  return Boolean(
-    error &&
-      typeof error === "object" &&
-      "code" in error &&
-      (error as { code?: unknown }).code === 11000,
-  );
 }
 
 export async function POST(req: Request, { params }: RouteContext) {
@@ -38,26 +28,21 @@ export async function POST(req: Request, { params }: RouteContext) {
   }
 
   const { id } = await params;
-  if (!Types.ObjectId.isValid(id)) {
+  if (!isValidEntityId(id)) {
     return NextResponse.json(
       { errorCode: "TRIP_NOT_FOUND", error: "Trip not found." },
       { status: 404 },
     );
   }
 
-  await connectDB();
-  const trip = await Trip.findById(id).lean();
+  const trip = await findTripDto(id);
   if (!trip) {
     return NextResponse.json(
       { errorCode: "TRIP_NOT_FOUND", error: "Trip not found." },
       { status: 404 },
     );
   }
-  const ride = trip.rideId
-    ? await Ride.findById(trip.rideId)
-        .select("_id driverId status completedAt passengers.tripId passengers.status")
-        .lean()
-    : null;
+  const ride = trip.rideId ? await findRideDto(trip.rideId) : null;
   const access = getTripChatAccess({ session, trip, ride });
   if (access.role === "admin" || !access.allowed) {
     const closed = access.reason === "chat_closed";
@@ -111,40 +96,67 @@ export async function POST(req: Request, { params }: RouteContext) {
     );
   }
 
-  const existing = await ChatReport.exists({
-    reporterId: session.userId,
-    tripId: id,
-    status: "open",
+  const existing = await prisma.chatReport.findFirst({
+    where: {
+      reporterId: session.userId,
+      tripId: id,
+      status: "open",
+    },
+    select: { id: true },
   });
   if (isAlreadyReported(Boolean(existing))) {
     return NextResponse.json(
-      { errorCode: "ALREADY_REPORTED", error: "You already have an open report for this trip." },
+      {
+        errorCode: "ALREADY_REPORTED",
+        error: "You already have an open report for this trip.",
+      },
       { status: 409 },
     );
   }
 
-  const recentMessages = await Message.find({ tripId: id })
-    .select("senderRole kind presetKey text createdAt -_id")
-    .sort({ createdAt: -1, _id: -1 })
-    .limit(30)
-    .lean();
-  const snapshot = buildChatReportSnapshot(recentMessages);
+  const recentMessages = await prisma.tripMessage.findMany({
+    where: { tripId: id },
+    select: {
+      senderRole: true,
+      kind: true,
+      presetKey: true,
+      text: true,
+      createdAt: true,
+    },
+    orderBy: [{ createdAt: "desc" }, { id: "desc" }],
+    take: 30,
+  });
+  const snapshot = buildChatReportSnapshot(
+    recentMessages.map((m) => ({
+      senderRole: m.senderRole as "driver" | "user",
+      kind: m.kind as "text" | "preset",
+      presetKey: m.presetKey ?? undefined,
+      text: m.text ?? undefined,
+      createdAt: m.createdAt,
+    })),
+  );
 
   let report;
   try {
-    report = await ChatReport.create({
-      tripId: id,
-      rideId: ride?._id,
-      reporterId: session.userId,
-      reporterRole: access.role,
-      reason: validated.reason,
-      ...(validated.note ? { note: validated.note } : {}),
-      snapshot,
+    report = await prisma.chatReport.create({
+      data: {
+        id: newEntityId(),
+        tripId: id,
+        rideId: ride?.id ?? "",
+        reporterId: session.userId,
+        reporterRole: access.role,
+        reason: validated.reason,
+        note: validated.note ?? null,
+        snapshot: snapshot as unknown as Prisma.InputJsonValue,
+      },
     });
   } catch (error) {
-    if (isDuplicateKeyError(error)) {
+    if (isPrismaUniqueViolation(error)) {
       return NextResponse.json(
-        { errorCode: "ALREADY_REPORTED", error: "You already have an open report for this trip." },
+        {
+          errorCode: "ALREADY_REPORTED",
+          error: "You already have an open report for this trip.",
+        },
         { status: 409 },
       );
     }
@@ -153,19 +165,19 @@ export async function POST(req: Request, { params }: RouteContext) {
 
   await notifyAdmins({
     eventType: "trip_chat_reported",
-    dedupeKey: `chat-report:${String(report._id)}`,
+    dedupeKey: `chat-report:${report.id}`,
     title: "New trip chat report",
     body: "A participant submitted a trip chat report for review.",
     data: {
       href: "/admin/chat-reports",
-      reportId: String(report._id),
+      reportId: report.id,
       tripId: id,
-      rideId: ride?._id ? String(ride._id) : null,
+      rideId: ride?.id ?? null,
     },
   });
 
   return NextResponse.json(
-    { reportId: String(report._id), status: report.status },
+    { reportId: report.id, status: report.status },
     { status: 201 },
   );
 }

@@ -1,23 +1,31 @@
-import { connectDB } from "@/lib/db/mongoose";
-import { Wallet } from "@/models/Wallet";
-import { WalletTransaction } from "@/models/WalletTransaction";
-import { WithdrawalRequest } from "@/models/WithdrawalRequest";
+import { Prisma, type PayoutMethod, type WalletTxType } from "@prisma/client";
+import {
+  lockOrCreateWallet,
+  prisma,
+  withTx,
+  type TxClient,
+} from "@/lib/db/prisma";
+import { isValidEntityId, newEntityId } from "@/lib/db/ids";
+import { fromMinor, fromOptionalMinor, toMinor } from "@/lib/db/money";
+import {
+  isPrismaUniqueViolation,
+  mapWalletToDto,
+  mapWithdrawalRequestToDto,
+} from "@/lib/repositories/ledger.repo";
 import { createNotification } from "@/lib/notifications/createNotification";
 import { getAdminSettings } from "@/lib/cancellationPolicy";
 import {
   applyEarningWithDebt,
-  buildEarningWalletUpdate,
   computeWithdrawable,
 } from "@/lib/walletPenalty";
-import { Log } from "@/models/Log";
-import mongoose, { Types, type ClientSession } from "mongoose";
 
 const MAX_WALLET_AMOUNT_EGP = 1_000_000_000;
 
-function objectId(value: string, field: string): Types.ObjectId {
-  if (typeof value !== "string" || !Types.ObjectId.isValid(value))
+function entityId(value: string, field: string): string {
+  if (typeof value !== "string" || !isValidEntityId(value)) {
     throw new TypeError(`Invalid ${field}`);
-  return new Types.ObjectId(value);
+  }
+  return value;
 }
 
 function amount(value: number): number {
@@ -25,8 +33,9 @@ function amount(value: number): number {
     !Number.isSafeInteger(value) ||
     value <= 0 ||
     value > MAX_WALLET_AMOUNT_EGP
-  )
+  ) {
     throw new RangeError("Wallet amount must be a positive whole EGP value.");
+  }
   return value;
 }
 
@@ -38,10 +47,11 @@ function reservationAmount(value: number): number {
     piasters <= 0 ||
     piasters > MAX_WALLET_AMOUNT_EGP * 100 ||
     Math.abs(value * 100 - piasters) > 1e-7
-  )
+  ) {
     throw new RangeError(
       "Wallet reservation must be a positive amount with at most two decimals.",
     );
+  }
   return piasters / 100;
 }
 
@@ -52,25 +62,41 @@ function description(value: string): string {
     !normalized ||
     normalized.length > 300 ||
     /[\u0000-\u001F\u007F<>]/.test(normalized)
-  )
+  ) {
     throw new TypeError("Invalid description");
+  }
   return normalized;
 }
 
-/** Ensure a wallet doc exists for the user and return it. */
+function resolveTxClient(candidate: unknown): TxClient | null {
+  if (
+    candidate &&
+    typeof candidate === "object" &&
+    "$queryRaw" in candidate &&
+    "walletTransaction" in candidate
+  ) {
+    return candidate as TxClient;
+  }
+  return null;
+}
+
+/** Ensure a wallet row exists for the user and return its DTO. */
 export async function getOrCreateWallet(userId: string) {
-  await connectDB();
-  const uid = objectId(userId, "userId");
-  return Wallet.findOneAndUpdate(
-    { userId: uid },
-    { $setOnInsert: { balanceEgp: 0 } },
-    { returnDocument: "after", upsert: true, runValidators: true },
-  );
+  const uid = entityId(userId, "userId");
+  const existing = await prisma.wallet.findUnique({ where: { userId: uid } });
+  if (existing) return mapWalletToDto(existing);
+
+  const created = await prisma.wallet.upsert({
+    where: { userId: uid },
+    create: { id: newEntityId(), userId: uid },
+    update: {},
+  });
+  return mapWalletToDto(created);
 }
 
 /**
  * Credit funds to a wallet atomically and write a completed ledger entry.
- * Used when a top-up is confirmed paid.
+ * Used when a top-up, refund, or compensation is confirmed.
  */
 export async function creditWallet(
   userId: string,
@@ -86,266 +112,257 @@ export async function creditWallet(
     description: "Wallet top-up",
   },
 ): Promise<number> {
-  await connectDB();
-  const uid = objectId(userId, "userId");
+  const uid = entityId(userId, "userId");
   const safeAmount = amount(amountEgp);
+  const amountMinor = toMinor(safeAmount);
   const safeDescription = description(opts.description);
   const paymentId = opts.paymentId
-    ? objectId(opts.paymentId, "paymentId")
-    : undefined;
+    ? entityId(opts.paymentId, "paymentId")
+    : null;
   const bookingId = opts.bookingId
-    ? objectId(opts.bookingId, "bookingId")
-    : undefined;
-  const tripId = opts.tripId ? objectId(opts.tripId, "tripId") : undefined;
+    ? entityId(opts.bookingId, "bookingId")
+    : null;
+  const tripId = opts.tripId ? entityId(opts.tripId, "tripId") : null;
   const transactionId = opts.transactionId
-    ? objectId(opts.transactionId, "transactionId")
-    : undefined;
-  const session = await mongoose.startSession();
-  let balance = 0;
+    ? entityId(opts.transactionId, "transactionId")
+    : null;
 
-  try {
-    await session.withTransaction(async () => {
-      if (transactionId) {
-        const claimed = await WalletTransaction.findOneAndUpdate(
-          {
-            _id: transactionId,
-            userId: uid,
-            type: "topup",
-            status: "pending",
-            amountEgp: safeAmount,
-          },
-          { $set: { status: "completed" } },
-          { returnDocument: "after", session, runValidators: true },
-        );
-        if (!claimed) {
-          const existing = await WalletTransaction.findOne({
-            _id: transactionId,
-            userId: uid,
-            type: "topup",
-            status: "completed",
-            amountEgp: safeAmount,
-          })
-            .select("balanceAfterEgp")
-            .session(session);
-          if (typeof existing?.balanceAfterEgp !== "number")
-            throw new Error("Top-up ledger entry not available for settlement");
-          balance = existing.balanceAfterEgp;
-          return;
-        }
-      }
-
-      const wallet = await Wallet.findOneAndUpdate(
-        { userId: uid },
-        {
-          $inc: { balanceEgp: safeAmount, totalCreditedEgp: safeAmount },
-          $set: { lastTransactionAt: new Date() },
+  return withTx(async (tx) => {
+    if (transactionId) {
+      const claimed = await tx.walletTransaction.updateMany({
+        where: {
+          id: transactionId,
+          userId: uid,
+          type: "topup",
+          status: "pending",
+          amountMinor,
         },
-        { returnDocument: "after", upsert: true, session, runValidators: true },
-      );
+        data: { status: "completed" },
+      });
 
-      if (transactionId) {
-        const ledger = await WalletTransaction.findOneAndUpdate(
-          {
-            _id: transactionId,
+      if (claimed.count !== 1) {
+        const existing = await tx.walletTransaction.findFirst({
+          where: {
+            id: transactionId,
             userId: uid,
             type: "topup",
             status: "completed",
-            balanceAfterEgp: { $exists: false },
+            amountMinor,
           },
-          { $set: { balanceAfterEgp: wallet.balanceEgp } },
-          { returnDocument: "after", session, runValidators: true },
-        );
-        if (!ledger) throw new Error("Top-up ledger entry not found");
-      } else {
-        await WalletTransaction.create(
-          [
-            {
-              userId: uid,
-              type: opts.type ?? "topup",
-              amountEgp: safeAmount,
-              status: "completed",
-              description: safeDescription,
-              balanceAfterEgp: wallet.balanceEgp,
-              paymentId,
-              bookingId,
-              tripId,
-            },
-          ],
-          { session },
-        );
+          select: { balanceAfterMinor: true },
+        });
+        if (existing?.balanceAfterMinor == null) {
+          throw new Error("Top-up ledger entry not available for settlement");
+        }
+        return fromMinor(existing.balanceAfterMinor);
       }
-      balance = wallet.balanceEgp;
+    }
+
+    const locked = await lockOrCreateWallet(tx, uid);
+    const nextBalanceMinor = locked.balance_minor + amountMinor;
+    await tx.wallet.update({
+      where: { userId: uid },
+      data: {
+        balanceMinor: nextBalanceMinor,
+        totalCreditedMinor: locked.total_credited_minor + amountMinor,
+        lastTransactionAt: new Date(),
+      },
     });
-    return balance;
-  } finally {
-    await session.endSession();
-  }
+
+    if (transactionId) {
+      const updatedLedger = await tx.walletTransaction.updateMany({
+        where: {
+          id: transactionId,
+          userId: uid,
+          type: "topup",
+          status: "completed",
+          balanceAfterMinor: null,
+        },
+        data: { balanceAfterMinor: nextBalanceMinor },
+      });
+      if (updatedLedger.count !== 1) {
+        throw new Error("Top-up ledger entry not found");
+      }
+    } else {
+      await tx.walletTransaction.create({
+        data: {
+          id: newEntityId(),
+          userId: uid,
+          type: (opts.type ?? "topup") as WalletTxType,
+          amountMinor,
+          status: "completed",
+          description: safeDescription,
+          balanceAfterMinor: nextBalanceMinor,
+          paymentId,
+          bookingId,
+          tripId,
+        },
+      });
+    }
+
+    return fromMinor(nextBalanceMinor);
+  });
 }
 
 /**
- * Debit funds from a wallet atomically. The conditional filter
- * (`balanceEgp >= amount`) makes the deduction race-safe without a transaction:
- * if two requests race, only one matches and decrements. Returns the new
- * balance, or null when the balance is insufficient (no change made).
+ * Debit funds from a wallet atomically with row-level FOR UPDATE lock.
+ * Returns the new balance, or null when insufficient or frozen.
  */
 export async function debitWallet(
   userId: string,
   amountEgp: number,
   opts: { description: string; bookingId?: string },
 ): Promise<number | null> {
-  await connectDB();
-  const uid = objectId(userId, "userId");
+  const uid = entityId(userId, "userId");
   const safeAmount = amount(amountEgp);
+  const amountMinor = toMinor(safeAmount);
   const safeDescription = description(opts.description);
   const bookingId = opts.bookingId
-    ? objectId(opts.bookingId, "bookingId")
-    : undefined;
-  const session = await mongoose.startSession();
-  let balance: number | null = null;
+    ? entityId(opts.bookingId, "bookingId")
+    : null;
 
-  try {
-    await session.withTransaction(async () => {
-      const wallet = await Wallet.findOneAndUpdate(
-        { userId: uid, status: "active", balanceEgp: { $gte: safeAmount } },
-        {
-          $inc: { balanceEgp: -safeAmount, totalDebitedEgp: safeAmount },
-          $set: { lastTransactionAt: new Date() },
-        },
-        { returnDocument: "after", session, runValidators: true },
-      );
-      if (!wallet) return;
-      await WalletTransaction.create(
-        [
-          {
-            userId: uid,
-            type: "payment",
-            amountEgp: safeAmount,
-            status: "completed",
-            description: safeDescription,
-            balanceAfterEgp: wallet.balanceEgp,
-            bookingId,
-          },
-        ],
-        { session },
-      );
-      balance = wallet.balanceEgp;
+  return withTx(async (tx) => {
+    const locked = await lockOrCreateWallet(tx, uid);
+    if (locked.status !== "active" || locked.balance_minor < amountMinor) {
+      return null;
+    }
+
+    const nextBalanceMinor = locked.balance_minor - amountMinor;
+    await tx.wallet.update({
+      where: { userId: uid },
+      data: {
+        balanceMinor: nextBalanceMinor,
+        totalDebitedMinor: locked.total_debited_minor + amountMinor,
+        lastTransactionAt: new Date(),
+      },
     });
-    return balance;
-  } finally {
-    await session.endSession();
-  }
+
+    await tx.walletTransaction.create({
+      data: {
+        id: newEntityId(),
+        userId: uid,
+        type: "payment",
+        amountMinor,
+        status: "completed",
+        description: safeDescription,
+        balanceAfterMinor: nextBalanceMinor,
+        bookingId,
+      },
+    });
+
+    return fromMinor(nextBalanceMinor);
+  });
 }
 
 /**
- * Credit a driver after a completed trip. Idempotent when `tripId` is supplied.
+ * Credit a driver after a completed trip. Idempotent via partial unique index
+ * `wallet_tx_unique_trip_earning_idx` on `(user_id, type, trip_id)`.
  */
 export async function creditDriverEarning(
   userId: string,
   amountEgp: number,
   opts: { description: string; tripId: string },
 ): Promise<number | null> {
-  await connectDB();
-  const uid = new Types.ObjectId(userId);
-  const tripOid = new Types.ObjectId(opts.tripId);
-  const session = await mongoose.startSession();
-  let balance: number | null = null;
+  const uid = entityId(userId, "userId");
+  const tid = entityId(opts.tripId, "tripId");
+  const earningMinor = toMinor(amountEgp);
+  if (earningMinor <= BigInt(0)) return null;
 
   try {
-    await session.withTransaction(async () => {
-      const [ledger] = await WalletTransaction.create(
-        [
-          {
-            userId: uid,
-            type: "earning",
-            amountEgp,
-            status: "pending",
-            description: opts.description,
-            tripId: tripOid,
-          },
-        ],
-        { session },
-      );
+    return await withTx(async (tx) => {
+      const ledger = await tx.walletTransaction.create({
+        data: {
+          id: newEntityId(),
+          userId: uid,
+          type: "earning",
+          amountMinor: earningMinor,
+          status: "pending",
+          description: opts.description,
+          tripId: tid,
+        },
+      });
 
-      const appliedAt = new Date();
-      const walletBefore = await Wallet.findOneAndUpdate(
-        { userId: uid },
-        buildEarningWalletUpdate(uid, amountEgp, appliedAt),
-        { returnDocument: "before", upsert: true, session },
-      );
+      const locked = await lockOrCreateWallet(tx, uid);
       const application = applyEarningWithDebt({
-        balanceEgp: walletBefore?.balanceEgp ?? 0,
-        owedEgp: walletBefore?.owedEgp ?? 0,
+        balanceEgp: fromMinor(locked.balance_minor),
+        owedEgp: fromMinor(locked.owed_minor),
         earningEgp: amountEgp,
       });
 
-      const settled = await WalletTransaction.findOneAndUpdate(
-        { _id: ledger._id, status: "pending" },
-        {
-          $set: {
-            status: "completed",
-            balanceAfterEgp: application.newBalanceEgp,
-          },
-        },
-        { returnDocument: "after", session },
-      );
-      if (!settled) throw new Error("Earning ledger claim failed");
+      const nextBalanceMinor = toMinor(application.newBalanceEgp);
+      const nextOwedMinor = toMinor(application.newOwedEgp);
+      const repaidMinor = toMinor(application.repaidEgp);
 
-      if (application.repaidEgp > 0) {
-        await WalletTransaction.create(
-          [
-            {
-              userId: uid,
-              type: "debt_repayment",
-              amountEgp: application.repaidEgp,
-              status: "completed",
-              description: "Driver earnings applied to outstanding debt",
-              balanceAfterEgp: application.newBalanceEgp,
-              tripId: tripOid,
-            },
-          ],
-          { session },
-        );
-        await Log.create(
-          [
-            {
-              tripId: tripOid,
-              userId: uid,
-              driverId: uid,
-              status: "completed",
-              action: "driver_earning_debt_repaid",
-              description: "Driver earnings applied to outstanding debt.",
-              actorType: "system",
-              metadata: {
-                earningEgp: amountEgp,
-                repaidEgp: application.repaidEgp,
-                creditedEgp: amountEgp - application.repaidEgp,
-              },
-            },
-          ],
-          { session },
-        );
+      await tx.wallet.update({
+        where: { userId: uid },
+        data: {
+          balanceMinor: nextBalanceMinor,
+          owedMinor: nextOwedMinor,
+          totalCreditedMinor: locked.total_credited_minor + earningMinor,
+          totalDebitedMinor: locked.total_debited_minor + repaidMinor,
+          lastTransactionAt: new Date(),
+        },
+      });
+
+      const settled = await tx.walletTransaction.updateMany({
+        where: { id: ledger.id, status: "pending" },
+        data: {
+          status: "completed",
+          balanceAfterMinor: nextBalanceMinor,
+        },
+      });
+      if (settled.count !== 1) {
+        throw new Error("Earning ledger claim failed");
       }
-      balance = application.newBalanceEgp;
+
+      if (repaidMinor > BigInt(0)) {
+        await tx.walletTransaction.create({
+          data: {
+            id: newEntityId(),
+            userId: uid,
+            type: "debt_repayment",
+            amountMinor: repaidMinor,
+            status: "completed",
+            description: "Driver earnings applied to outstanding debt",
+            balanceAfterMinor: nextBalanceMinor,
+            tripId: tid,
+          },
+        });
+        await tx.auditLog.create({
+          data: {
+            id: newEntityId(),
+            tripId: tid,
+            userId: uid,
+            driverId: uid,
+            status: "completed",
+            action: "driver_earning_debt_repaid",
+            description: "Driver earnings applied to outstanding debt.",
+            actorType: "system",
+            metadata: {
+              earningEgp: amountEgp,
+              repaidEgp: application.repaidEgp,
+              creditedEgp: amountEgp - application.repaidEgp,
+            },
+          },
+        });
+      }
+
+      return application.newBalanceEgp;
     });
-    return balance;
   } catch (error) {
-    if (
-      typeof error === "object" &&
-      error !== null &&
-      "code" in error &&
-      error.code === 11000
-    ) {
-      const existing = await WalletTransaction.findOne({
-        userId: uid,
-        type: "earning",
-        tripId: tripOid,
-        status: "completed",
-      }).select("balanceAfterEgp");
-      return existing?.balanceAfterEgp ?? null;
+    if (isPrismaUniqueViolation(error)) {
+      const existing = await prisma.walletTransaction.findFirst({
+        where: {
+          userId: uid,
+          type: "earning",
+          tripId: tid,
+          status: "completed",
+        },
+        select: { balanceAfterMinor: true },
+      });
+      return fromOptionalMinor(existing?.balanceAfterMinor) ?? null;
     }
     throw error;
-  } finally {
-    await session.endSession();
   }
 }
 
@@ -359,194 +376,171 @@ export async function reserveWithdrawal(
     payoutDestination: string;
   },
 ): Promise<{ transactionId: string; balanceAfterEgp: number } | null> {
-  await connectDB();
-  const uid = objectId(userId, "userId");
+  const uid = entityId(userId, "userId");
   const safeAmount = amount(amountEgp);
+  const amountMinor = toMinor(safeAmount);
   const safeDescription = description(opts.description);
   const safeDestination = description(opts.payoutDestination);
-  const session = await mongoose.startSession();
-  let result: { transactionId: string; balanceAfterEgp: number } | null = null;
 
-  try {
-    await session.withTransaction(async () => {
-      const wallet = await Wallet.findOneAndUpdate(
-        { userId: uid, status: "active", balanceEgp: { $gte: safeAmount } },
-        {
-          $inc: { balanceEgp: -safeAmount, totalDebitedEgp: safeAmount },
-          $set: { lastTransactionAt: new Date() },
-        },
-        { returnDocument: "after", session, runValidators: true },
-      );
-      if (!wallet) return;
+  return withTx(async (tx) => {
+    const locked = await lockOrCreateWallet(tx, uid);
+    if (locked.status !== "active" || locked.balance_minor < amountMinor) {
+      return null;
+    }
 
-      const [tx] = await WalletTransaction.create(
-        [
-          {
-            userId: uid,
-            type: "withdrawal",
-            amountEgp: safeAmount,
-            status: "pending",
-            description: safeDescription,
-            balanceAfterEgp: wallet.balanceEgp,
-            payoutMethod: opts.payoutMethod,
-            payoutDestination: safeDestination,
-          },
-        ],
-        { session },
-      );
-      result = {
-        transactionId: String(tx._id),
-        balanceAfterEgp: wallet.balanceEgp,
-      };
+    const nextBalanceMinor = locked.balance_minor - amountMinor;
+    await tx.wallet.update({
+      where: { userId: uid },
+      data: {
+        balanceMinor: nextBalanceMinor,
+        totalDebitedMinor: locked.total_debited_minor + amountMinor,
+        lastTransactionAt: new Date(),
+      },
     });
-    return result;
-  } finally {
-    await session.endSession();
-  }
+
+    const ledger = await tx.walletTransaction.create({
+      data: {
+        id: newEntityId(),
+        userId: uid,
+        type: "withdrawal",
+        amountMinor,
+        status: "pending",
+        description: safeDescription,
+        balanceAfterMinor: nextBalanceMinor,
+        payoutMethod: opts.payoutMethod as PayoutMethod,
+        payoutDestination: safeDestination,
+      },
+    });
+
+    return {
+      transactionId: ledger.id,
+      balanceAfterEgp: fromMinor(nextBalanceMinor),
+    };
+  });
 }
 
 export async function completeWithdrawal(
   transactionId: string,
   kashierPayoutId?: string,
 ): Promise<boolean> {
-  await connectDB();
-  objectId(transactionId, "transactionId");
+  const txId = entityId(transactionId, "transactionId");
   if (
     kashierPayoutId !== undefined &&
     (typeof kashierPayoutId !== "string" ||
       !kashierPayoutId.trim() ||
       kashierPayoutId.length > 200)
-  )
+  ) {
     throw new TypeError("Invalid Kashier payout id");
-  const update: Record<string, unknown> = { status: "completed" };
-  if (kashierPayoutId) update.kashierPayoutId = kashierPayoutId;
+  }
 
-  const tx = await WalletTransaction.findOneAndUpdate(
-    { _id: transactionId, type: "withdrawal", status: "pending" },
-    update,
-  );
-  return Boolean(tx);
+  const updated = await prisma.walletTransaction.updateMany({
+    where: { id: txId, type: "withdrawal", status: "pending" },
+    data: {
+      status: "completed",
+      ...(kashierPayoutId ? { kashierPayoutId } : {}),
+    },
+  });
+  return updated.count === 1;
 }
 
 export async function refundWithdrawal(
   transactionId: string,
 ): Promise<boolean> {
-  await connectDB();
-  objectId(transactionId, "transactionId");
-  const session = await mongoose.startSession();
-  let refunded = false;
+  const txId = entityId(transactionId, "transactionId");
 
-  try {
-    await session.withTransaction(async () => {
-      const tx = await WalletTransaction.findOneAndUpdate(
-        { _id: transactionId, type: "withdrawal", status: "pending" },
-        { $set: { status: "failed" } },
-        { returnDocument: "after", session },
-      );
-      if (!tx) return;
-
-      const wallet = await Wallet.findOneAndUpdate(
-        { userId: tx.userId },
-        {
-          $inc: { balanceEgp: tx.amountEgp, totalDebitedEgp: -tx.amountEgp },
-          $set: { lastTransactionAt: new Date() },
-        },
-        { returnDocument: "after", session },
-      );
-      if (!wallet) throw new Error("Withdrawal wallet not found");
-
-      await WalletTransaction.updateOne(
-        { _id: tx._id, status: "failed" },
-        { $set: { balanceAfterEgp: wallet.balanceEgp } },
-        { session },
-      );
-      refunded = true;
+  return withTx(async (tx) => {
+    const row = await tx.walletTransaction.findFirst({
+      where: { id: txId, type: "withdrawal", status: "pending" },
     });
-    return refunded;
-  } finally {
-    await session.endSession();
-  }
+    if (!row) return false;
+
+    const claimed = await tx.walletTransaction.updateMany({
+      where: { id: txId, type: "withdrawal", status: "pending" },
+      data: { status: "failed" },
+    });
+    if (claimed.count !== 1) return false;
+
+    const locked = await lockOrCreateWallet(tx, row.userId);
+    const nextBalanceMinor = locked.balance_minor + row.amountMinor;
+    const nextDebitedMinor =
+      locked.total_debited_minor >= row.amountMinor
+        ? locked.total_debited_minor - row.amountMinor
+        : BigInt(0);
+
+    await tx.wallet.update({
+      where: { userId: row.userId },
+      data: {
+        balanceMinor: nextBalanceMinor,
+        totalDebitedMinor: nextDebitedMinor,
+        lastTransactionAt: new Date(),
+      },
+    });
+
+    await tx.walletTransaction.updateMany({
+      where: { id: txId, status: "failed" },
+      data: { balanceAfterMinor: nextBalanceMinor },
+    });
+    return true;
+  });
 }
 
 /**
- * Reserve wallet funds for an in-flight mixed payment. Atomic: succeeds only
- * when `balanceEgp - reservedBalanceEgp >= amount`. Writes a
- * `payment_reserved` ledger row (status: pending) so the reservation is
- * auditable. Returns the ledger row id + available balance after reserve.
+ * Reserve wallet funds for an in-flight mixed payment. Atomic under FOR UPDATE.
  */
 export async function reserveWallet(
   userId: string,
   amountEgp: number,
   opts: { description: string; paymentId: string; bookingId?: string },
 ): Promise<{ transactionId: string; availableEgp: number } | null> {
-  await connectDB();
-  const uid = objectId(userId, "userId");
+  const uid = entityId(userId, "userId");
   const safeAmount = reservationAmount(amountEgp);
+  const amountMinor = toMinor(safeAmount);
   const safeDescription = description(opts.description);
-  const paymentId = objectId(opts.paymentId, "paymentId");
+  const paymentId = entityId(opts.paymentId, "paymentId");
   const bookingId = opts.bookingId
-    ? objectId(opts.bookingId, "bookingId")
-    : undefined;
-  const session = await mongoose.startSession();
-  let result: { transactionId: string; availableEgp: number } | null = null;
+    ? entityId(opts.bookingId, "bookingId")
+    : null;
 
-  try {
-    await session.withTransaction(async () => {
-      const wallet = await Wallet.findOneAndUpdate(
-        {
-          userId: uid,
-          status: "active",
-          $expr: {
-            $gte: [
-              {
-                $subtract: [
-                  { $ifNull: ["$balanceEgp", 0] },
-                  { $ifNull: ["$reservedBalanceEgp", 0] },
-                ],
-              },
-              safeAmount,
-            ],
-          },
-        },
-        {
-          $inc: { reservedBalanceEgp: safeAmount },
-          $set: { lastTransactionAt: new Date() },
-        },
-        { returnDocument: "after", session, runValidators: true },
-      );
-      if (!wallet) return;
+  return withTx(async (tx) => {
+    const locked = await lockOrCreateWallet(tx, uid);
+    const availableMinor = locked.balance_minor - locked.reserved_minor;
+    if (locked.status !== "active" || availableMinor < amountMinor) {
+      return null;
+    }
 
-      const [tx] = await WalletTransaction.create(
-        [
-          {
-            userId: uid,
-            type: "payment_reserved",
-            amountEgp: safeAmount,
-            status: "pending",
-            description: safeDescription,
-            balanceAfterEgp: wallet.balanceEgp,
-            paymentId,
-            bookingId,
-          },
-        ],
-        { session },
-      );
-      result = {
-        transactionId: String(tx._id),
-        availableEgp: wallet.balanceEgp - wallet.reservedBalanceEgp,
-      };
+    const nextReservedMinor = locked.reserved_minor + amountMinor;
+    await tx.wallet.update({
+      where: { userId: uid },
+      data: {
+        reservedMinor: nextReservedMinor,
+        lastTransactionAt: new Date(),
+      },
     });
-    return result;
-  } finally {
-    await session.endSession();
-  }
+
+    const ledger = await tx.walletTransaction.create({
+      data: {
+        id: newEntityId(),
+        userId: uid,
+        type: "payment_reserved",
+        amountMinor,
+        status: "pending",
+        description: safeDescription,
+        balanceAfterMinor: locked.balance_minor,
+        paymentId,
+        bookingId,
+      },
+    });
+
+    return {
+      transactionId: ledger.id,
+      availableEgp: fromMinor(locked.balance_minor - nextReservedMinor),
+    };
+  });
 }
 
 /**
- * Capture (finalize) a wallet reservation. Debits balanceEgp AND decrements
- * reservedBalanceEgp in one atomic op, then writes a `payment_captured` row.
- * Idempotent when guarded by the reservation ledger row (updated to
- * `completed`). Returns the new balance.
+ * Capture (finalize) a wallet reservation. Debits balanceMinor AND decrements
+ * reservedMinor in one atomic transaction, then writes `payment_captured`.
  */
 export async function captureReservation(
   reservationTxId: string,
@@ -554,89 +548,98 @@ export async function captureReservation(
     description: string;
     paymentId: string;
     bookingId?: string;
-    session?: ClientSession;
+    tx?: TxClient;
+    session?: unknown;
   },
 ): Promise<number | null> {
-  await connectDB();
-  const reservationId = objectId(reservationTxId, "reservationTxId");
+  const reservationId = entityId(reservationTxId, "reservationTxId");
   const safeDescription = description(opts.description);
-  const paymentId = objectId(opts.paymentId, "paymentId");
+  const paymentId = entityId(opts.paymentId, "paymentId");
   const bookingId = opts.bookingId
-    ? objectId(opts.bookingId, "bookingId")
-    : undefined;
-  const session = opts.session ?? (await mongoose.startSession());
-  const ownsSession = !opts.session;
-  let balance: number | null = null;
+    ? entityId(opts.bookingId, "bookingId")
+    : null;
+  const externalTx = opts.tx ?? resolveTxClient(opts.session);
 
-  try {
-    const capture = async () => {
-      const reservation = await WalletTransaction.findOneAndUpdate(
-        { _id: reservationId, type: "payment_reserved", status: "pending" },
-        { $set: { status: "completed" } },
-        { returnDocument: "after", session, runValidators: true },
-      );
-      if (!reservation) {
-        const existingCapture = await WalletTransaction.findOne({
-          type: "payment_captured",
-          paymentId,
-          bookingId,
-        })
-          .session(session)
-          .select("balanceAfterEgp");
-        if (existingCapture) {
-          balance = existingCapture.balanceAfterEgp ?? 0;
-          return;
+  const run = async (tx: TxClient): Promise<number | null> => {
+    const reservation = await tx.walletTransaction.findFirst({
+      where: {
+        id: reservationId,
+        type: "payment_reserved",
+        status: "pending",
+      },
+    });
+
+    if (reservation) {
+      const claimed = await tx.walletTransaction.updateMany({
+        where: {
+          id: reservationId,
+          type: "payment_reserved",
+          status: "pending",
+        },
+        data: { status: "completed" },
+      });
+
+      if (claimed.count === 1) {
+        const locked = await lockOrCreateWallet(tx, reservation.userId);
+        if (
+          locked.balance_minor < reservation.amountMinor ||
+          locked.reserved_minor < reservation.amountMinor
+        ) {
+          throw new Error("Wallet reservation invariant failed");
         }
-        return;
-      }
 
-      const wallet = await Wallet.findOneAndUpdate(
-        {
-          userId: reservation.userId,
-          balanceEgp: { $gte: reservation.amountEgp },
-          reservedBalanceEgp: { $gte: reservation.amountEgp },
-        },
-        {
-          $inc: {
-            balanceEgp: -reservation.amountEgp,
-            reservedBalanceEgp: -reservation.amountEgp,
-            totalDebitedEgp: reservation.amountEgp,
+        const nextBalanceMinor = locked.balance_minor - reservation.amountMinor;
+        const nextReservedMinor =
+          locked.reserved_minor - reservation.amountMinor;
+        await tx.wallet.update({
+          where: { userId: reservation.userId },
+          data: {
+            balanceMinor: nextBalanceMinor,
+            reservedMinor: nextReservedMinor,
+            totalDebitedMinor:
+              locked.total_debited_minor + reservation.amountMinor,
+            lastTransactionAt: new Date(),
           },
-          $set: { lastTransactionAt: new Date() },
-        },
-        { returnDocument: "after", session, runValidators: true },
-      );
-      if (!wallet) throw new Error("Wallet reservation invariant failed");
+        });
 
-      await WalletTransaction.create(
-        [
-          {
+        await tx.walletTransaction.create({
+          data: {
+            id: newEntityId(),
             userId: reservation.userId,
             type: "payment_captured",
-            amountEgp: reservation.amountEgp,
+            amountMinor: reservation.amountMinor,
             status: "completed",
             description: safeDescription,
-            balanceAfterEgp: wallet.balanceEgp,
+            balanceAfterMinor: nextBalanceMinor,
             paymentId,
             bookingId,
           },
-        ],
-        { session },
-      );
-      balance = wallet.balanceEgp;
-    };
+        });
 
-    if (ownsSession) await session.withTransaction(capture);
-    else await capture();
-    return balance;
-  } finally {
-    if (ownsSession) await session.endSession();
-  }
+        return fromMinor(nextBalanceMinor);
+      }
+    }
+
+    const existingCapture = await tx.walletTransaction.findFirst({
+      where: {
+        type: "payment_captured",
+        paymentId,
+        ...(bookingId ? { bookingId } : {}),
+      },
+      select: { balanceAfterMinor: true },
+    });
+    if (existingCapture) {
+      return fromOptionalMinor(existingCapture.balanceAfterMinor) ?? 0;
+    }
+    return null;
+  };
+
+  return externalTx ? run(externalTx) : withTx(run);
 }
 
 /**
- * Release a wallet reservation (Kashier failed/cancelled/expired). Decrements
- * reservedBalanceEgp; balanceEgp is unaffected. Writes `payment_released`.
+ * Release a wallet reservation (Kashier failed/cancelled/expired).
+ * Decrements reservedMinor; balanceMinor is unaffected. Writes `payment_released`.
  */
 export async function releaseReservation(
   reservationTxId: string,
@@ -644,66 +647,70 @@ export async function releaseReservation(
     description: string;
     paymentId: string;
     bookingId?: string;
-    session?: ClientSession;
+    tx?: TxClient;
+    session?: unknown;
   },
 ): Promise<boolean> {
-  await connectDB();
-  const reservationId = objectId(reservationTxId, "reservationTxId");
+  const reservationId = entityId(reservationTxId, "reservationTxId");
   const safeDescription = description(opts.description);
-  const paymentId = objectId(opts.paymentId, "paymentId");
+  const paymentId = entityId(opts.paymentId, "paymentId");
   const bookingId = opts.bookingId
-    ? objectId(opts.bookingId, "bookingId")
-    : undefined;
-  const session = opts.session ?? (await mongoose.startSession());
-  const ownsSession = !opts.session;
-  let released = false;
+    ? entityId(opts.bookingId, "bookingId")
+    : null;
+  const externalTx = opts.tx ?? resolveTxClient(opts.session);
 
-  try {
-    const release = async () => {
-      const reservation = await WalletTransaction.findOneAndUpdate(
-        { _id: reservationId, type: "payment_reserved", status: "pending" },
-        { $set: { status: "failed" } },
-        { returnDocument: "after", session, runValidators: true },
-      );
-      if (!reservation) return;
+  const run = async (tx: TxClient): Promise<boolean> => {
+    const reservation = await tx.walletTransaction.findFirst({
+      where: {
+        id: reservationId,
+        type: "payment_reserved",
+        status: "pending",
+      },
+    });
+    if (!reservation) return false;
 
-      const wallet = await Wallet.findOneAndUpdate(
-        {
-          userId: reservation.userId,
-          reservedBalanceEgp: { $gte: reservation.amountEgp },
-        },
-        {
-          $inc: { reservedBalanceEgp: -reservation.amountEgp },
-          $set: { lastTransactionAt: new Date() },
-        },
-        { returnDocument: "after", session, runValidators: true },
-      );
-      if (!wallet) throw new Error("Wallet reservation invariant failed");
+    const claimed = await tx.walletTransaction.updateMany({
+      where: {
+        id: reservationId,
+        type: "payment_reserved",
+        status: "pending",
+      },
+      data: { status: "failed" },
+    });
+    if (claimed.count !== 1) return false;
 
-      await WalletTransaction.create(
-        [
-          {
-            userId: reservation.userId,
-            type: "payment_released",
-            amountEgp: reservation.amountEgp,
-            status: "completed",
-            description: safeDescription,
-            balanceAfterEgp: wallet.balanceEgp,
-            paymentId,
-            bookingId,
-          },
-        ],
-        { session },
-      );
-      released = true;
-    };
+    const locked = await lockOrCreateWallet(tx, reservation.userId);
+    if (locked.reserved_minor < reservation.amountMinor) {
+      throw new Error("Wallet reservation invariant failed");
+    }
 
-    if (ownsSession) await session.withTransaction(release);
-    else await release();
-    return released;
-  } finally {
-    if (ownsSession) await session.endSession();
-  }
+    const nextReservedMinor = locked.reserved_minor - reservation.amountMinor;
+    await tx.wallet.update({
+      where: { userId: reservation.userId },
+      data: {
+        reservedMinor: nextReservedMinor,
+        lastTransactionAt: new Date(),
+      },
+    });
+
+    await tx.walletTransaction.create({
+      data: {
+        id: newEntityId(),
+        userId: reservation.userId,
+        type: "payment_released",
+        amountMinor: reservation.amountMinor,
+        status: "completed",
+        description: safeDescription,
+        balanceAfterMinor: locked.balance_minor,
+        paymentId,
+        bookingId,
+      },
+    });
+
+    return true;
+  };
+
+  return externalTx ? run(externalTx) : withTx(run);
 }
 
 export interface WalletReconciliation {
@@ -728,148 +735,98 @@ export async function reconcileWalletFromLedger(
   userId: string,
   repair = false,
 ): Promise<WalletReconciliation> {
-  await connectDB();
-  const uid = objectId(userId, "userId");
-  const session = await mongoose.startSession();
-  let result: WalletReconciliation | null = null;
+  const uid = entityId(userId, "userId");
 
-  try {
-    await session.withTransaction(async () => {
-      const [totals] = await WalletTransaction.aggregate<{
-        totalCreditedEgp: number;
-        totalDebitedEgp: number;
-        reservedBalanceEgp: number;
-      }>([
-        { $match: { userId: uid } },
-        {
-          $group: {
-            _id: null,
-            totalCreditedEgp: {
-              $sum: {
-                $cond: [
-                  {
-                    $and: [
-                      { $eq: ["$status", "completed"] },
-                      {
-                        $in: [
-                          "$type",
-                          [
-                            "topup",
-                            "refund",
-                            "earning",
-                            "referral_bonus",
-                            "compensation",
-                          ],
-                        ],
-                      },
-                    ],
-                  },
-                  "$amountEgp",
-                  0,
-                ],
-              },
-            },
-            totalDebitedEgp: {
-              $sum: {
-                $cond: [
-                  {
-                    $or: [
-                      {
-                        $and: [
-                          { $eq: ["$status", "completed"] },
-                          {
-                            $in: [
-                              "$type",
-                              [
-                                "payment",
-                                "payment_captured",
-                                "cancellation_penalty",
-                                "debt_repayment",
-                              ],
-                            ],
-                          },
-                        ],
-                      },
-                      {
-                        $and: [
-                          { $eq: ["$type", "withdrawal"] },
-                          { $in: ["$status", ["pending", "completed"]] },
-                        ],
-                      },
-                    ],
-                  },
-                  "$amountEgp",
-                  0,
-                ],
-              },
-            },
-            reservedBalanceEgp: {
-              $sum: {
-                $cond: [
-                  {
-                    $and: [
-                      { $eq: ["$type", "payment_reserved"] },
-                      { $eq: ["$status", "pending"] },
-                    ],
-                  },
-                  "$amountEgp",
-                  0,
-                ],
-              },
-            },
-          },
-        },
-      ]).session(session);
+  return withTx(async (tx) => {
+    const rows = await tx.$queryRaw<
+      Array<{
+        credited_minor: bigint;
+        debited_minor: bigint;
+        reserved_minor: bigint;
+      }>
+    >`
+      SELECT
+        COALESCE(SUM(CASE
+          WHEN status = 'completed' AND type IN ('topup', 'refund', 'earning', 'referral_bonus', 'compensation')
+          THEN amount_minor ELSE 0 END), 0)::bigint AS credited_minor,
+        COALESCE(SUM(CASE
+          WHEN (status = 'completed' AND type IN ('payment', 'payment_captured', 'cancellation_penalty', 'debt_repayment'))
+            OR (type = 'withdrawal' AND status IN ('pending', 'completed'))
+          THEN amount_minor ELSE 0 END), 0)::bigint AS debited_minor,
+        COALESCE(SUM(CASE
+          WHEN type = 'payment_reserved' AND status = 'pending'
+          THEN amount_minor ELSE 0 END), 0)::bigint AS reserved_minor
+      FROM public.wallet_transactions
+      WHERE user_id = ${uid}
+    `;
 
-      const expected = {
-        totalCreditedEgp: totals?.totalCreditedEgp ?? 0,
-        totalDebitedEgp: totals?.totalDebitedEgp ?? 0,
-        reservedBalanceEgp: totals?.reservedBalanceEgp ?? 0,
-        balanceEgp:
-          (totals?.totalCreditedEgp ?? 0) - (totals?.totalDebitedEgp ?? 0),
-      };
-      if (expected.balanceEgp < 0)
-        throw new Error(
-          "Wallet ledger invariants are invalid; manual review required.",
-        );
-
-      const wallet = await Wallet.findOne({ userId: uid }).session(session);
-      const before = {
-        balanceEgp: wallet?.balanceEgp ?? 0,
-        reservedBalanceEgp: wallet?.reservedBalanceEgp ?? 0,
-        totalCreditedEgp: wallet?.totalCreditedEgp ?? 0,
-        totalDebitedEgp: wallet?.totalDebitedEgp ?? 0,
-      };
-      const hadDrift = Object.keys(expected).some(
-        (key) =>
-          before[key as keyof typeof before] !==
-          expected[key as keyof typeof expected],
+    const totals = rows[0] ?? {
+      credited_minor: BigInt(0),
+      debited_minor: BigInt(0),
+      reserved_minor: BigInt(0),
+    };
+    const expectedBalanceMinor =
+      BigInt(totals.credited_minor) - BigInt(totals.debited_minor);
+    if (expectedBalanceMinor < BigInt(0)) {
+      throw new Error(
+        "Wallet ledger invariants are invalid; manual review required.",
       );
+    }
 
-      if (repair && hadDrift) {
-        await Wallet.findOneAndUpdate(
-          { userId: uid },
-          { $set: { ...expected, lastTransactionAt: new Date() } },
-          { upsert: true, session, runValidators: true },
-        );
-        console.warn("Wallet summary drift repaired from ledger", {
-          userId,
-          before,
-          expected,
-        });
-      }
+    const wallet = await tx.wallet.findUnique({ where: { userId: uid } });
+    const before = {
+      balanceEgp: fromMinor(wallet?.balanceMinor ?? BigInt(0)),
+      reservedBalanceEgp: fromMinor(wallet?.reservedMinor ?? BigInt(0)),
+      totalCreditedEgp: fromMinor(wallet?.totalCreditedMinor ?? BigInt(0)),
+      totalDebitedEgp: fromMinor(wallet?.totalDebitedMinor ?? BigInt(0)),
+    };
+    const expected = {
+      balanceEgp: fromMinor(expectedBalanceMinor),
+      reservedBalanceEgp: fromMinor(BigInt(totals.reserved_minor)),
+      totalCreditedEgp: fromMinor(BigInt(totals.credited_minor)),
+      totalDebitedEgp: fromMinor(BigInt(totals.debited_minor)),
+    };
 
-      result = { repaired: repair && hadDrift, hadDrift, before, expected };
-    });
-    if (!result) throw new Error("Wallet reconciliation did not complete");
-    return result;
-  } finally {
-    await session.endSession();
-  }
+    const hadDrift =
+      (wallet?.balanceMinor ?? BigInt(0)) !== expectedBalanceMinor ||
+      (wallet?.reservedMinor ?? BigInt(0)) !== BigInt(totals.reserved_minor) ||
+      (wallet?.totalCreditedMinor ?? BigInt(0)) !==
+        BigInt(totals.credited_minor) ||
+      (wallet?.totalDebitedMinor ?? BigInt(0)) !== BigInt(totals.debited_minor);
+
+    if (repair && hadDrift) {
+      await tx.wallet.upsert({
+        where: { userId: uid },
+        create: {
+          id: newEntityId(),
+          userId: uid,
+          balanceMinor: expectedBalanceMinor,
+          reservedMinor: BigInt(totals.reserved_minor),
+          totalCreditedMinor: BigInt(totals.credited_minor),
+          totalDebitedMinor: BigInt(totals.debited_minor),
+          lastTransactionAt: new Date(),
+        },
+        update: {
+          balanceMinor: expectedBalanceMinor,
+          reservedMinor: BigInt(totals.reserved_minor),
+          totalCreditedMinor: BigInt(totals.credited_minor),
+          totalDebitedMinor: BigInt(totals.debited_minor),
+          lastTransactionAt: new Date(),
+        },
+      });
+      console.warn("Wallet summary drift repaired from ledger", {
+        userId,
+        before,
+        expected,
+      });
+    }
+
+    return { repaired: repair && hadDrift, hadDrift, before, expected };
+  });
 }
 
 /**
- * Driver submits a withdrawal request. Holds requested amount against pendingWithdrawalAmount.
+ * Driver submits a withdrawal request. Holds requested amount against pendingWithdrawalMinor.
  */
 export async function createWithdrawalRequest(
   userId: string,
@@ -877,158 +834,182 @@ export async function createWithdrawalRequest(
   payoutMethod: "mobile_wallet" | "bank",
   payoutDestination: string,
 ) {
-  await connectDB();
-  const uid = new Types.ObjectId(userId);
-  const settings = await getAdminSettings();
-
-  const wallet = await getOrCreateWallet(userId);
-  const reserve = wallet.reserveAmount ?? settings.walletReserveAmount ?? 200;
-  const limit =
-    wallet.withdrawalLimit ?? settings.defaultWithdrawalLimit ?? null;
-  const pending = wallet.pendingWithdrawalAmount ?? 0;
-  const owed = wallet.owedEgp ?? 0;
-  const withdrawable = Math.max(
-    0,
-    computeWithdrawable({
-      balanceEgp: wallet.balanceEgp,
-      owedEgp: owed,
-      reserveEgp: reserve,
-    }) - pending,
-  );
-
+  const uid = entityId(userId, "userId");
   if (amountEgp <= 0) {
     throw new Error("Enter a valid amount.");
   }
-  if (amountEgp > withdrawable) {
-    throw new Error(
-      `Amount exceeds your withdrawable balance. (Withdrawable: ${withdrawable} EGP)`,
+  const settings = await getAdminSettings();
+  const amountMinor = toMinor(amountEgp);
+
+  return withTx(async (tx) => {
+    const locked = await lockOrCreateWallet(tx, uid);
+    const walletRow = await tx.wallet.findUniqueOrThrow({
+      where: { userId: uid },
+    });
+
+    const reserveEgp =
+      fromOptionalMinor(walletRow.reserveMinor) ??
+      settings.walletReserveAmount ??
+      200;
+    const limitEgp =
+      fromOptionalMinor(walletRow.withdrawalLimitMinor) ??
+      settings.defaultWithdrawalLimit ??
+      null;
+    const pendingEgp = fromMinor(locked.pending_withdrawal_minor);
+    const owedEgp = fromMinor(locked.owed_minor);
+    const balanceEgp = fromMinor(locked.balance_minor);
+
+    const withdrawable = Math.max(
+      0,
+      computeWithdrawable({
+        balanceEgp,
+        owedEgp,
+        reserveEgp,
+      }) - pendingEgp,
     );
-  }
-  if (limit != null && amountEgp > limit) {
-    throw new Error(`Amount exceeds your withdrawal limit of ${limit} EGP.`);
-  }
 
-  const updatedWallet = await Wallet.findOneAndUpdate(
-    {
-      userId: uid,
-      status: "active",
-      owedEgp: { $in: [0, null] },
-      $expr: {
-        $gte: [
-          {
-            $subtract: [
-              { $ifNull: ["$balanceEgp", 0] },
-              {
-                $add: [reserve, { $ifNull: ["$pendingWithdrawalAmount", 0] }],
-              },
-            ],
-          },
-          amountEgp,
-        ],
+    if (amountEgp > withdrawable) {
+      throw new Error(
+        `Amount exceeds your withdrawable balance. (Withdrawable: ${withdrawable} EGP)`,
+      );
+    }
+    if (limitEgp != null && amountEgp > limitEgp) {
+      throw new Error(
+        `Amount exceeds your withdrawal limit of ${limitEgp} EGP.`,
+      );
+    }
+    if (locked.status !== "active" || locked.owed_minor > BigInt(0)) {
+      throw new Error("Insufficient withdrawable balance.");
+    }
+
+    const requiredMinor =
+      toMinor(reserveEgp) + locked.pending_withdrawal_minor + amountMinor;
+    if (locked.balance_minor < requiredMinor) {
+      throw new Error("Insufficient withdrawable balance.");
+    }
+
+    const updatedWallet = await tx.wallet.update({
+      where: { userId: uid },
+      data: {
+        pendingWithdrawalMinor: locked.pending_withdrawal_minor + amountMinor,
+        lastTransactionAt: new Date(),
       },
-    },
-    {
-      $inc: { pendingWithdrawalAmount: amountEgp },
-      $set: { lastTransactionAt: new Date() },
-    },
-    { returnDocument: "after" },
-  );
+    });
 
-  if (!updatedWallet) {
-    throw new Error("Insufficient withdrawable balance.");
-  }
+    const request = await tx.withdrawalRequest.create({
+      data: {
+        id: newEntityId(),
+        driverId: uid,
+        amountMinor,
+        status: "pending",
+        payoutMethod: payoutMethod as PayoutMethod,
+        payoutDestination,
+        requestedAt: new Date(),
+      },
+    });
 
-  const request = await WithdrawalRequest.create({
-    driverId: uid,
-    amountEgp,
-    status: "pending",
-    payoutMethod,
-    payoutDestination,
-    requestedAt: new Date(),
+    return {
+      request: mapWithdrawalRequestToDto(request),
+      wallet: mapWalletToDto(updatedWallet),
+    };
   });
-
-  return { request, wallet: updatedWallet };
 }
 
 /**
- * Admin approves a withdrawal request. Debits balanceEgp & releases hold, logs transaction, sends notification.
+ * Admin approves a withdrawal request. Debits balance & releases hold, logs transaction, notifies driver.
  */
 export async function approveWithdrawalRequest(
   requestId: string,
   adminUserId: string,
 ) {
-  await connectDB();
-  const reqOid = new Types.ObjectId(requestId);
-  const adminOid = new Types.ObjectId(adminUserId);
+  const reqId = entityId(requestId, "requestId");
+  const adminId = entityId(adminUserId, "adminUserId");
 
-  const request = await WithdrawalRequest.findById(reqOid);
-  if (!request) {
-    throw new Error("Withdrawal request not found.");
-  }
-  if (request.status !== "pending") {
-    throw new Error("This request was already resolved.");
-  }
+  const outcome = await withTx(async (tx) => {
+    const request = await tx.withdrawalRequest.findUnique({
+      where: { id: reqId },
+    });
+    if (!request) {
+      throw new Error("Withdrawal request not found.");
+    }
+    if (request.status !== "pending") {
+      throw new Error("This request was already resolved.");
+    }
 
-  const wallet = await Wallet.findOne({ userId: request.driverId });
-  if (!wallet) {
-    throw new Error("Driver wallet not found.");
-  }
+    const locked = await lockOrCreateWallet(tx, request.driverId);
+    if (locked.balance_minor < request.amountMinor) {
+      throw new Error(
+        "Driver balance is no longer sufficient to approve this request.",
+      );
+    }
+    if (locked.owed_minor > BigInt(0)) {
+      throw new Error("Driver has outstanding wallet debt.");
+    }
 
-  if (wallet.balanceEgp < request.amountEgp) {
-    throw new Error(
-      "Driver balance is no longer sufficient to approve this request.",
-    );
-  }
-  if ((wallet.owedEgp ?? 0) > 0) {
-    throw new Error("Driver has outstanding wallet debt.");
-  }
-
-  const updatedWallet = await Wallet.findOneAndUpdate(
-    {
-      userId: request.driverId,
-      balanceEgp: { $gte: request.amountEgp },
-      owedEgp: { $in: [0, null] },
-    },
-    {
-      $inc: {
-        balanceEgp: -request.amountEgp,
-        pendingWithdrawalAmount: -request.amountEgp,
-        totalDebitedEgp: request.amountEgp,
+    const claimed = await tx.withdrawalRequest.updateMany({
+      where: { id: reqId, status: "pending" },
+      data: {
+        status: "approved",
+        resolvedAt: new Date(),
+        resolvedById: adminId,
       },
-      $set: { lastTransactionAt: new Date() },
-    },
-    { returnDocument: "after" },
-  );
+    });
+    if (claimed.count !== 1) {
+      throw new Error("This request was already resolved.");
+    }
 
-  if (!updatedWallet) {
-    throw new Error("Failed to debit wallet due to insufficient balance.");
-  }
+    const nextBalanceMinor = locked.balance_minor - request.amountMinor;
+    const nextPendingMinor =
+      locked.pending_withdrawal_minor >= request.amountMinor
+        ? locked.pending_withdrawal_minor - request.amountMinor
+        : BigInt(0);
 
-  await WalletTransaction.create({
-    userId: request.driverId,
-    type: "withdrawal",
-    amountEgp: request.amountEgp,
-    status: "completed",
-    description: `Withdrawal to ${request.payoutDestination}`,
-    balanceAfterEgp: updatedWallet.balanceEgp,
-    payoutMethod: request.payoutMethod,
-    payoutDestination: request.payoutDestination,
+    const updatedWallet = await tx.wallet.update({
+      where: { userId: request.driverId },
+      data: {
+        balanceMinor: nextBalanceMinor,
+        pendingWithdrawalMinor: nextPendingMinor,
+        totalDebitedMinor: locked.total_debited_minor + request.amountMinor,
+        lastTransactionAt: new Date(),
+      },
+    });
+
+    await tx.walletTransaction.create({
+      data: {
+        id: newEntityId(),
+        userId: request.driverId,
+        type: "withdrawal",
+        amountMinor: request.amountMinor,
+        status: "completed",
+        description: `Withdrawal to ${request.payoutDestination}`,
+        balanceAfterMinor: nextBalanceMinor,
+        payoutMethod: request.payoutMethod,
+        payoutDestination: request.payoutDestination,
+      },
+    });
+
+    const updatedRequest = await tx.withdrawalRequest.findUniqueOrThrow({
+      where: { id: reqId },
+    });
+
+    return {
+      request: mapWithdrawalRequestToDto(updatedRequest),
+      wallet: mapWalletToDto(updatedWallet),
+    };
   });
-
-  request.status = "approved";
-  request.resolvedAt = new Date();
-  request.resolvedBy = adminOid;
-  await request.save();
 
   await createNotification({
-    userId: request.driverId,
+    userId: outcome.request.driverId,
     type: "withdrawal_approved",
     title: "Withdrawal Approved",
-    body: `Your withdrawal request of ${request.amountEgp} EGP to ${request.payoutDestination} has been approved.`,
-    data: { requestId: String(request._id), amountEgp: request.amountEgp },
+    body: `Your withdrawal request of ${outcome.request.amountEgp} EGP to ${outcome.request.payoutDestination} has been approved.`,
+    data: {
+      requestId: outcome.request.id,
+      amountEgp: outcome.request.amountEgp,
+    },
   });
 
-  return { request, wallet: updatedWallet };
+  return outcome;
 }
 
 /**
@@ -1039,46 +1020,70 @@ export async function rejectWithdrawalRequest(
   adminUserId: string,
   reason?: string,
 ) {
-  await connectDB();
-  const reqOid = new Types.ObjectId(requestId);
-  const adminOid = new Types.ObjectId(adminUserId);
+  const reqId = entityId(requestId, "requestId");
+  const adminId = entityId(adminUserId, "adminUserId");
 
-  const request = await WithdrawalRequest.findById(reqOid);
-  if (!request) {
-    throw new Error("Withdrawal request not found.");
-  }
-  if (request.status !== "pending") {
-    throw new Error("This request was already resolved.");
-  }
+  const outcome = await withTx(async (tx) => {
+    const request = await tx.withdrawalRequest.findUnique({
+      where: { id: reqId },
+    });
+    if (!request) {
+      throw new Error("Withdrawal request not found.");
+    }
+    if (request.status !== "pending") {
+      throw new Error("This request was already resolved.");
+    }
 
-  const updatedWallet = await Wallet.findOneAndUpdate(
-    { userId: request.driverId },
-    {
-      $inc: { pendingWithdrawalAmount: -request.amountEgp },
-      $set: { lastTransactionAt: new Date() },
-    },
-    { returnDocument: "after" },
-  );
+    const claimed = await tx.withdrawalRequest.updateMany({
+      where: { id: reqId, status: "pending" },
+      data: {
+        status: "rejected",
+        resolvedAt: new Date(),
+        resolvedById: adminId,
+        rejectionReason: reason || null,
+      },
+    });
+    if (claimed.count !== 1) {
+      throw new Error("This request was already resolved.");
+    }
 
-  request.status = "rejected";
-  request.resolvedAt = new Date();
-  request.resolvedBy = adminOid;
-  request.rejectionReason = reason || null;
-  await request.save();
+    const locked = await lockOrCreateWallet(tx, request.driverId);
+    const nextPendingMinor =
+      locked.pending_withdrawal_minor >= request.amountMinor
+        ? locked.pending_withdrawal_minor - request.amountMinor
+        : BigInt(0);
+
+    const updatedWallet = await tx.wallet.update({
+      where: { userId: request.driverId },
+      data: {
+        pendingWithdrawalMinor: nextPendingMinor,
+        lastTransactionAt: new Date(),
+      },
+    });
+
+    const updatedRequest = await tx.withdrawalRequest.findUniqueOrThrow({
+      where: { id: reqId },
+    });
+
+    return {
+      request: mapWithdrawalRequestToDto(updatedRequest),
+      wallet: mapWalletToDto(updatedWallet),
+    };
+  });
 
   await createNotification({
-    userId: request.driverId,
+    userId: outcome.request.driverId,
     type: "withdrawal_rejected",
     title: "Withdrawal Rejected",
-    body: `Your withdrawal request of ${request.amountEgp} EGP was rejected.${reason ? ` Reason: ${reason}` : ""}`,
+    body: `Your withdrawal request of ${outcome.request.amountEgp} EGP was rejected.${reason ? ` Reason: ${reason}` : ""}`,
     data: {
-      requestId: String(request._id),
-      amountEgp: request.amountEgp,
+      requestId: outcome.request.id,
+      amountEgp: outcome.request.amountEgp,
       reason,
     },
   });
 
-  return { request, wallet: updatedWallet };
+  return outcome;
 }
 
 /**
@@ -1088,33 +1093,52 @@ export async function cancelWithdrawalRequest(
   requestId: string,
   driverUserId: string,
 ) {
-  await connectDB();
-  const reqOid = new Types.ObjectId(requestId);
-  const driverOid = new Types.ObjectId(driverUserId);
+  const reqId = entityId(requestId, "requestId");
+  const driverId = entityId(driverUserId, "driverUserId");
 
-  const request = await WithdrawalRequest.findOne({
-    _id: reqOid,
-    driverId: driverOid,
+  return withTx(async (tx) => {
+    const request = await tx.withdrawalRequest.findFirst({
+      where: { id: reqId, driverId },
+    });
+    if (!request) {
+      throw new Error("Withdrawal request not found.");
+    }
+    if (request.status !== "pending") {
+      throw new Error("This request can no longer be cancelled.");
+    }
+
+    const claimed = await tx.withdrawalRequest.updateMany({
+      where: { id: reqId, driverId, status: "pending" },
+      data: {
+        status: "cancelled",
+        resolvedAt: new Date(),
+      },
+    });
+    if (claimed.count !== 1) {
+      throw new Error("This request can no longer be cancelled.");
+    }
+
+    const locked = await lockOrCreateWallet(tx, driverId);
+    const nextPendingMinor =
+      locked.pending_withdrawal_minor >= request.amountMinor
+        ? locked.pending_withdrawal_minor - request.amountMinor
+        : BigInt(0);
+
+    const updatedWallet = await tx.wallet.update({
+      where: { userId: driverId },
+      data: {
+        pendingWithdrawalMinor: nextPendingMinor,
+        lastTransactionAt: new Date(),
+      },
+    });
+
+    const updatedRequest = await tx.withdrawalRequest.findUniqueOrThrow({
+      where: { id: reqId },
+    });
+
+    return {
+      request: mapWithdrawalRequestToDto(updatedRequest),
+      wallet: mapWalletToDto(updatedWallet),
+    };
   });
-  if (!request) {
-    throw new Error("Withdrawal request not found.");
-  }
-  if (request.status !== "pending") {
-    throw new Error("This request can no longer be cancelled.");
-  }
-
-  const updatedWallet = await Wallet.findOneAndUpdate(
-    { userId: driverOid },
-    {
-      $inc: { pendingWithdrawalAmount: -request.amountEgp },
-      $set: { lastTransactionAt: new Date() },
-    },
-    { returnDocument: "after" },
-  );
-
-  request.status = "cancelled";
-  request.resolvedAt = new Date();
-  await request.save();
-
-  return { request, wallet: updatedWallet };
 }

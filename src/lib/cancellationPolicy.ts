@@ -1,5 +1,5 @@
-import { connectDB } from "@/lib/db/mongoose";
-import { AdminSettings } from "@/models/AdminSettings";
+import { prisma } from "@/lib/db/prisma";
+import { fromMinor, fromOptionalMinor } from "@/lib/db/money";
 import { getCairoNowParts } from "./time/cairoTime";
 import { computeWithdrawable } from "@/lib/walletPenalty";
 
@@ -40,27 +40,42 @@ export const DEFAULT_ADMIN_SETTINGS: SettingsResult = {
 
 export async function getAdminSettings(): Promise<SettingsResult> {
   try {
-    await connectDB();
-    const doc = await AdminSettings.findOne().lean<SettingsResult>();
+    const doc = await prisma.adminSettings.findFirst({
+      orderBy: { createdAt: "asc" },
+    });
     if (!doc) {
       return DEFAULT_ADMIN_SETTINGS;
     }
+    const tiers =
+      Array.isArray(doc.cancellationTiers) && doc.cancellationTiers.length > 0
+        ? (doc.cancellationTiers as unknown as CancellationTier[])
+        : DEFAULT_ADMIN_SETTINGS.cancellationTiers;
+    const orig =
+      doc.broadcastOriginFilter && typeof doc.broadcastOriginFilter === "object"
+        ? (doc.broadcastOriginFilter as { enabled?: boolean; radiusKm?: number })
+        : DEFAULT_ADMIN_SETTINGS.broadcastOriginFilter;
+    const dest =
+      doc.broadcastDestinationFilter &&
+      typeof doc.broadcastDestinationFilter === "object"
+        ? (doc.broadcastDestinationFilter as {
+            enabled?: boolean;
+            radiusKm?: number;
+          })
+        : DEFAULT_ADMIN_SETTINGS.broadcastDestinationFilter;
+
     return {
-      walletReserveAmount: doc.walletReserveAmount ?? 200,
-      defaultWithdrawalLimit: doc.defaultWithdrawalLimit ?? null,
+      walletReserveAmount: fromMinor(doc.walletReserveMinor),
+      defaultWithdrawalLimit: fromOptionalMinor(doc.defaultWithdrawalLimitMinor),
       availabilityLockTime: doc.availabilityLockTime ?? "17:00",
       nomatchCutoffTime: doc.nomatchCutoffTime ?? "23:00",
-      cancellationTiers:
-        doc.cancellationTiers && doc.cancellationTiers.length > 0
-          ? doc.cancellationTiers
-          : DEFAULT_ADMIN_SETTINGS.cancellationTiers,
+      cancellationTiers: tiers,
       broadcastOriginFilter: {
-        enabled: doc.broadcastOriginFilter?.enabled ?? true,
-        radiusKm: doc.broadcastOriginFilter?.radiusKm ?? 7,
+        enabled: orig.enabled ?? true,
+        radiusKm: orig.radiusKm ?? 7,
       },
       broadcastDestinationFilter: {
-        enabled: doc.broadcastDestinationFilter?.enabled ?? true,
-        radiusKm: doc.broadcastDestinationFilter?.radiusKm ?? 7,
+        enabled: dest.enabled ?? true,
+        radiusKm: dest.radiusKm ?? 7,
       },
     };
   } catch {
@@ -68,9 +83,6 @@ export async function getAdminSettings(): Promise<SettingsResult> {
   }
 }
 
-/**
- * Computes the cutoff date string (the day before the ride date).
- */
 export function getCutoffDateStr(rideDateStr: string): string {
   const d = new Date(`${rideDateStr}T00:00:00Z`);
   d.setUTCDate(d.getUTCDate() - 1);
@@ -83,11 +95,6 @@ function getNextDateStr(dateStr: string): string {
   return d.toISOString().split("T")[0];
 }
 
-/**
- * Builds the Mongo $or date filter for the nomatch sweep: trips dated today
- * or earlier always qualify (past-due safety net); trips dated tomorrow only
- * qualify once current Cairo time has passed the cutoff.
- */
 export function getNomatchSweepFilter(
   nowDate: Date = new Date(),
   cutoffTimeStr: string = "23:00",
@@ -100,10 +107,6 @@ export function getNomatchSweepFilter(
   return orConditions;
 }
 
-/**
- * Checks whether a driver can create, edit, or delete Availability for a given date.
- * Availability editing is allowed strictly BEFORE the 5:00 PM cutoff on the day prior to the availability date.
- */
 export function canModifyAvailability(
   availabilityDateStr: string,
   nowDate: Date = new Date(),
@@ -118,7 +121,6 @@ export function canModifyAvailability(
   if (nowDateStr === cutoffDateStr) {
     return nowTimeStr < lockTimeStr;
   }
-  // After cutoff date
   return false;
 }
 
@@ -128,9 +130,6 @@ export interface CancellationTierEvaluation {
   tierLabel: "free" | "blocked" | "25" | "50" | "110";
 }
 
-/**
- * Evaluates the cancellation tier for a ride based on Cairo time.
- */
 export function getCancellationTier(
   rideDateStr: string,
   nowDate: Date = new Date(),
@@ -140,22 +139,18 @@ export function getCancellationTier(
   const cutoffDateStr = getCutoffDateStr(rideDateStr);
   const { dateStr: nowDateStr, timeStr: nowTimeStr } = getCairoNowParts(nowDate);
 
-  // If cancelling before the cutoff date
   if (nowDateStr < cutoffDateStr) {
     return { action: "free", penaltyPercent: 0, tierLabel: "free" };
   }
 
-  // If cancelling after the cutoff date (on the ride day or later)
   if (nowDateStr > cutoffDateStr) {
     return { action: "ride_only", penaltyPercent: 110, tierLabel: "110" };
   }
 
-  // On the cutoff date itself:
   if (nowTimeStr < lockTimeStr) {
     return { action: "free", penaltyPercent: 0, tierLabel: "free" };
   }
 
-  // Check matching tier for nowTimeStr
   for (const tier of tiers) {
     if (nowTimeStr >= tier.startTime && nowTimeStr < tier.endTime) {
       let label: "free" | "blocked" | "25" | "50" | "110" = "free";
@@ -163,7 +158,10 @@ export function getCancellationTier(
         label = "blocked";
       } else if (tier.action === "ride_only") {
         const p = String(tier.penaltyPercent);
-        label = (p === "25" || p === "50" || p === "110" ? p : "110") as "25" | "50" | "110";
+        label = (p === "25" || p === "50" || p === "110" ? p : "110") as
+          | "25"
+          | "50"
+          | "110";
       }
       return {
         action: tier.action,
@@ -173,13 +171,9 @@ export function getCancellationTier(
     }
   }
 
-  // 23:00 onward
   return { action: "ride_only", penaltyPercent: 110, tierLabel: "110" };
 }
 
-/**
- * Calculates withdrawable wallet balance enforcing non-withdrawable reserve.
- */
 export function computeWithdrawableBalance(
   balanceEgp: number,
   reserveAmount: number = 200,

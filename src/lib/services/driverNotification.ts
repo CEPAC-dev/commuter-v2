@@ -1,14 +1,16 @@
-import { AdminActivityNotification } from "@/models/AdminActivityNotification";
-import { User } from "@/models/User";
+import { prisma } from "@/lib/db/prisma";
+import { newEntityId } from "@/lib/db/ids";
 
 export async function notifyAdminsDriverUpdate(
   driverId: string,
   driverName: string,
-  isFirstSubmit: boolean
+  isFirstSubmit: boolean,
 ) {
   try {
-    // Get all admins
-    const admins = await User.find({ role: "admin" }).select("_id").lean();
+    const admins = await prisma.user.findMany({
+      where: { role: "admin" },
+      select: { id: true },
+    });
     if (!admins.length) return;
 
     const eventType = isFirstSubmit
@@ -25,18 +27,19 @@ export async function notifyAdminsDriverUpdate(
 
     const dedupeKey = `${eventType}:${driverId}:${Date.now()}`;
 
-    // Create notification for each admin
-    const notifications = admins.map((admin) => ({
-      adminId: admin._id,
-      eventType,
-      dedupeKey,
-      title,
-      body,
-      data: { driverId, driverName },
-      isRead: false,
-    }));
-
-    await AdminActivityNotification.insertMany(notifications, { ordered: false });
+    await prisma.adminActivityNotification.createMany({
+      data: admins.map((admin) => ({
+        id: newEntityId(),
+        adminId: admin.id,
+        eventType,
+        dedupeKey,
+        title,
+        body,
+        data: { driverId, driverName },
+        isRead: false,
+      })),
+      skipDuplicates: true,
+    });
   } catch (err) {
     console.error("Failed to notify admins:", err);
   }

@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
-import { connectDB } from "@/lib/db/mongoose";
-import { User } from "@/models/User";
+import { prisma } from "@/lib/db/prisma";
+import { isValidEntityId, newEntityId } from "@/lib/db/ids";
 import { getSession } from "@/lib/auth/session";
 import {
   normalizePlainText,
@@ -9,15 +9,27 @@ import {
 
 export async function GET() {
   const session = await getSession();
-  if (!session)
+  if (!session || !isValidEntityId(session.userId))
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
 
-  await connectDB();
-  const user = await User.findById(session.userId)
-    .select("savedAddresses")
-    .lean<{ savedAddresses?: unknown[] }>();
+  const user = await prisma.user.findUnique({
+    where: { id: session.userId },
+    select: {
+      id: true,
+      savedAddresses: { orderBy: { sortOrder: "asc" } },
+    },
+  });
   if (!user) return NextResponse.json({ error: "Not found." }, { status: 404 });
-  return NextResponse.json({ savedAddresses: user.savedAddresses ?? [] });
+
+  return NextResponse.json({
+    savedAddresses: user.savedAddresses.map((a) => ({
+      _id: a.id,
+      label: a.label,
+      address: a.address,
+      lat: a.lat,
+      lng: a.lng,
+    })),
+  });
 }
 
 export async function POST(req: NextRequest) {
@@ -25,7 +37,7 @@ export async function POST(req: NextRequest) {
   if (invalidRequest) return invalidRequest;
 
   const session = await getSession();
-  if (!session)
+  if (!session || !isValidEntityId(session.userId))
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
 
   try {
@@ -49,35 +61,40 @@ export async function POST(req: NextRequest) {
         { status: 400 },
       );
 
-    await connectDB();
-    const user = await User.findByIdAndUpdate(
-      session.userId,
-      {
-        $push: {
-          savedAddresses: {
-            label: safeLabel,
-            address: safeAddress,
-            lat,
-            lng,
-          },
-        },
-      },
-      { returnDocument: "after", select: "savedAddresses" },
-    ).lean<{
-      savedAddresses: {
-        _id: unknown;
-        label: string;
-        address: string;
-        lat: number;
-        lng: number;
-      }[];
-    }>();
-
+    const user = await prisma.user.findUnique({
+      where: { id: session.userId },
+      select: { id: true },
+    });
     if (!user)
       return NextResponse.json({ error: "User not found." }, { status: 404 });
-    const list = user.savedAddresses ?? [];
+
+    const maxOrder = await prisma.userSavedAddress.aggregate({
+      where: { userId: session.userId },
+      _max: { sortOrder: true },
+    });
+
+    const created = await prisma.userSavedAddress.create({
+      data: {
+        id: newEntityId(),
+        userId: session.userId,
+        label: safeLabel,
+        address: safeAddress,
+        lat,
+        lng,
+        sortOrder: (maxOrder._max.sortOrder ?? -1) + 1,
+      },
+    });
+
     return NextResponse.json(
-      { savedAddress: list[list.length - 1] },
+      {
+        savedAddress: {
+          _id: created.id,
+          label: created.label,
+          address: created.address,
+          lat: created.lat,
+          lng: created.lng,
+        },
+      },
       { status: 201 },
     );
   } catch {

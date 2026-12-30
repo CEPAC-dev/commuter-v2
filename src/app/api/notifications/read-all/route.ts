@@ -1,7 +1,6 @@
 import { NextResponse } from "next/server";
 import { getSession } from "@/lib/auth/session";
-import { connectDB } from "@/lib/db/mongoose";
-import { Notification } from "@/models/Notification";
+import { prisma } from "@/lib/db/prisma";
 
 export async function POST() {
   const session = await getSession();
@@ -9,13 +8,12 @@ export async function POST() {
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
   }
 
-  await connectDB();
-  const result = await Notification.updateMany(
-    { userId: session.userId, isRead: false },
-    { $set: { isRead: true, readAt: new Date() } },
-  );
+  const result = await prisma.notification.updateMany({
+    where: { userId: session.userId, isRead: false },
+    data: { isRead: true, readAt: new Date() },
+  });
 
-  return NextResponse.json({ ok: true, updatedCount: result.modifiedCount });
+  return NextResponse.json({ ok: true, updatedCount: result.count });
 }
 
 export const PATCH = POST;

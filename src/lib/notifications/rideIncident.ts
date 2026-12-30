@@ -1,7 +1,6 @@
-import { Types } from "mongoose";
-import { RideIncident } from "@/models/RideIncident";
-import { Ride } from "@/models/Ride";
-import { Trip } from "@/models/Trip";
+import { prisma } from "@/lib/db/prisma";
+import { isValidEntityId } from "@/lib/db/ids";
+import { isPrismaUniqueViolation } from "@/lib/repositories/ledger.repo";
 import { createNotification } from "@/lib/notifications/createNotification";
 import {
   notifyAdminsOfRideIncident,
@@ -15,38 +14,43 @@ import {
 
 export async function notifyRideIncidentCreated(incidentId: string) {
   try {
-    if (!Types.ObjectId.isValid(incidentId)) return;
-    const incident = await RideIncident.findById(incidentId)
-      .select("rideId type rideStatusAtReport affectedTripIds")
-      .lean();
+    if (!isValidEntityId(incidentId)) return;
+    const incident = await prisma.rideIncident.findUnique({
+      where: { id: incidentId },
+      include: { trips: { select: { tripId: true } } },
+    });
     if (!incident) return;
 
-    const ride = await Ride.findById(incident.rideId)
-      .select("rideNumber")
-      .lean();
+    const ride = await prisma.ride.findUnique({
+      where: { id: incident.rideId },
+      select: { rideNumber: true },
+    });
     if (ride) {
       try {
         await notifyAdminsOfRideIncident({
           incidentId,
-          rideId: String(incident.rideId),
+          rideId: incident.rideId,
           rideNumber: Number(ride.rideNumber ?? 0),
           incidentType: incident.type,
-          rideStatusAtReport: incident.rideStatusAtReport,
+          rideStatusAtReport: incident.rideStatusAtReport as
+            | "confirmed"
+            | "active",
         });
       } catch {
         console.error("[ride-incident] Admin notification failed");
       }
     }
 
-    const trips = await Trip.find({
-      _id: { $in: incident.affectedTripIds },
-    })
-      .select("_id userId")
-      .lean<{ _id: Types.ObjectId; userId: Types.ObjectId }[]>();
+    const affectedTripIds = incident.trips.map((t) => t.tripId);
+    const trips = affectedTripIds.length
+      ? await prisma.trip.findMany({
+          where: { id: { in: affectedTripIds } },
+          select: { id: true, userId: true },
+        })
+      : [];
     const recipients = new Map<string, string>();
     for (const trip of trips) {
-      const userId = String(trip.userId);
-      if (!recipients.has(userId)) recipients.set(userId, String(trip._id));
+      if (!recipients.has(trip.userId)) recipients.set(trip.userId, trip.id);
     }
     await Promise.all(
       [...recipients.entries()].map(async ([userId, tripId]) => {
@@ -59,14 +63,7 @@ export async function notifyRideIncidentCreated(incidentId: string) {
             }),
           });
         } catch (error) {
-          if (
-            typeof error === "object" &&
-            error !== null &&
-            "code" in error &&
-            error.code === 11000
-          ) {
-            return;
-          }
+          if (isPrismaUniqueViolation(error)) return;
           console.error("[ride-incident] Passenger notification failed");
         }
       }),
@@ -83,23 +80,23 @@ export async function notifyRideIncidentOutcome(input: {
   tripIds: string[];
 }) {
   try {
-    const validTripIds = input.tripIds.filter(Types.ObjectId.isValid);
+    const validTripIds = input.tripIds.filter(isValidEntityId);
     const trips = validTripIds.length
-      ? await Trip.find({
-          _id: { $in: validTripIds },
-          status: { $ne: "cancelled" },
+      ? await prisma.trip.findMany({
+          where: {
+            id: { in: validTripIds },
+            status: { not: "cancelled" },
+          },
+          select: { id: true, userId: true },
         })
-          .select("_id userId")
-          .lean<{ _id: Types.ObjectId; userId: Types.ObjectId }[]>()
       : [];
     const recipients = new Map<string, string>();
     for (const trip of trips) {
-      const userId = String(trip.userId);
-      if (!recipients.has(userId)) recipients.set(userId, String(trip._id));
+      if (!recipients.has(trip.userId)) recipients.set(trip.userId, trip.id);
     }
 
     const notifications: Promise<unknown>[] = [];
-    if (input.driverId && Types.ObjectId.isValid(input.driverId)) {
+    if (input.driverId && isValidEntityId(input.driverId)) {
       notifications.push(
         createNotification({
           userId: input.driverId,
@@ -126,15 +123,7 @@ export async function notifyRideIncidentOutcome(input: {
     }
     const results = await Promise.allSettled(notifications);
     for (const result of results) {
-      if (
-        result.status === "rejected" &&
-        !(
-          typeof result.reason === "object" &&
-          result.reason !== null &&
-          "code" in result.reason &&
-          result.reason.code === 11000
-        )
-      ) {
+      if (result.status === "rejected" && !isPrismaUniqueViolation(result.reason)) {
         console.error("[ride-incident] Outcome notification failed");
       }
     }

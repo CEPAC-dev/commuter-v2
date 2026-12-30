@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import bcrypt from "bcryptjs";
-import { connectDB } from "@/lib/db/mongoose";
-import { User } from "@/models/User";
+import { prisma } from "@/lib/db/prisma";
+import { isValidEntityId } from "@/lib/db/ids";
 import { getSession } from "@/lib/auth/session";
 import { validateMutationRequest } from "@/lib/security/request";
 import {
@@ -21,7 +21,7 @@ export async function POST(req: NextRequest) {
   if (invalidRequest) return invalidRequest;
 
   const session = await getSession();
-  if (!session)
+  if (!session || !isValidEntityId(session.userId))
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
 
   try {
@@ -52,15 +52,25 @@ export async function POST(req: NextRequest) {
         { status: 400 },
       );
 
-    await connectDB();
-    const user = await User.findById(session.userId).select(
-      "+passwordHash +securityAnswerHash phone role securityQuestionId resetPassword",
-    );
+    const user = await prisma.user.findUnique({
+      where: { id: session.userId },
+      select: {
+        id: true,
+        phone: true,
+        role: true,
+        securityQuestionId: true,
+        securityAnswerHash: true,
+        resetPassword: true,
+      },
+    });
     if (!user)
       return NextResponse.json({ error: "User not found." }, { status: 404 });
 
     if (forceReset === true && user.resetPassword === true) {
       const method = await getActiveVerificationMethod();
+      let nextQuestionId: string | undefined;
+      let nextAnswerHash: string | undefined;
+
       if (method === "security_question") {
         if (!isValidSecurityQuestionId(securityQuestionId)) {
           return NextResponse.json(
@@ -74,20 +84,15 @@ export async function POST(req: NextRequest) {
             { status: 400 },
           );
         }
-        user.securityQuestionId = securityQuestionId;
-        user.securityAnswerHash = await bcrypt.hash(securityAnswer.trim(), 12);
+        nextQuestionId = securityQuestionId;
+        nextAnswerHash = await bcrypt.hash(securityAnswer.trim(), 12);
       } else {
         const validOtp = await consumeSmsOtp(
           {
             purpose: "password_change",
             userId: session.userId,
             phone: user.phone,
-            role:
-              user.role === "driver"
-                ? "driver"
-                : user.role === "admin"
-                  ? "admin"
-                  : "passenger",
+            role: user.role,
           },
           otp,
         );
@@ -98,9 +103,21 @@ export async function POST(req: NextRequest) {
           );
         }
       }
-      user.passwordHash = await bcrypt.hash(newPassword, 12);
-      user.resetPassword = false;
-      await user.save();
+
+      const passwordHash = await bcrypt.hash(newPassword, 12);
+      await prisma.user.update({
+        where: { id: user.id },
+        data: {
+          passwordHash,
+          resetPassword: false,
+          ...(nextQuestionId !== undefined
+            ? { securityQuestionId: nextQuestionId }
+            : {}),
+          ...(nextAnswerHash !== undefined
+            ? { securityAnswerHash: nextAnswerHash }
+            : {}),
+        },
+      });
       return NextResponse.json({ ok: true });
     }
 
@@ -148,8 +165,11 @@ export async function POST(req: NextRequest) {
         );
     }
 
-    user.passwordHash = await bcrypt.hash(newPassword, 12);
-    await user.save();
+    const passwordHash = await bcrypt.hash(newPassword, 12);
+    await prisma.user.update({
+      where: { id: user.id },
+      data: { passwordHash },
+    });
 
     return NextResponse.json({ ok: true });
   } catch {

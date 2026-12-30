@@ -1,11 +1,11 @@
 import { NextRequest, NextResponse } from "next/server";
-import { connectDB } from "@/lib/db/mongoose";
+import { prisma } from "@/lib/db/prisma";
+import { isValidEntityId } from "@/lib/db/ids";
 import { getSession } from "@/lib/auth/session";
 import {
   getDriverRideCancellationDecision,
   getRideCancellationAccess,
 } from "@/lib/rideCancellationAccess";
-import { Ride } from "@/models/Ride";
 import {
   getRideById,
   updateRideStatus,
@@ -14,7 +14,10 @@ import {
 } from "@/lib/services/rideService";
 
 // GET /api/rides/:id
-export async function GET(_req: NextRequest, { params }: { params: Promise<{ id: string }> }) {
+export async function GET(
+  _req: NextRequest,
+  { params }: { params: Promise<{ id: string }> },
+) {
   try {
     const session = await getSession();
     if (!session) {
@@ -22,8 +25,12 @@ export async function GET(_req: NextRequest, { params }: { params: Promise<{ id:
     }
 
     const { id } = await params;
-    await connectDB();
-    const rideOwner = await Ride.findById(id).select("driverId").lean();
+    const rideOwner = isValidEntityId(id)
+      ? await prisma.ride.findUnique({
+          where: { id },
+          select: { driverId: true },
+        })
+      : null;
     if (!rideOwner) {
       return NextResponse.json({ error: "Ride not found" }, { status: 404 });
     }
@@ -37,16 +44,19 @@ export async function GET(_req: NextRequest, { params }: { params: Promise<{ id:
       return NextResponse.json({ error: "Ride not found" }, { status: 404 });
     }
     return NextResponse.json({ data: ride });
-  } catch (err: any) {
+  } catch (err: unknown) {
     return NextResponse.json(
-      { error: err.message || "Failed to fetch ride" },
+      { error: err instanceof Error ? err.message : "Failed to fetch ride" },
       { status: 500 },
     );
   }
 }
 
 // PATCH /api/rides/:id — update ride status (confirmed/active/completed)
-export async function PATCH(req: NextRequest, { params }: { params: Promise<{ id: string }> }) {
+export async function PATCH(
+  req: NextRequest,
+  { params }: { params: Promise<{ id: string }> },
+) {
   try {
     const session = await getSession();
     if (!session) {
@@ -54,8 +64,12 @@ export async function PATCH(req: NextRequest, { params }: { params: Promise<{ id
     }
 
     const { id } = await params;
-    await connectDB();
-    const rideOwner = await Ride.findById(id).select("driverId").lean();
+    const rideOwner = isValidEntityId(id)
+      ? await prisma.ride.findUnique({
+          where: { id },
+          select: { driverId: true },
+        })
+      : null;
     if (!rideOwner) {
       return NextResponse.json({ error: "Ride not found" }, { status: 404 });
     }
@@ -76,16 +90,19 @@ export async function PATCH(req: NextRequest, { params }: { params: Promise<{ id
       return NextResponse.json({ error: "Ride not found" }, { status: 404 });
     }
     return NextResponse.json({ data: ride });
-  } catch (err: any) {
+  } catch (err: unknown) {
     return NextResponse.json(
-      { error: err.message || "Failed to update ride" },
+      { error: err instanceof Error ? err.message : "Failed to update ride" },
       { status: 400 },
     );
   }
 }
 
 // DELETE /api/rides/:id — cancel (never hard delete)
-export async function DELETE(req: NextRequest, { params }: { params: Promise<{ id: string }> }) {
+export async function DELETE(
+  req: NextRequest,
+  { params }: { params: Promise<{ id: string }> },
+) {
   try {
     const session = await getSession();
     if (!session) {
@@ -94,7 +111,6 @@ export async function DELETE(req: NextRequest, { params }: { params: Promise<{ i
     const access = getRideCancellationAccess(session, null);
 
     const { id } = await params;
-    await connectDB();
     const { reason } = await req.json().catch(() => ({ reason: undefined }));
 
     if (access === "admin") {
@@ -109,9 +125,12 @@ export async function DELETE(req: NextRequest, { params }: { params: Promise<{ i
       return NextResponse.json({ error: "Forbidden" }, { status: 403 });
     }
 
-    const rideOwner = await Ride.findById(id)
-      .select("driverId status")
-      .lean();
+    const rideOwner = isValidEntityId(id)
+      ? await prisma.ride.findUnique({
+          where: { id },
+          select: { driverId: true, status: true },
+        })
+      : null;
     if (!rideOwner) {
       return NextResponse.json({ error: "Ride not found" }, { status: 404 });
     }
@@ -134,8 +153,8 @@ export async function DELETE(req: NextRequest, { params }: { params: Promise<{ i
 
     const ride = await cancelRideByDriver(id, session.userId, reason);
     return NextResponse.json({ data: ride });
-  } catch (err: any) {
-    if (err?.message === "USE_INCIDENT_REPORT") {
+  } catch (err: unknown) {
+    if (err instanceof Error && err.message === "USE_INCIDENT_REPORT") {
       return NextResponse.json(
         {
           errorCode: "USE_INCIDENT_REPORT",
@@ -145,7 +164,7 @@ export async function DELETE(req: NextRequest, { params }: { params: Promise<{ i
       );
     }
     return NextResponse.json(
-      { error: err.message || "Failed to cancel ride" },
+      { error: err instanceof Error ? err.message : "Failed to cancel ride" },
       { status: 400 },
     );
   }

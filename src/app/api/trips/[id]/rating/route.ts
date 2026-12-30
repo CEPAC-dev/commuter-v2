@@ -1,19 +1,18 @@
 import { NextResponse } from "next/server";
-import { Types } from "mongoose";
 import { getSession } from "@/lib/auth/session";
-import { connectDB } from "@/lib/db/mongoose";
-import { Trip } from "@/models/Trip";
-import { Rating } from "@/models/Rating";
+import { prisma } from "@/lib/db/prisma";
+import { isValidEntityId, newEntityId } from "@/lib/db/ids";
 
 interface RouteContext {
   params: Promise<{ id: string }>;
 }
 
 async function assertOwnedCompletedTrip(tripId: string, userId: string) {
-  if (!Types.ObjectId.isValid(tripId)) return null;
-  return Trip.findOne({ _id: tripId, userId, status: "completed" })
-    .select("_id")
-    .lean();
+  if (!isValidEntityId(tripId)) return null;
+  return prisma.trip.findFirst({
+    where: { id: tripId, userId, status: "completed" },
+    select: { id: true },
+  });
 }
 
 export async function GET(_req: Request, { params }: RouteContext) {
@@ -23,20 +22,22 @@ export async function GET(_req: Request, { params }: RouteContext) {
   }
 
   const { id } = await params;
-  await connectDB();
 
-  if (!Types.ObjectId.isValid(id)) {
+  if (!isValidEntityId(id)) {
     return NextResponse.json({ error: "Trip not found" }, { status: 404 });
   }
 
-  const rating = await Rating.findOne({
-    tripId: id,
-    userId: session.userId,
-  }).lean<{
-    driverRating: number;
-    carRating: number;
-    feedback: string;
-  } | null>();
+  const rating = await prisma.rating.findFirst({
+    where: {
+      tripId: id,
+      userId: session.userId,
+    },
+    select: {
+      driverRating: true,
+      carRating: true,
+      feedback: true,
+    },
+  });
 
   return NextResponse.json({ data: rating ?? null });
 }
@@ -71,8 +72,6 @@ export async function POST(req: Request, { params }: RouteContext) {
     );
   }
 
-  await connectDB();
-
   const trip = await assertOwnedCompletedTrip(id, session.userId);
   if (!trip) {
     return NextResponse.json(
@@ -81,11 +80,27 @@ export async function POST(req: Request, { params }: RouteContext) {
     );
   }
 
-  const rating = await Rating.findOneAndUpdate(
-    { tripId: id, userId: session.userId },
-    { driverRating, carRating, feedback },
-    { upsert: true, returnDocument: "after", setDefaultsOnInsert: true },
-  ).lean<{ driverRating: number; carRating: number; feedback: string }>();
+  const rating = await prisma.rating.upsert({
+    where: { tripId: id },
+    create: {
+      id: newEntityId(),
+      tripId: id,
+      userId: session.userId,
+      driverRating,
+      carRating,
+      feedback,
+    },
+    update: {
+      driverRating,
+      carRating,
+      feedback,
+    },
+    select: {
+      driverRating: true,
+      carRating: true,
+      feedback: true,
+    },
+  });
 
   return NextResponse.json({ data: rating }, { status: 201 });
 }

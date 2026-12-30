@@ -1,9 +1,8 @@
 import { NextRequest, NextResponse } from "next/server";
 import { getSession } from "@/lib/auth/session";
-import { connectDB } from "@/lib/db/mongoose";
-import { Trip } from "@/models/Trip";
-import { TripReport } from "@/models/TripReport";
-import { isValidObjectId } from "mongoose";
+import { prisma } from "@/lib/db/prisma";
+import { isValidEntityId, newEntityId } from "@/lib/db/ids";
+import { mapTripReportToDto } from "@/lib/repositories/comms.repo";
 
 export const dynamic = "force-dynamic";
 
@@ -16,7 +15,7 @@ export async function POST(
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
 
   const { id } = await context.params;
-  if (!isValidObjectId(id))
+  if (!isValidEntityId(id))
     return NextResponse.json({ error: "Invalid trip ID" }, { status: 400 });
 
   const body = await req.json();
@@ -54,13 +53,14 @@ export async function POST(
     );
   }
 
-  await connectDB();
-
-  const trip = await Trip.findOne({
-    _id: id,
-    userId: session.userId,
-    status: "completed",
-  }).lean();
+  const trip = await prisma.trip.findFirst({
+    where: {
+      id,
+      userId: session.userId,
+      status: "completed",
+    },
+    select: { id: true, driverId: true },
+  });
 
   if (!trip) {
     return NextResponse.json(
@@ -70,9 +70,12 @@ export async function POST(
   }
 
   // Check if already reported by this user for this trip
-  const existing = await TripReport.findOne({
-    tripId: id,
-    userId: session.userId,
+  const existing = await prisma.tripReport.findFirst({
+    where: {
+      tripId: id,
+      userId: session.userId,
+    },
+    select: { id: true },
   });
 
   if (existing) {
@@ -82,18 +85,22 @@ export async function POST(
     );
   }
 
-  const report = await TripReport.create({
-    tripId: id,
-    userId: session.userId,
-    driverId: trip.driverId || null,
-    category,
-    description: description.trim(),
-    status: "open",
+  const report = await prisma.tripReport.create({
+    data: {
+      id: newEntityId(),
+      tripId: id,
+      userId: session.userId,
+      driverId: trip.driverId || null,
+      category,
+      description: description.trim(),
+      status: "open",
+    },
+    select: { id: true },
   });
 
   return NextResponse.json({
     success: true,
-    reportId: report._id,
+    reportId: report.id,
   });
 }
 
@@ -106,15 +113,18 @@ export async function GET(
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
 
   const { id } = await context.params;
-  if (!isValidObjectId(id))
+  if (!isValidEntityId(id))
     return NextResponse.json({ error: "Invalid trip ID" }, { status: 400 });
 
-  await connectDB();
+  const report = await prisma.tripReport.findFirst({
+    where: {
+      tripId: id,
+      userId: session.userId,
+    },
+  });
 
-  const report = await TripReport.findOne({
-    tripId: id,
-    userId: session.userId,
-  }).lean();
-
-  return NextResponse.json({ hasReport: Boolean(report), report });
+  return NextResponse.json({
+    hasReport: Boolean(report),
+    report: report ? mapTripReportToDto(report) : null,
+  });
 }

@@ -1,11 +1,10 @@
 import { NextResponse } from "next/server";
-import { Types } from "mongoose";
 import { getSession } from "@/lib/auth/session";
-import { connectDB } from "@/lib/db/mongoose";
+import { prisma } from "@/lib/db/prisma";
+import { isValidEntityId } from "@/lib/db/ids";
 import { derivePin, PickupPinConfigError } from "@/lib/pickupPin";
 import { ensureRidePassengerNumbers } from "@/lib/services/rideService";
 import { normalizeSharedRidePassengers } from "@/lib/services/sharedRideManifest";
-import { Trip } from "@/models/Trip";
 
 export const dynamic = "force-dynamic";
 
@@ -33,24 +32,24 @@ export async function GET(
     }
 
     const { id } = await params;
-    if (!Types.ObjectId.isValid(id)) {
+    if (!isValidEntityId(id)) {
       return json({ errorCode: "TRIP_NOT_FOUND", error: "Trip not found." }, 404);
     }
 
-    await connectDB();
-    const trip = await Trip.findById(id)
-      .select("userId rideId status pinVersion")
-      .lean<{
-        _id: Types.ObjectId;
-        userId: Types.ObjectId;
-        rideId?: Types.ObjectId | null;
-        status: string;
-        pinVersion?: number;
-      } | null>();
+    const trip = await prisma.trip.findUnique({
+      where: { id },
+      select: {
+        id: true,
+        userId: true,
+        rideId: true,
+        status: true,
+        pinVersion: true,
+      },
+    });
     if (!trip) {
       return json({ errorCode: "TRIP_NOT_FOUND", error: "Trip not found." }, 404);
     }
-    if (String(trip.userId) !== session.userId) {
+    if (trip.userId !== session.userId) {
       return json(
         { errorCode: "NOT_TRIP_OWNER", error: "You do not own this trip." },
         403,
@@ -84,7 +83,7 @@ export async function GET(
     }
 
     const passenger = normalizeSharedRidePassengers(ride).find(
-      (entry) => String(entry.tripId) === String(trip._id),
+      (entry) => String(entry.tripId) === trip.id,
     );
     if (!passenger || typeof passenger.passengerNumber !== "number") {
       return json(
@@ -97,8 +96,8 @@ export async function GET(
     }
 
     const pin = derivePin(
-      String(trip._id),
-      String(trip.rideId),
+      trip.id,
+      trip.rideId,
       trip.pinVersion ?? 0,
     );
     return json({ pin, passengerNumber: passenger.passengerNumber });

@@ -1,6 +1,5 @@
 import "server-only";
-import { Types } from "mongoose";
-import { connectDB } from "@/lib/db/mongoose";
+import { isValidEntityId } from "@/lib/db/ids";
 import type { BookingStatus, PaymentStatus, TripStatus } from "@/types/booking";
 import { resolvePayableBooking } from "@/lib/payments/resolveBooking";
 
@@ -16,9 +15,8 @@ export async function getBookingStatus(
   userId: string,
   bookingId: string,
 ): Promise<BookingStatusDetail | null> {
-  if (!Types.ObjectId.isValid(bookingId)) return null;
+  if (!isValidEntityId(bookingId)) return null;
 
-  await connectDB();
   const booking = await resolvePayableBooking(bookingId, userId);
   if (!booking) return null;
 
@@ -30,6 +28,6 @@ export async function getBookingStatus(
     dates:
       booking.kind === "trip"
         ? [booking.doc.date]
-        : booking.doc.dates ?? [],
+        : (booking.doc.dates ?? []),
   };
 }

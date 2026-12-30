@@ -1,8 +1,8 @@
 import { NextRequest, NextResponse } from "next/server";
 import { getSession } from "@/lib/auth/session";
+import { isValidEntityId } from "@/lib/db/ids";
 import { verifyAndSettleTopup } from "@/lib/payments/kashier";
 import { validateMutationRequest } from "@/lib/security/request";
-import { Types } from "mongoose";
 
 export async function POST(req: NextRequest) {
   const invalidRequest = validateMutationRequest(req);
@@ -18,7 +18,7 @@ export async function POST(req: NextRequest) {
   } catch {
     return NextResponse.json({ error: "Invalid request" }, { status: 400 });
   }
-  if (typeof topupId !== "string" || !Types.ObjectId.isValid(topupId))
+  if (typeof topupId !== "string" || !isValidEntityId(topupId))
     return NextResponse.json({ error: "Invalid topupId" }, { status: 400 });
 
   const status = await verifyAndSettleTopup(topupId, session.userId);

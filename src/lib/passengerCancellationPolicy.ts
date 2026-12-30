@@ -1,9 +1,8 @@
-import { connectDB } from "@/lib/db/mongoose";
+import { prisma } from "@/lib/db/prisma";
 import {
-  AdminSettings,
   DEFAULT_PASSENGER_CANCELLATION_TIERS,
   type PassengerCancellationTierConfig,
-} from "@/models/AdminSettings";
+} from "@/lib/config/cancellationDefaults";
 import { getCairoNowParts } from "@/lib/cancellationPolicy";
 
 export type PassengerCancellationTier = PassengerCancellationTierConfig;
@@ -20,10 +19,6 @@ export interface EvaluationResult {
   message?: string;
 }
 
-/**
- * Calculates calendar day difference between pickup date and now in Cairo local time.
- * E.g., pickupDateStr = "2026-08-31", now in Cairo = "2026-08-29" => 2 days before.
- */
 export function calendarDaysBeforeCairo(
   pickupDateStr: string,
   nowDate: Date = new Date(),
@@ -42,9 +37,6 @@ export function calendarDaysBeforeCairo(
   };
 }
 
-/**
- * Evaluates the passenger cancellation tier for a trip on a given date and price.
- */
 export function evaluatePassengerCancellationTier(
   pickupDateStr: string,
   priceEgp: number,
@@ -93,9 +85,10 @@ export function evaluatePassengerCancellationTier(
       rule = "after_match";
     }
 
-    matchedTier = tiers.find(
-      (t) => t.daysBeforeMin === 1 && t.timeOfDayRule === rule,
-    ) || null;
+    matchedTier =
+      tiers.find(
+        (t) => t.daysBeforeMin === 1 && t.timeOfDayRule === rule,
+      ) || null;
 
     if (!matchedTier) {
       if (rule === "before_match") {
@@ -167,20 +160,20 @@ export function evaluatePassengerCancellationTier(
   };
 }
 
-/**
- * Gets passenger cancellation tiers from AdminSettings or defaults, then evaluates.
- */
 export async function evaluateTripCancellation(
   pickupDateStr: string,
   priceEgp: number,
   nowDate: Date = new Date(),
 ): Promise<EvaluationResult> {
   try {
-    await connectDB();
-    const doc = await AdminSettings.findOne().lean();
+    const doc = await prisma.adminSettings.findFirst({
+      orderBy: { createdAt: "asc" },
+      select: { passengerCancellationTiers: true },
+    });
     const tiers =
-      doc?.passengerCancellationTiers && doc.passengerCancellationTiers.length > 0
-        ? (doc.passengerCancellationTiers as PassengerCancellationTier[])
+      Array.isArray(doc?.passengerCancellationTiers) &&
+      doc.passengerCancellationTiers.length > 0
+        ? (doc.passengerCancellationTiers as unknown as PassengerCancellationTier[])
         : DEFAULT_PASSENGER_CANCELLATION_TIERS;
 
     return evaluatePassengerCancellationTier(

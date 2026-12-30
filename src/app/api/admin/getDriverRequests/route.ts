@@ -1,10 +1,7 @@
 import ExcelJS from "exceljs";
 import JSZip from "jszip";
 import { NextRequest, NextResponse } from "next/server";
-import { connectDB } from "@/lib/db/mongoose";
-import { Availability } from "@/models/Availability";
-import { Driver } from "@/models/Driver";
-import { User } from "@/models/User";
+import { prisma } from "@/lib/db/prisma";
 import { adminAuth } from "@/lib/middleware/adminAuth";
 
 export const dynamic = "force-dynamic";
@@ -19,8 +16,8 @@ interface Row {
   startLat: number;
   startLong: number;
   startNearestStationNo: number | null;
-  endLat: number;
-  endLong: number;
+  endLat: number | null;
+  endLong: number | null;
   endNearestStationNo: number | null;
   startTime: string;
   endTime: string;
@@ -60,6 +57,18 @@ function getTomorrowDate() {
   return `${year}-${month}-${day}`;
 }
 
+function getAvailabilityWeekday(dateText: string): string | null {
+  const parsedDate = new Date(`${dateText}T00:00:00`);
+  if (Number.isNaN(parsedDate.getTime())) return null;
+  return ["sun", "mon", "tue", "wed", "thu", "fri", "sat"][parsedDate.getDay()];
+}
+
+function extractStationId(station: unknown): number | null {
+  if (!station || typeof station !== "object") return null;
+  const raw = (station as { id?: unknown }).id;
+  return typeof raw === "number" && Number.isFinite(raw) ? raw : null;
+}
+
 export async function GET(req: NextRequest) {
   const auth = await adminAuth(
     undefined,
@@ -68,56 +77,60 @@ export async function GET(req: NextRequest) {
   );
   if (!auth.authorized) return auth.response;
 
-  await connectDB();
-
   const tomorrow = getTomorrowDate();
+  const tomorrowWeekday = getAvailabilityWeekday(tomorrow);
 
-  const availabilities = await Availability.find({
-    date: tomorrow,
-    regionCode: auth.region.code,
-    cityCode: auth.region.cityCode,
-  }).lean<
-    {
-      availabilityNumber: number;
-      driverId: unknown;
-      startLocation: { lat: number; lng: number };
-      endLocation: { lat: number; lng: number };
-      startNearestStation?: { id: number };
-      endNearestStation?: { id: number };
-      startTime: string;
-      endTime: string;
-    }[]
-  >();
+  const availabilities = tomorrowWeekday
+    ? await prisma.availability.findMany({
+        where: {
+          dayOfWeek: tomorrowWeekday,
+          regionCode: auth.region.code,
+          cityCode: auth.region.cityCode,
+          active: true,
+        },
+        orderBy: [{ startTime: "asc" }, { id: "asc" }],
+      })
+    : [];
 
   const driverIds = Array.from(
-    new Set(
-      availabilities.map((availability) => String(availability.driverId)),
-    ),
+    new Set(availabilities.map((availability) => availability.driverId)),
   );
-  const users = await User.find({ _id: { $in: driverIds } })
-    .select("userNumber")
-    .lean<{ _id: unknown; userNumber: number }[]>();
+  const [users, drivers] =
+    driverIds.length > 0
+      ? await Promise.all([
+          prisma.user.findMany({
+            where: { id: { in: driverIds } },
+            select: { id: true, userNumber: true },
+          }),
+          prisma.driver.findMany({
+            where: { userId: { in: driverIds } },
+            select: { userId: true, carType: true },
+          }),
+        ])
+      : [[], []];
+
   const userNumberMap = new Map(
-    users.map((user) => [String(user._id), user.userNumber]),
+    users.map((user) => [user.id, user.userNumber]),
   );
-  const drivers = await Driver.find({ userId: { $in: driverIds } })
-    .select("userId carType")
-    .lean<{ userId: unknown; carType?: string }[]>();
   const carTypeMap = new Map(
-    drivers.map((driver) => [String(driver.userId), driver.carType]),
+    drivers.map((driver) => [driver.userId, driver.carType]),
   );
 
-  const rows: Row[] = availabilities.map((availability) => {
-    const carType = carTypeMap.get(String(availability.driverId));
+  const rows: Row[] = availabilities.map((availability, index) => {
+    const carType = carTypeMap.get(availability.driverId);
     return {
-      driverId: userNumberMap.get(String(availability.driverId)) ?? null,
-      availabilityId: availability.availabilityNumber,
-      startLat: availability.startLocation.lat,
-      startLong: availability.startLocation.lng,
-      startNearestStationNo: availability.startNearestStation?.id ?? null,
-      endLat: availability.endLocation.lat,
-      endLong: availability.endLocation.lng,
-      endNearestStationNo: availability.endNearestStation?.id ?? null,
+      driverId: userNumberMap.get(availability.driverId) ?? null,
+      availabilityId: index + 1,
+      startLat: availability.originLat,
+      startLong: availability.originLng,
+      startNearestStationNo: extractStationId(
+        availability.startNearestStation,
+      ),
+      endLat: availability.destinationLat ?? null,
+      endLong: availability.destinationLng ?? null,
+      endNearestStationNo: extractStationId(
+        availability.destinationNearestStation,
+      ),
       startTime: availability.startTime,
       endTime: availability.endTime,
       vehicleType: carType ? (VEHICLE_TYPE_BY_CAR_TYPE[carType] ?? null) : null,

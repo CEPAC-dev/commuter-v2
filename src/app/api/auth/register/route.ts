@@ -1,7 +1,10 @@
 import { NextRequest, NextResponse } from "next/server";
-import { connectDB } from "@/lib/db/mongoose";
-import { User } from "@/models/User";
-import { nextSequence } from "@/models/Counter";
+import bcrypt from "bcryptjs";
+import {
+  createUserAccount,
+  findUserByEmailAndRole,
+  findUserByPhoneAndRole,
+} from "@/lib/repositories/user.repo";
 import { createSession } from "@/lib/auth/session";
 import { applyReferralOnSignup, generateReferralCode } from "@/lib/referral";
 import {
@@ -10,7 +13,6 @@ import {
   PASSWORD_RULES_MESSAGE,
   PHONE_RULES_MESSAGE,
 } from "@/lib/auth/validation";
-import bcrypt from "bcryptjs";
 import {
   isSafePassword,
   normalizeEmail,
@@ -68,12 +70,7 @@ export async function POST(req: NextRequest) {
         { status: 400 },
       );
     }
-    if (!isSafePassword(password))
-      return NextResponse.json(
-        { error: PASSWORD_RULES_MESSAGE },
-        { status: 400 },
-      );
-    if (!isStrongPassword(password))
+    if (!isSafePassword(password) || !isStrongPassword(password))
       return NextResponse.json(
         { error: PASSWORD_RULES_MESSAGE },
         { status: 400 },
@@ -92,8 +89,6 @@ export async function POST(req: NextRequest) {
         { error: "Invalid email address." },
         { status: 400 },
       );
-
-    await connectDB();
 
     const verificationMethod = await getActiveVerificationMethod();
     let securityAnswerHash: string | null = null;
@@ -115,11 +110,7 @@ export async function POST(req: NextRequest) {
       securityAnswerHash = await hashSecurityAnswer(securityAnswer);
     }
 
-    const existing = await User.findOne({
-      phone: normalizedPhone,
-      role: "passenger",
-      gender,
-    }).lean();
+    const existing = await findUserByPhoneAndRole(normalizedPhone, "passenger");
     if (existing)
       return NextResponse.json(
         { error: "An account with this phone number already exists." },
@@ -127,10 +118,10 @@ export async function POST(req: NextRequest) {
       );
 
     if (normalizedEmail) {
-      const existingEmail = await User.findOne({
-        email: normalizedEmail,
-        role: "passenger",
-      }).lean();
+      const existingEmail = await findUserByEmailAndRole(
+        normalizedEmail,
+        "passenger",
+      );
       if (existingEmail)
         return NextResponse.json(
           { error: "An account with this email already exists." },
@@ -139,26 +130,24 @@ export async function POST(req: NextRequest) {
     }
 
     const passwordHash = await bcrypt.hash(password, 12);
-    const userNumber = await nextSequence("userNumber");
     const referralCode = await generateReferralCode();
-    const user = await User.create({
-      userNumber,
+    const user = await createUserAccount({
       name: safeName,
       phone: normalizedPhone,
       passwordHash,
-      email: normalizedEmail,
+      email: normalizedEmail ?? null,
       role: "passenger",
-      region: regionCode,
+      region: regionCode as RegionCode,
       defaultRegionCode: regionCode as RegionCode,
       defaultCityCode: String(cityCode).trim().toLowerCase(),
       allowedRegionCodes: [regionCode as RegionCode],
       referralCode,
       gender,
-      ...(normalizedQuestionId && { securityQuestionId: normalizedQuestionId }),
-      ...(securityAnswerHash && { securityAnswerHash }),
+      securityQuestionId: normalizedQuestionId,
+      securityAnswerHash,
     });
 
-    await createWelcomeNotification(String(user._id));
+    await createWelcomeNotification(user.id);
 
     let referralWarning: string | undefined;
     const safeReferralCode = normalizePlainText(referralCodeUsed, {
@@ -169,7 +158,7 @@ export async function POST(req: NextRequest) {
       try {
         const referralResult = await applyReferralOnSignup(
           safeReferralCode.toUpperCase(),
-          user._id,
+          user.id,
         );
         if (!referralResult.success) referralWarning = referralResult.message;
       } catch (referralError) {
@@ -180,7 +169,7 @@ export async function POST(req: NextRequest) {
     }
 
     await createSession({
-      userId: String(user._id),
+      userId: user.id,
       email: user.email ?? "",
       role: "passenger",
     });

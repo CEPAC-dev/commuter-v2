@@ -1,12 +1,13 @@
 import { NextRequest, NextResponse } from "next/server";
-import { Types } from "mongoose";
+import type { DiscountType, Prisma } from "@prisma/client";
 import { adminAuth } from "@/lib/middleware/adminAuth";
-import { connectDB } from "@/lib/db/mongoose";
+import { prisma } from "@/lib/db/prisma";
+import { isValidEntityId } from "@/lib/db/ids";
+import { mapPromoCodeToDto } from "@/lib/repositories/growth.repo";
 import {
   computePromoExpiryFromDuration,
   hasPromoLimitingFactor,
 } from "@/lib/promoCodeShared";
-import { PromoCode } from "@/models/PromoCode";
 
 export async function PATCH(
   req: NextRequest,
@@ -16,7 +17,7 @@ export async function PATCH(
   if (!auth.authorized) return auth.response;
 
   const { id } = await params;
-  if (!Types.ObjectId.isValid(id)) {
+  if (!isValidEntityId(id)) {
     return NextResponse.json(
       { error: "Invalid promo code id." },
       { status: 400 },
@@ -39,16 +40,15 @@ export async function PATCH(
     return NextResponse.json({ error: "Invalid JSON" }, { status: 400 });
   }
 
-  await connectDB();
-
-  const existing = await PromoCode.findById(id)
-    .select("maxUses expiresAt discountType discountValue")
-    .lean<{
-      maxUses: number | null;
-      expiresAt: Date | null;
-      discountType: "percentage" | "fixed";
-      discountValue: number;
-    } | null>();
+  const existing = await prisma.promoCode.findUnique({
+    where: { id },
+    select: {
+      maxUses: true,
+      expiresAt: true,
+      discountType: true,
+      discountValue: true,
+    },
+  });
 
   if (!existing) {
     return NextResponse.json(
@@ -57,13 +57,13 @@ export async function PATCH(
     );
   }
 
-  const update: Record<string, unknown> = {};
+  const update: Prisma.PromoCodeUpdateInput = {};
   if (typeof body.isActive === "boolean") {
     update.isActive = body.isActive;
   }
 
   if (body.discountType !== undefined || body.discountValue !== undefined) {
-    const nextDiscountType: "percentage" | "fixed" =
+    const nextDiscountType: DiscountType =
       body.discountType === "fixed" || body.discountType === "percentage"
         ? body.discountType
         : existing.discountType;
@@ -97,6 +97,7 @@ export async function PATCH(
     update.discountType = nextDiscountType;
     update.discountValue = nextDiscountValue;
   }
+
   if (body.maxUses !== undefined && body.unlimitedUses !== true) {
     const maxUses = Number(body.maxUses);
     if (!Number.isInteger(maxUses) || maxUses < 1) {
@@ -181,50 +182,35 @@ export async function PATCH(
     );
   }
 
-  const promoCode = await PromoCode.findByIdAndUpdate(
-    id,
-    { $set: update },
-    {
-      returnDocument: "after",
-      runValidators: true,
-      select:
-        "code discountType discountValue maxUses usedCount expiresAt isActive createdAt",
-    },
-  ).lean();
+  const promoCode = await prisma.promoCode.update({
+    where: { id },
+    data: update,
+  });
 
-  if (!promoCode) {
-    return NextResponse.json(
-      { error: "Promo code not found." },
-      { status: 404 },
-    );
-  }
-
-  return NextResponse.json({ data: promoCode });
+  return NextResponse.json({ data: mapPromoCodeToDto(promoCode) });
 }
 
 export async function DELETE(
-  req: NextRequest,
+  _req: NextRequest,
   { params }: { params: Promise<{ id: string }> },
 ) {
   const auth = await adminAuth();
   if (!auth.authorized) return auth.response;
 
   const { id } = await params;
-  if (!Types.ObjectId.isValid(id)) {
+  if (!isValidEntityId(id)) {
     return NextResponse.json(
       { error: "Invalid promo code id." },
       { status: 400 },
     );
   }
 
-  await connectDB();
-  const promoCode = await PromoCode.findByIdAndUpdate(
-    id,
-    { $set: { isActive: false } },
-    { returnDocument: "after", select: "_id" },
-  ).lean();
+  const updated = await prisma.promoCode.updateMany({
+    where: { id },
+    data: { isActive: false },
+  });
 
-  if (!promoCode) {
+  if (updated.count === 0) {
     return NextResponse.json(
       { error: "Promo code not found." },
       { status: 404 },

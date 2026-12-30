@@ -1,14 +1,11 @@
 import { NextRequest, NextResponse } from "next/server";
-import { Types } from "mongoose";
 import { adminAuth } from "@/lib/middleware/adminAuth";
-import { connectDB } from "@/lib/db/mongoose";
+import { prisma, withTx } from "@/lib/db/prisma";
+import { isValidEntityId, newEntityId } from "@/lib/db/ids";
 import { validateMutationRequest } from "@/lib/security/request";
 import { enforceRateLimit } from "@/lib/security/rateLimit";
 import { isSupportCategory } from "@/lib/support/decisionTree";
 import { getUnreadMessageCounts } from "@/lib/support/unread";
-import { SupportConversation } from "@/models/SupportConversation";
-import { SupportMessage } from "@/models/SupportMessage";
-import { User } from "@/models/User";
 
 const STATUSES = new Set(["all", "open", "waiting", "resolved"]);
 
@@ -25,20 +22,27 @@ export async function GET(request: Request) {
     );
   }
 
-  await connectDB();
-  const filter =
-    requestedStatus === "all" ? {} : { status: requestedStatus };
-  const conversations = await SupportConversation.find(filter)
-    .select(
-      "_id contactName contactEmail category status lastMessage lastMessageAt createdAt customerLastReadAt adminLastReadAt",
-    )
-    .sort({ lastMessageAt: -1 })
-    .lean();
+  const conversations = await prisma.supportConversation.findMany({
+    where: requestedStatus === "all" ? {} : { status: requestedStatus },
+    select: {
+      id: true,
+      contactName: true,
+      contactEmail: true,
+      category: true,
+      status: true,
+      lastMessage: true,
+      lastMessageAt: true,
+      createdAt: true,
+      customerLastReadAt: true,
+      adminLastReadAt: true,
+    },
+    orderBy: { lastMessageAt: "desc" },
+  });
   const unreadCounts = await getUnreadMessageCounts(conversations, "admin");
 
   return NextResponse.json({
     data: conversations.map((conversation) => ({
-      id: String(conversation._id),
+      id: conversation.id,
       contactName: conversation.contactName,
       contactEmail: conversation.contactEmail,
       category: conversation.category,
@@ -46,7 +50,7 @@ export async function GET(request: Request) {
       lastMessage: conversation.lastMessage,
       lastMessageAt: conversation.lastMessageAt,
       createdAt: conversation.createdAt,
-      unreadCount: unreadCounts.get(String(conversation._id)) ?? 0,
+      unreadCount: unreadCounts.get(conversation.id) ?? 0,
     })),
     unreadCount: [...unreadCounts.values()].reduce(
       (total, count) => total + count,
@@ -80,7 +84,7 @@ export async function POST(request: NextRequest) {
   const message = typeof body.message === "string" ? body.message.trim() : "";
   if (
     typeof body.userId !== "string" ||
-    !Types.ObjectId.isValid(body.userId) ||
+    !isValidEntityId(body.userId) ||
     !isSupportCategory(body.category) ||
     !message ||
     message.length > 2000
@@ -91,41 +95,45 @@ export async function POST(request: NextRequest) {
     );
   }
 
-  await connectDB();
-  const user = await User.findOne({
-    _id: body.userId,
-    role: { $in: ["passenger", "driver"] },
-  })
-    .select("_id name email")
-    .lean<{ _id: Types.ObjectId; name: string; email?: string } | null>();
+  const user = await prisma.user.findFirst({
+    where: {
+      id: body.userId,
+      role: { in: ["passenger", "driver"] },
+    },
+    select: { id: true, name: true, email: true },
+  });
   if (!user)
     return NextResponse.json({ error: "User not found." }, { status: 404 });
 
-  const conversation = await SupportConversation.create({
-    userId: user._id,
-    contactName: user.name,
-    contactEmail: user.email ?? "",
-    category: body.category,
-    status: "waiting",
-    lastMessage: message.slice(0, 240),
-    lastMessageAt: new Date(),
-  });
-  try {
-    await SupportMessage.create({
-      conversationId: conversation._id,
-      senderId: auth.userId,
-      senderRole: "admin",
-      text: message,
+  const conversation = await withTx(async (tx) => {
+    const conv = await tx.supportConversation.create({
+      data: {
+        id: newEntityId(),
+        userId: user.id,
+        contactName: user.name,
+        contactEmail: user.email ?? "",
+        category: body.category as string,
+        status: "waiting",
+        lastMessage: message.slice(0, 240),
+        lastMessageAt: new Date(),
+      },
     });
-  } catch (error) {
-    await SupportConversation.deleteOne({ _id: conversation._id });
-    throw error;
-  }
+    await tx.supportMessage.create({
+      data: {
+        id: newEntityId(),
+        conversationId: conv.id,
+        senderId: auth.userId,
+        senderRole: "admin",
+        text: message,
+      },
+    });
+    return conv;
+  });
 
   return NextResponse.json(
     {
       data: {
-        id: String(conversation._id),
+        id: conversation.id,
         contactName: conversation.contactName,
         category: conversation.category,
         status: conversation.status,

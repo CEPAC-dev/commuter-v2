@@ -6,7 +6,6 @@ import Pagination from "@/components/shared/Pagination";
 import TripHistoryFilters from "@/components/trips/TripHistoryFilters";
 import TripHistoryControls from "@/components/trips/TripHistoryControls";
 import { getSession } from "@/lib/auth/session";
-import { connectDB } from "@/lib/db/mongoose";
 import { formatDate, formatEgp, formatTime, translate, localeDirection } from "@/lib/i18n";
 import { getServerLocale } from "@/lib/i18n/server";
 import { groupTripsByRequest } from "@/lib/groupRequestTrips";
@@ -41,7 +40,6 @@ export default async function TripHistoryPage({
   if (!session) redirect("/login?redirect=/my-trips/history");
   if (session.role === "admin") redirect("/admin/dashboard");
   if (session.role === "driver") redirect("/my-trips");
-  await connectDB();
 
   const locale = await getServerLocale();
   const params = await searchParams;

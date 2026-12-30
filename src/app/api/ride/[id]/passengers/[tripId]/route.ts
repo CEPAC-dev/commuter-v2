@@ -1,8 +1,8 @@
 import { NextRequest, NextResponse } from "next/server";
+import { prisma } from "@/lib/db/prisma";
+import { isValidEntityId } from "@/lib/db/ids";
 import { getSession } from "@/lib/auth/session";
-import { connectDB } from "@/lib/db/mongoose";
 import { getRideCancellationAccess } from "@/lib/rideCancellationAccess";
-import { Ride } from "@/models/Ride";
 import {
   updatePassengerStatusInRide,
   removePassengerFromRide,
@@ -20,8 +20,12 @@ export async function PATCH(
     }
 
     const { id, tripId } = await params;
-    await connectDB();
-    const rideOwner = await Ride.findById(id).select("driverId").lean();
+    const rideOwner = isValidEntityId(id)
+      ? await prisma.ride.findUnique({
+          where: { id },
+          select: { driverId: true },
+        })
+      : null;
     if (!rideOwner) {
       return NextResponse.json({ error: "Ride not found" }, { status: 404 });
     }
@@ -37,11 +41,7 @@ export async function PATCH(
         { status: 400 },
       );
     }
-    const ride = await updatePassengerStatusInRide(
-      id,
-      tripId,
-      status,
-    );
+    const ride = await updatePassengerStatusInRide(id, tripId, status);
     if (!ride) {
       return NextResponse.json(
         { error: "Ride or passenger not found" },
@@ -49,9 +49,14 @@ export async function PATCH(
       );
     }
     return NextResponse.json({ data: ride });
-  } catch (err: any) {
+  } catch (err: unknown) {
     return NextResponse.json(
-      { error: err.message || "Failed to update passenger status" },
+      {
+        error:
+          err instanceof Error
+            ? err.message
+            : "Failed to update passenger status",
+      },
       { status: 400 },
     );
   }
@@ -69,8 +74,12 @@ export async function DELETE(
     }
 
     const { id, tripId } = await params;
-    await connectDB();
-    const rideOwner = await Ride.findById(id).select("driverId").lean();
+    const rideOwner = isValidEntityId(id)
+      ? await prisma.ride.findUnique({
+          where: { id },
+          select: { driverId: true },
+        })
+      : null;
     if (!rideOwner) {
       return NextResponse.json({ error: "Ride not found" }, { status: 404 });
     }
@@ -80,15 +89,14 @@ export async function DELETE(
     }
 
     const { reason } = await req.json().catch(() => ({ reason: undefined }));
-    const ride = await removePassengerFromRide(
-      id,
-      tripId,
-      reason,
-    );
+    const ride = await removePassengerFromRide(id, tripId, reason);
     return NextResponse.json({ data: ride });
-  } catch (err: any) {
+  } catch (err: unknown) {
     return NextResponse.json(
-      { error: err.message || "Failed to remove passenger" },
+      {
+        error:
+          err instanceof Error ? err.message : "Failed to remove passenger",
+      },
       { status: 400 },
     );
   }

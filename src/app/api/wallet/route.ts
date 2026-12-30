@@ -1,7 +1,8 @@
 import { NextResponse } from "next/server";
 import { getSession } from "@/lib/auth/session";
+import { prisma } from "@/lib/db/prisma";
+import { fromMinor, fromOptionalMinor } from "@/lib/db/money";
 import { getOrCreateWallet } from "@/lib/wallet/wallet";
-import { WalletTransaction } from "@/models/WalletTransaction";
 import { reconcileDriverEarnings } from "@/lib/services/tripEarnings";
 import {
   computeWithdrawableBalance,
@@ -17,27 +18,26 @@ export async function GET() {
     await reconcileDriverEarnings(session.userId);
   }
 
-  const wallet = await getOrCreateWallet(session.userId);
+  const [wallet, txs, settings] = await Promise.all([
+    getOrCreateWallet(session.userId),
+    prisma.walletTransaction.findMany({
+      where: { userId: session.userId },
+      orderBy: { createdAt: "desc" },
+      take: 50,
+    }),
+    getAdminSettings(),
+  ]);
 
-  const txs = await WalletTransaction.find({ userId: session.userId })
-    .sort({ createdAt: -1 })
-    .limit(50)
-    .lean();
-
-  const transactions = (txs as Record<string, unknown>[]).map((t) => ({
-    id: String(t._id),
-    type: t.type as string,
-    amountEgp: t.amountEgp as number,
-    status: t.status as string,
-    description: t.description as string,
-    balanceAfterEgp: (t.balanceAfterEgp as number) ?? null,
-    createdAt:
-      t.createdAt instanceof Date
-        ? t.createdAt.toISOString()
-        : String(t.createdAt),
+  const transactions = txs.map((t) => ({
+    id: t.id,
+    type: t.type,
+    amountEgp: fromMinor(t.amountMinor),
+    status: t.status,
+    description: t.description,
+    balanceAfterEgp: fromOptionalMinor(t.balanceAfterMinor) ?? null,
+    createdAt: t.createdAt.toISOString(),
   }));
 
-  const settings = await getAdminSettings();
   const reserveAmount =
     session.role === "driver"
       ? (wallet.reserveAmount ?? settings.walletReserveAmount ?? 200)
@@ -47,9 +47,7 @@ export async function GET() {
       ? (wallet.withdrawalLimit ?? settings.defaultWithdrawalLimit ?? null)
       : null;
   const pendingWithdrawalAmount =
-    session.role === "driver"
-      ? (wallet.pendingWithdrawalAmount ?? 0)
-      : 0;
+    session.role === "driver" ? (wallet.pendingWithdrawalAmount ?? 0) : 0;
 
   const withdrawableEgp =
     session.role === "driver"

@@ -1,12 +1,10 @@
 import { NextResponse } from "next/server";
-import { Types } from "mongoose";
 import { getSession } from "@/lib/auth/session";
-import { connectDB } from "@/lib/db/mongoose";
+import { prisma } from "@/lib/db/prisma";
+import { isValidEntityId } from "@/lib/db/ids";
 import { createTripLocationTokenRequest } from "@/lib/liveLocation/ably";
 import { canShare } from "@/lib/liveShare/eligibility";
 import { logLiveShareFailure } from "@/lib/liveShare/errors";
-import { Ride } from "@/models/Ride";
-import { Trip } from "@/models/Trip";
 
 export async function GET(
   _request: Request,
@@ -21,24 +19,34 @@ export async function GET(
   }
 
   const { id } = await params;
-  if (!Types.ObjectId.isValid(id)) {
+  if (!isValidEntityId(id)) {
     return NextResponse.json({ error: "Trip not found." }, { status: 404 });
   }
 
   try {
-    await connectDB();
     const ownerFilter =
       session.role === "driver"
         ? { driverId: session.userId }
         : { userId: session.userId };
-    const trip = await Trip.findOne({ _id: id, ...ownerFilter })
-      .select("_id userId driverId status rideId")
-      .lean();
+    const trip = await prisma.trip.findFirst({
+      where: { id, ...ownerFilter },
+      select: {
+        id: true,
+        userId: true,
+        driverId: true,
+        status: true,
+        rideId: true,
+        updatedAt: true,
+      },
+    });
     if (!trip) {
       return NextResponse.json({ error: "Trip not found." }, { status: 404 });
     }
     const ride = trip.rideId
-      ? await Ride.findById(trip.rideId).select("status driverId").lean()
+      ? await prisma.ride.findUnique({
+          where: { id: trip.rideId },
+          select: { status: true, driverId: true, updatedAt: true },
+        })
       : null;
     const authorized =
       session.role === "driver"
@@ -49,7 +57,7 @@ export async function GET(
     }
 
     const tokenRequest = await createTripLocationTokenRequest(
-      String(trip._id),
+      trip.id,
       `${session.role}:${session.userId}`,
     );
     return NextResponse.json(tokenRequest, {

@@ -1,9 +1,7 @@
 import { redirect } from "next/navigation";
-import { Types } from "mongoose";
 import { getSession } from "@/lib/auth/session";
-import { connectDB } from "@/lib/db/mongoose";
-import { Request } from "@/models/Request";
-import { Trip } from "@/models/Trip";
+import { isValidEntityId } from "@/lib/db/ids";
+import { prisma } from "@/lib/db/prisma";
 
 export const dynamic = "force-dynamic";
 
@@ -17,25 +15,26 @@ export default async function MyRequestRedirectPage({
   if (session.role === "admin") redirect("/admin/dashboard");
 
   const { id } = await params;
-  if (!Types.ObjectId.isValid(id)) redirect("/my-trips");
+  if (!isValidEntityId(id)) redirect("/my-trips");
 
-  await connectDB();
-  const request = await Request.findOne({
-    _id: id,
-    userId: new Types.ObjectId(session.userId),
-  })
-    .select("_id")
-    .lean<{ _id: Types.ObjectId } | null>();
+  const request = await prisma.request.findFirst({
+    where: {
+      id,
+      userId: session.userId,
+    },
+    select: { id: true },
+  });
   if (!request) redirect("/my-trips");
 
-  const trip = await Trip.findOne({
-    requestId: request._id,
-    userId: new Types.ObjectId(session.userId),
-  })
-    .sort({ date: 1, cycleIndex: 1 })
-    .select("_id")
-    .lean<{ _id: Types.ObjectId } | null>();
+  const trip = await prisma.trip.findFirst({
+    where: {
+      requestId: request.id,
+      userId: session.userId,
+    },
+    orderBy: [{ date: "asc" }, { cycleIndex: "asc" }],
+    select: { id: true },
+  });
   if (!trip) redirect("/my-trips");
 
-  redirect(`/my-trips/${trip._id}`);
+  redirect(`/my-trips/${trip.id}`);
 }

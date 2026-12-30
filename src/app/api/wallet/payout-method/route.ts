@@ -1,8 +1,11 @@
 import { NextRequest, NextResponse } from "next/server";
+import type { PayoutMethod } from "@prisma/client";
 import { getSession } from "@/lib/auth/session";
-import { connectDB } from "@/lib/db/mongoose";
-import { Driver } from "@/models/Driver";
-import { normalizePlainText, validateMutationRequest } from "@/lib/security/request";
+import { prisma } from "@/lib/db/prisma";
+import {
+  normalizePlainText,
+  validateMutationRequest,
+} from "@/lib/security/request";
 
 export async function GET() {
   const session = await getSession();
@@ -10,12 +13,16 @@ export async function GET() {
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
   }
 
-  await connectDB();
-  const driver = await Driver.findOne({ userId: session.userId })
-    .select(
-      "payoutMethod payoutMobile payoutBankName payoutAccountNumber payoutAccountHolder",
-    )
-    .lean();
+  const driver = await prisma.driver.findUnique({
+    where: { userId: session.userId },
+    select: {
+      payoutMethod: true,
+      payoutMobile: true,
+      payoutBankName: true,
+      payoutAccountNumber: true,
+      payoutAccountHolder: true,
+    },
+  });
 
   if (!driver) {
     return NextResponse.json({ error: "Driver not found." }, { status: 404 });
@@ -54,7 +61,18 @@ export async function PATCH(req: NextRequest) {
     );
   }
 
-  const update: Record<string, unknown> = { payoutMethod: method };
+  const existing = await prisma.driver.findUnique({
+    where: { userId: session.userId },
+    select: { id: true },
+  });
+  if (!existing) {
+    return NextResponse.json({ error: "Driver not found." }, { status: 404 });
+  }
+
+  let payoutMobile: string | null = null;
+  let payoutBankName: string | null = null;
+  let payoutAccountNumber: string | null = null;
+  let payoutAccountHolder: string | null = null;
 
   if (method === "mobile_wallet") {
     const mobile = String(body.payoutMobile ?? "").replace(/\D/g, "");
@@ -64,12 +82,11 @@ export async function PATCH(req: NextRequest) {
         { status: 400 },
       );
     }
-    update.payoutMobile = mobile;
-    update.payoutBankName = undefined;
-    update.payoutAccountNumber = undefined;
-    update.payoutAccountHolder = undefined;
+    payoutMobile = mobile;
   } else {
-    const bankName = normalizePlainText(body.payoutBankName, { maxLength: 100 });
+    const bankName = normalizePlainText(body.payoutBankName, {
+      maxLength: 100,
+    });
     const accountNumber =
       typeof body.payoutAccountNumber === "string"
         ? body.payoutAccountNumber.normalize("NFKC").trim()
@@ -77,32 +94,38 @@ export async function PATCH(req: NextRequest) {
     const accountHolder = normalizePlainText(body.payoutAccountHolder, {
       maxLength: 100,
     });
-    if (!bankName || !/^[A-Za-z0-9 -]{6,34}$/.test(accountNumber) || !accountHolder) {
+    if (
+      !bankName ||
+      !/^[A-Za-z0-9 -]{6,34}$/.test(accountNumber) ||
+      !accountHolder
+    ) {
       return NextResponse.json(
         { error: "Bank name, account number, and holder name are required." },
         { status: 400 },
       );
     }
-    update.payoutBankName = bankName;
-    update.payoutAccountNumber = accountNumber;
-    update.payoutAccountHolder = accountHolder;
-    update.payoutMobile = undefined;
+    payoutBankName = bankName;
+    payoutAccountNumber = accountNumber;
+    payoutAccountHolder = accountHolder;
   }
 
-  await connectDB();
-  const driver = await Driver.findOneAndUpdate(
-    { userId: session.userId },
-    update,
-    { returnDocument: "after" },
-  )
-    .select(
-      "payoutMethod payoutMobile payoutBankName payoutAccountNumber payoutAccountHolder",
-    )
-    .lean();
-
-  if (!driver) {
-    return NextResponse.json({ error: "Driver not found." }, { status: 404 });
-  }
+  const driver = await prisma.driver.update({
+    where: { userId: session.userId },
+    data: {
+      payoutMethod: method as PayoutMethod,
+      payoutMobile,
+      payoutBankName,
+      payoutAccountNumber,
+      payoutAccountHolder,
+    },
+    select: {
+      payoutMethod: true,
+      payoutMobile: true,
+      payoutBankName: true,
+      payoutAccountNumber: true,
+      payoutAccountHolder: true,
+    },
+  });
 
   return NextResponse.json({
     payoutMethod: driver.payoutMethod,

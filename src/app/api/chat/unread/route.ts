@@ -1,17 +1,9 @@
-import { Types } from "mongoose";
 import { NextResponse } from "next/server";
 import { getSession } from "@/lib/auth/session";
-import { connectDB } from "@/lib/db/mongoose";
-import {
-  buildUnreadMessageMatch,
-  getUnreadParticipants,
-  parseChatTripIds,
-} from "@/lib/chatUnread";
+import { prisma } from "@/lib/db/prisma";
+import { findRideDtos, findTripDtos } from "@/lib/repositories/booking.repo";
+import { getUnreadParticipants, parseChatTripIds } from "@/lib/chatUnread";
 import { enforceRateLimitByIdentity } from "@/lib/security/rateLimit";
-import { ChatReadState } from "@/models/ChatReadState";
-import { Message } from "@/models/Message";
-import { Ride } from "@/models/Ride";
-import { Trip } from "@/models/Trip";
 
 export async function GET(req: Request) {
   const session = await getSession();
@@ -34,7 +26,10 @@ export async function GET(req: Request) {
   );
   if (parsed.tooMany) {
     return NextResponse.json(
-      { errorCode: "TOO_MANY_TRIPS", error: "At most 10 Trip IDs may be requested." },
+      {
+        errorCode: "TOO_MANY_TRIPS",
+        error: "At most 10 Trip IDs may be requested.",
+      },
       { status: 400 },
     );
   }
@@ -46,35 +41,28 @@ export async function GET(req: Request) {
     );
   }
 
-  await connectDB();
-  const trips = await Trip.find({ _id: { $in: ids } })
-    .select("_id userId rideId status")
-    .lean();
-  const rideIds = [
-    ...new Set(
-      trips
-        .map((trip) => trip.rideId)
-        .filter((rideId): rideId is Types.ObjectId => Boolean(rideId))
-        .map(String),
-    ),
-  ];
-  const rides = await Ride.find({ _id: { $in: rideIds } })
-    .select("_id driverId status completedAt passengers.tripId passengers.status")
-    .lean();
-  const ridesById = new Map(rides.map((ride) => [String(ride._id), ride]));
-  const readStates = await ChatReadState.find({
-    tripId: { $in: trips.map((trip) => trip._id) },
-    userId: session.userId,
-  })
-    .select("tripId lastReadAt")
-    .lean();
-  const readAtByTrip = new Map(
-    readStates.map((state) => [String(state.tripId), state.lastReadAt]),
+  const trips = await findTripDtos({ id: { in: ids } });
+  const rideIds = Array.from(
+    new Set(trips.map((t) => t.rideId).filter((id): id is string => Boolean(id))),
   );
+  const rides = rideIds.length ? await findRideDtos({ id: { in: rideIds } }) : [];
+  const ridesById = new Map(rides.map((r) => [r.id, r]));
+
+  const readStates = trips.length
+    ? await prisma.chatReadState.findMany({
+        where: {
+          tripId: { in: trips.map((t) => t.id) },
+          userId: session.userId,
+        },
+        select: { tripId: true, lastReadAt: true },
+      })
+    : [];
+  const readAtByTrip = new Map(readStates.map((s) => [s.tripId, s.lastReadAt]));
+
   const candidates = trips.map((trip) => ({
     trip,
-    ride: trip.rideId ? (ridesById.get(String(trip.rideId)) ?? null) : null,
-    lastReadAt: readAtByTrip.get(String(trip._id)) ?? null,
+    ride: trip.rideId ? (ridesById.get(trip.rideId) ?? null) : null,
+    lastReadAt: readAtByTrip.get(trip.id) ?? null,
   }));
   const participants = getUnreadParticipants({
     session,
@@ -83,21 +71,23 @@ export async function GET(req: Request) {
   const counts: Record<string, number> = Object.fromEntries(
     participants.map(({ tripId }) => [tripId, 0]),
   );
+
   if (participants.length > 0) {
-    const unreadMatch = buildUnreadMessageMatch(participants).map(
-      ({ tripId, ...criteria }) => ({
-        tripId: new Types.ObjectId(tripId),
-        ...criteria,
+    const unreadResults = await Promise.all(
+      participants.map(async (p) => {
+        const count = await prisma.tripMessage.count({
+          where: {
+            tripId: p.tripId,
+            senderRole: p.role === "driver" ? "user" : "driver",
+            ...(p.lastReadAt ? { createdAt: { gt: p.lastReadAt } } : {}),
+          },
+        });
+        return [p.tripId, count] as const;
       }),
     );
-    const aggregation = await Message.aggregate<{
-      _id: Types.ObjectId;
-      count: number;
-    }>([
-      { $match: { $or: unreadMatch } },
-      { $group: { _id: "$tripId", count: { $sum: 1 } } },
-    ]);
-    for (const row of aggregation) counts[String(row._id)] = row.count;
+    for (const [tripId, count] of unreadResults) {
+      counts[tripId] = count;
+    }
   }
 
   return NextResponse.json(counts, {

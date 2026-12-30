@@ -1,13 +1,12 @@
-import { connectDB } from "@/lib/db/mongoose";
-import { Log } from "@/models/Log";
-import { Trip } from "@/models/Trip";
-import type { Types } from "mongoose";
+import { Prisma, type AuditLog } from "@prisma/client";
+import { prisma, type TxClient } from "@/lib/db/prisma";
+import { isValidEntityId, newEntityId } from "@/lib/db/ids";
 
 export interface CreateLogInput {
-  tripId: Types.ObjectId | string;
-  rideId?: Types.ObjectId | string | null;
-  userId: Types.ObjectId | string | null;
-  driverId?: Types.ObjectId | string | null;
+  tripId: string;
+  rideId?: string | null;
+  userId: string | null;
+  driverId?: string | null;
   status: string;
   previousStatus?: string | null;
   action: string;
@@ -18,16 +17,91 @@ export interface CreateLogInput {
   alightingCount?: number | null;
   metadata?: Record<string, unknown>;
   actorType?: "system" | "user" | "driver" | "admin";
-  actorId?: Types.ObjectId | string | null;
+  actorId?: string | null;
+  tx?: TxClient;
+}
+
+export function mapAuditLogToDto(row: AuditLog) {
+  return {
+    _id: row.id,
+    id: row.id,
+    tripId: row.tripId,
+    rideId: row.rideId,
+    userId: row.userId,
+    driverId: row.driverId,
+    status: row.status,
+    previousStatus: row.previousStatus,
+    action: row.action,
+    description: row.description,
+    stationIndex: row.stationIndex,
+    stationName: row.stationName,
+    boardingCount: row.boardingCount,
+    alightingCount: row.alightingCount,
+    actionTimestamp: row.actionTimestamp,
+    metadata: row.metadata,
+    actorType: row.actorType,
+    actorId: row.actorId,
+    createdAt: row.createdAt,
+    updatedAt: row.updatedAt,
+  };
+}
+
+function normalizeFilterOperator(value: unknown): unknown {
+  if (
+    value === null ||
+    typeof value !== "object" ||
+    value instanceof Date ||
+    Array.isArray(value)
+  ) {
+    return value;
+  }
+
+  const record = value as Record<string, unknown>;
+  const mapped: Record<string, unknown> = {};
+  for (const [key, nested] of Object.entries(record)) {
+    if (key === "$in") mapped.in = nested;
+    else if (key === "$nin") mapped.notIn = nested;
+    else if (key === "$ne") mapped.not = nested;
+    else if (key === "$gt") mapped.gt = nested;
+    else if (key === "$gte") mapped.gte = nested;
+    else if (key === "$lt") mapped.lt = nested;
+    else if (key === "$lte") mapped.lte = nested;
+    else mapped[key] = nested;
+  }
+  return mapped;
+}
+
+function toAuditLogWhere(
+  filter: Record<string, unknown>,
+): Prisma.AuditLogWhereInput {
+  const where: Record<string, unknown> = {};
+  for (const [rawKey, rawValue] of Object.entries(filter)) {
+    if (rawValue === undefined) continue;
+    if (rawKey === "$or" && Array.isArray(rawValue)) {
+      where.OR = rawValue.map((item) =>
+        toAuditLogWhere((item ?? {}) as Record<string, unknown>),
+      );
+      continue;
+    }
+    if (rawKey === "$and" && Array.isArray(rawValue)) {
+      where.AND = rawValue.map((item) =>
+        toAuditLogWhere((item ?? {}) as Record<string, unknown>),
+      );
+      continue;
+    }
+    const key = rawKey === "_id" ? "id" : rawKey;
+    where[key] = normalizeFilterOperator(rawValue);
+  }
+  return where as Prisma.AuditLogWhereInput;
 }
 
 /**
  * Create a log entry for a trip
  * This is the main service method used by actions and other handlers
  */
-export async function createLog(input: CreateLogInput) {
+export async function createLog(input: CreateLogInput, tx?: TxClient) {
   try {
-    await connectDB();
+    const db = tx ?? input.tx ?? prisma;
 
     const {
       tripId,
@@ -47,34 +121,45 @@ export async function createLog(input: CreateLogInput) {
       actorId = null,
     } = input;
 
-    // Verify trip exists
-    const trip = await Trip.findById(tripId);
-    if (!trip) {
-      throw new Error(`Trip not found: ${tripId}`);
+    const tripIdStr = String(tripId);
+    if (!isValidEntityId(tripIdStr)) {
+      throw new Error(`Trip not found: ${tripIdStr}`);
     }
 
-    // Create log
-    const log = await Log.create({
-      tripId,
-      rideId,
-      userId: userId ?? trip.userId,
-      driverId,
-      status,
-      previousStatus,
-      action,
-      description,
-      stationIndex,
-      stationName,
-      boardingCount,
-      alightingCount,
-      metadata,
-      actorType,
-      actorId,
+    // Verify trip exists
+    const trip = await db.trip.findUnique({
+      where: { id: tripIdStr },
+      select: { id: true, userId: true },
+    });
+    if (!trip) {
+      throw new Error(`Trip not found: ${tripIdStr}`);
+    }
+
+    // Create audit log
+    const log = await db.auditLog.create({
+      data: {
+        id: newEntityId(),
+        tripId: tripIdStr,
+        rideId: rideId ? String(rideId) : null,
+        userId: userId ? String(userId) : trip.userId,
+        driverId: driverId ? String(driverId) : null,
+        status,
+        previousStatus,
+        action,
+        description,
+        stationIndex,
+        stationName,
+        boardingCount,
+        alightingCount,
+        metadata: (metadata ?? {}) as Prisma.InputJsonValue,
+        actorType,
+        actorId: actorId ? String(actorId) : null,
+      },
     });
 
     return {
       success: true,
-      data: log,
+      data: mapAuditLogToDto(log),
     };
   } catch (error) {
     console.error("[createLog]", error);
@@ -89,24 +174,37 @@ export async function createLog(input: CreateLogInput) {
  * Get all logs for a trip
  */
 export async function getTripLogs(
-  tripId: string | Types.ObjectId,
+  tripId: string,
   limit = 100,
   skip = 0,
+  tx?: TxClient,
 ) {
   try {
-    await connectDB();
+    const db = tx ?? prisma;
+    const tripIdStr = String(tripId);
+    if (!isValidEntityId(tripIdStr)) {
+      return {
+        success: true,
+        data: [],
+        total: 0,
+        limit,
+        skip,
+      };
+    }
 
-    const logs = await Log.find({ tripId })
-      .sort({ createdAt: -1 })
-      .limit(limit)
-      .skip(skip)
-      .lean();
-
-    const total = await Log.countDocuments({ tripId });
+    const [logs, total] = await Promise.all([
+      db.auditLog.findMany({
+        where: { tripId: tripIdStr },
+        orderBy: { createdAt: "desc" },
+        take: limit,
+        skip,
+      }),
+      db.auditLog.count({ where: { tripId: tripIdStr } }),
+    ]);
 
     return {
       success: true,
-      data: logs,
+      data: logs.map(mapAuditLogToDto),
       total,
       limit,
       skip,
@@ -128,21 +226,25 @@ export async function getLogs(
   filter: Record<string, unknown>,
   limit = 50,
   skip = 0,
+  tx?: TxClient,
 ) {
   try {
-    await connectDB();
+    const db = tx ?? prisma;
+    const where = toAuditLogWhere(filter);
 
-    const logs = await Log.find(filter)
-      .sort({ createdAt: -1 })
-      .limit(limit)
-      .skip(skip)
-      .lean();
-
-    const total = await Log.countDocuments(filter);
+    const [logs, total] = await Promise.all([
+      db.auditLog.findMany({
+        where,
+        orderBy: { createdAt: "desc" },
+        take: limit,
+        skip,
+      }),
+      db.auditLog.count({ where }),
+    ]);
 
     return {
       success: true,
-      data: logs,
+      data: logs.map(mapAuditLogToDto),
       total,
       limit,
       skip,
@@ -159,11 +261,18 @@ export async function getLogs(
 /**
  * Get a single log by ID
  */
-export async function getLogById(logId: string | Types.ObjectId) {
+export async function getLogById(logId: string, tx?: TxClient) {
   try {
-    await connectDB();
+    const db = tx ?? prisma;
+    const idStr = String(logId);
+    if (!isValidEntityId(idStr)) {
+      return {
+        success: false,
+        error: "Log not found",
+      };
+    }
 
-    const log = await Log.findById(logId).lean();
+    const log = await db.auditLog.findUnique({ where: { id: idStr } });
 
     if (!log) {
       return {
@@ -174,7 +283,7 @@ export async function getLogById(logId: string | Types.ObjectId) {
 
     return {
       success: true,
-      data: log,
+      data: mapAuditLogToDto(log),
     };
   } catch (error) {
     console.error("[getLogById]", error);
@@ -188,13 +297,20 @@ export async function getLogById(logId: string | Types.ObjectId) {
 /**
  * Delete a log by ID
  */
-export async function deleteLog(logId: string | Types.ObjectId) {
+export async function deleteLog(logId: string, tx?: TxClient) {
   try {
-    await connectDB();
+    const db = tx ?? prisma;
+    const idStr = String(logId);
+    if (!isValidEntityId(idStr)) {
+      return {
+        success: false,
+        error: "Log not found",
+      };
+    }
 
-    const log = await Log.findByIdAndDelete(logId);
+    const deleted = await db.auditLog.deleteMany({ where: { id: idStr } });
 
-    if (!log) {
+    if (deleted.count === 0) {
       return {
         success: false,
         error: "Log not found",
@@ -218,17 +334,26 @@ export async function deleteLog(logId: string | Types.ObjectId) {
  * Get log history for a trip (sorted chronologically)
  * Returns the complete timeline of events for a trip
  */
-export async function getTripLogHistory(tripId: string | Types.ObjectId) {
+export async function getTripLogHistory(tripId: string, tx?: TxClient) {
   try {
-    await connectDB();
+    const db = tx ?? prisma;
+    const tripIdStr = String(tripId);
+    if (!isValidEntityId(tripIdStr)) {
+      return {
+        success: true,
+        data: [],
+        total: 0,
+      };
+    }
 
-    const logs = await Log.find({ tripId })
-      .sort({ createdAt: 1 }) // Chronological order
-      .lean();
+    const logs = await db.auditLog.findMany({
+      where: { tripId: tripIdStr },
+      orderBy: { createdAt: "asc" },
+    });
 
     return {
       success: true,
-      data: logs,
+      data: logs.map(mapAuditLogToDto),
       total: logs.length,
     };
   } catch (error) {
@@ -247,24 +372,37 @@ export async function getTripLogHistory(tripId: string | Types.ObjectId) {
  * Get user activity logs (all trips' logs for a user)
  */
 export async function getUserActivityLogs(
-  userId: string | Types.ObjectId,
+  userId: string,
   limit = 100,
   skip = 0,
+  tx?: TxClient,
 ) {
   try {
-    await connectDB();
+    const db = tx ?? prisma;
+    const userIdStr = String(userId);
+    if (!isValidEntityId(userIdStr)) {
+      return {
+        success: true,
+        data: [],
+        total: 0,
+        limit,
+        skip,
+      };
+    }
 
-    const logs = await Log.find({ userId })
-      .sort({ createdAt: -1 })
-      .limit(limit)
-      .skip(skip)
-      .lean();
-
-    const total = await Log.countDocuments({ userId });
+    const [logs, total] = await Promise.all([
+      db.auditLog.findMany({
+        where: { userId: userIdStr },
+        orderBy: { createdAt: "desc" },
+        take: limit,
+        skip,
+      }),
+      db.auditLog.count({ where: { userId: userIdStr } }),
+    ]);
 
     return {
       success: true,
-      data: logs,
+      data: logs.map(mapAuditLogToDto),
       total,
       limit,
       skip,
@@ -285,24 +423,37 @@ export async function getUserActivityLogs(
  * Get driver activity logs (all trips they've driven)
  */
 export async function getDriverActivityLogs(
-  driverId: string | Types.ObjectId,
+  driverId: string,
   limit = 100,
   skip = 0,
+  tx?: TxClient,
 ) {
   try {
-    await connectDB();
+    const db = tx ?? prisma;
+    const driverIdStr = String(driverId);
+    if (!isValidEntityId(driverIdStr)) {
+      return {
+        success: true,
+        data: [],
+        total: 0,
+        limit,
+        skip,
+      };
+    }
 
-    const logs = await Log.find({ driverId })
-      .sort({ createdAt: -1 })
-      .limit(limit)
-      .skip(skip)
-      .lean();
-
-    const total = await Log.countDocuments({ driverId });
+    const [logs, total] = await Promise.all([
+      db.auditLog.findMany({
+        where: { driverId: driverIdStr },
+        orderBy: { createdAt: "desc" },
+        take: limit,
+        skip,
+      }),
+      db.auditLog.count({ where: { driverId: driverIdStr } }),
+    ]);
 
     return {
       success: true,
-      data: logs,
+      data: logs.map(mapAuditLogToDto),
       total,
       limit,
       skip,

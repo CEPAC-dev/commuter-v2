@@ -1,18 +1,33 @@
-import { Payment } from "@/models/Payment";
-import { Request } from "@/models/Request";
-import { Trip } from "@/models/Trip";
-import { WalletTransaction } from "@/models/WalletTransaction";
-import { Types } from "mongoose";
+import type {
+  PaymentGatewayLegStatus,
+  PaymentOverallStatus,
+  PaymentWalletLegStatus,
+  Prisma,
+} from "@prisma/client";
+import { prisma } from "@/lib/db/prisma";
+import { isValidEntityId, newEntityId } from "@/lib/db/ids";
+import { fromMinor, toMinor } from "@/lib/db/money";
+import {
+  addUniqueString,
+  isPrismaUniqueViolation,
+  mergeJsonRecord,
+} from "@/lib/repositories/ledger.repo";
 import { resolvePayableBooking } from "@/lib/payments/resolveBooking";
 import { fullyRefundedTripUpdate } from "@/lib/payments/tripSettlement";
 
-function isDuplicateKeyError(error: unknown): boolean {
-  return (
-    typeof error === "object" &&
-    error !== null &&
-    "code" in error &&
-    error.code === 11000
-  );
+interface TripAdminRefundJson {
+  paymentId?: string;
+  status?: string;
+  refundAmountEgp?: number;
+  gatewayRefundAmountEgp?: number;
+  compensationAmountEgp?: number;
+  kashierRefundId?: string;
+  failureReason?: string;
+}
+
+function asAdminRefund(val: Prisma.JsonValue | null): TripAdminRefundJson | null {
+  if (!val || typeof val !== "object" || Array.isArray(val)) return null;
+  return val as unknown as TripAdminRefundJson;
 }
 
 export async function reconcileKashierRefund(
@@ -23,7 +38,7 @@ export async function reconcileKashierRefund(
   options: { associateTrip?: boolean } = {},
 ): Promise<{ tripId: string | null; alreadyRecorded: boolean }> {
   if (
-    !Types.ObjectId.isValid(paymentId) ||
+    !isValidEntityId(paymentId) ||
     !Number.isFinite(amountEgp) ||
     amountEgp <= 0 ||
     !refundId
@@ -31,193 +46,196 @@ export async function reconcileKashierRefund(
     throw new Error("Invalid Kashier refund details");
   }
 
-  const payment = await Payment.findById(paymentId);
+  const amountMinor = toMinor(amountEgp);
+  const payment = await prisma.payment.findUnique({ where: { id: paymentId } });
   if (!payment) throw new Error("Payment not found for Kashier refund");
-  // Reconciliation is an admin/system operation, so it intentionally omits
-  // userId. A standalone Trip takes precedence; legacy payments resolve to Request.
-  const payableBooking = await resolvePayableBooking(String(payment.bookingId));
-  if (!payableBooking) throw new Error("Payment booking not found");
-  const tripScope =
-    payableBooking.kind === "trip"
-      ? { _id: payment.bookingId, requestId: null }
-      : { requestId: payment.bookingId };
 
-  let refundLedger = await WalletTransaction.findOne({
-    paymentId: payment._id,
-    type: "payment_refund_partial",
-    $or: [{ kashierRefundId: refundId }, { kashierTransactionIds: refundId }],
+  const payableBooking = await resolvePayableBooking(payment.bookingId);
+  if (!payableBooking) throw new Error("Payment booking not found");
+
+  let refundLedger = await prisma.walletTransaction.findFirst({
+    where: {
+      paymentId: payment.id,
+      type: "payment_refund_partial",
+      OR: [
+        { kashierRefundId: refundId },
+        { kashierTransactionIds: { has: refundId } },
+      ],
+    },
   });
 
-  const relatedTrips = await Trip.find({
-    ...tripScope,
-    "adminRefund.paymentId": payment._id,
-    "adminRefund.status": { $in: ["processing", "failed"] },
-  })
-    .select("_id status priceEgp adminRefund")
-    .lean<
-      {
-        _id: Types.ObjectId;
-        status: string;
-        priceEgp: number;
-        adminRefund?: {
-          status?: string;
-          refundAmountEgp?: number;
-          gatewayRefundAmountEgp?: number;
-          kashierRefundId?: string;
-          failureReason?: string;
-        };
-      }[]
-    >();
+  const candidateTripsRaw = await prisma.trip.findMany({
+    where:
+      payableBooking.kind === "trip"
+        ? { id: payment.bookingId, requestId: null }
+        : { requestId: payment.bookingId },
+    select: {
+      id: true,
+      status: true,
+      priceMinor: true,
+      adminRefund: true,
+    },
+  });
+
+  const relatedTrips = candidateTripsRaw
+    .map((t) => ({
+      id: t.id,
+      status: t.status,
+      priceEgp: fromMinor(t.priceMinor),
+      rawAdminRefund: t.adminRefund,
+      adminRefund: asAdminRefund(t.adminRefund),
+    }))
+    .filter(
+      (t) =>
+        t.adminRefund &&
+        String(t.adminRefund.paymentId ?? "") === payment.id &&
+        ["processing", "failed"].includes(String(t.adminRefund.status ?? "")),
+    );
+
   const matchingTrips =
     options.associateTrip === false
       ? []
       : relatedTrips.filter((trip) => {
-    const adminRefund = trip.adminRefund;
-    if (!adminRefund) return false;
-    const currentRefund = adminRefund.refundAmountEgp ?? 0;
-    const fitsTripBalance = currentRefund + amountEgp <= trip.priceEgp;
-    return (
-      fitsTripBalance &&
-      (adminRefund.kashierRefundId === refundId ||
-        (adminRefund.gatewayRefundAmountEgp != null
-          ? adminRefund.gatewayRefundAmountEgp === amountEgp
-          : adminRefund.status === "failed" &&
-            adminRefund.failureReason?.toLowerCase().includes("kashier") ===
-              true &&
-            Math.max(0, trip.priceEgp - currentRefund) === amountEgp))
-    );
-  });
+          const adminRefund = trip.adminRefund;
+          if (!adminRefund) return false;
+          const currentRefund = adminRefund.refundAmountEgp ?? 0;
+          const fitsTripBalance = currentRefund + amountEgp <= trip.priceEgp;
+          return (
+            fitsTripBalance &&
+            (adminRefund.kashierRefundId === refundId ||
+              (adminRefund.gatewayRefundAmountEgp != null
+                ? adminRefund.gatewayRefundAmountEgp === amountEgp
+                : adminRefund.status === "failed" &&
+                  adminRefund.failureReason?.toLowerCase().includes("kashier") ===
+                    true &&
+                  Math.max(0, trip.priceEgp - currentRefund) === amountEgp))
+          );
+        });
+
   let matchingTrip = matchingTrips.length === 1 ? matchingTrips[0] : null;
   if (refundLedger?.tripId) {
     matchingTrip =
-      relatedTrips.find(
-        (trip) => String(trip._id) === String(refundLedger?.tripId),
-      ) ?? null;
+      relatedTrips.find((trip) => trip.id === refundLedger?.tripId) ?? null;
   }
 
-  if (refundLedger && refundLedger.amountEgp !== amountEgp) {
+  if (refundLedger && refundLedger.amountMinor !== amountMinor) {
     throw new Error("Kashier refund reference amount does not match the ledger");
   }
 
   let alreadyRecorded = Boolean(refundLedger);
   if (!refundLedger) {
-    const confirmedGatewayRefunds = await WalletTransaction.aggregate<{
-      amountEgp: number;
-    }>([
-      {
-        $match: {
-          paymentId: payment._id,
-          type: "payment_refund_partial",
-          status: "completed",
-        },
+    const confirmedGatewayRefunds = await prisma.walletTransaction.aggregate({
+      where: {
+        paymentId: payment.id,
+        type: "payment_refund_partial",
+        status: "completed",
       },
-      { $group: { _id: null, amountEgp: { $sum: "$amountEgp" } } },
-    ]);
-    const alreadyRefundedGateway = confirmedGatewayRefunds[0]?.amountEgp ?? 0;
-    if (amountEgp > payment.gatewayAmountEgp - alreadyRefundedGateway) {
+      _sum: { amountMinor: true },
+    });
+    const alreadyRefundedGatewayMinor =
+      confirmedGatewayRefunds._sum.amountMinor ?? BigInt(0);
+    if (
+      amountMinor >
+      payment.gatewayAmountMinor - alreadyRefundedGatewayMinor
+    ) {
       throw new Error("Kashier refund exceeds the remaining gateway amount");
     }
 
     try {
-      refundLedger = await WalletTransaction.create({
-        userId: payment.userId,
-        type: "payment_refund_partial",
-        amountEgp,
-        status: "completed",
-        description: `Kashier refund for booking ${payment.bookingId}`,
-        paymentId: payment._id,
-        bookingId: payment.bookingId,
-        ...(matchingTrip ? { tripId: matchingTrip._id } : {}),
-        kashierOrderId: orderId ?? payment.kashierOrderId,
-        kashierRefundId: refundId,
-        kashierTransactionIds: [refundId],
+      refundLedger = await prisma.walletTransaction.create({
+        data: {
+          id: newEntityId(),
+          userId: payment.userId,
+          type: "payment_refund_partial",
+          amountMinor,
+          status: "completed",
+          description: `Kashier refund for booking ${payment.bookingId}`,
+          paymentId: payment.id,
+          bookingId: payment.bookingId,
+          tripId: matchingTrip ? matchingTrip.id : null,
+          kashierOrderId: orderId ?? payment.kashierOrderId,
+          kashierRefundId: refundId,
+          kashierTransactionIds: [refundId],
+        },
       });
     } catch (error) {
-      if (!isDuplicateKeyError(error)) throw error;
-      refundLedger = await WalletTransaction.findOne({
-        kashierRefundId: refundId,
-        paymentId: payment._id,
-        type: "payment_refund_partial",
+      if (!isPrismaUniqueViolation(error)) throw error;
+      refundLedger = await prisma.walletTransaction.findFirst({
+        where: {
+          kashierRefundId: refundId,
+          paymentId: payment.id,
+          type: "payment_refund_partial",
+        },
       });
       if (!refundLedger) throw error;
-      if (refundLedger.amountEgp !== amountEgp)
+      if (refundLedger.amountMinor !== amountMinor) {
         throw new Error(
           "Kashier refund reference is already linked to a different amount",
         );
+      }
       alreadyRecorded = true;
     }
   }
 
   if (!refundLedger) throw new Error("Unable to record Kashier refund");
 
-  const refundTotals = await WalletTransaction.aggregate<{
-    walletAmountEgp: number;
-    gatewayAmountEgp: number;
-  }>([
-    {
-      $match: {
-        paymentId: payment._id,
+  const [walletRefundAgg, gatewayRefundAgg] = await Promise.all([
+    prisma.walletTransaction.aggregate({
+      where: {
+        paymentId: payment.id,
         status: "completed",
-        type: { $in: ["refund", "payment_refund_partial"] },
+        type: "refund",
       },
-    },
-    {
-      $group: {
-        _id: null,
-        walletAmountEgp: {
-          $sum: {
-            $cond: [{ $eq: ["$type", "refund"] }, "$amountEgp", 0],
-          },
-        },
-        gatewayAmountEgp: {
-          $sum: {
-            $cond: [
-              { $eq: ["$type", "payment_refund_partial"] },
-              "$amountEgp",
-              0,
-            ],
-          },
-        },
+      _sum: { amountMinor: true },
+    }),
+    prisma.walletTransaction.aggregate({
+      where: {
+        paymentId: payment.id,
+        status: "completed",
+        type: "payment_refund_partial",
       },
-    },
+      _sum: { amountMinor: true },
+    }),
   ]);
-  const walletRefundedEgp = refundTotals[0]?.walletAmountEgp ?? 0;
-  const gatewayRefundedEgp = refundTotals[0]?.gatewayAmountEgp ?? 0;
-  const refundedAmountEgp = Math.min(
-    payment.totalEgp,
-    walletRefundedEgp + gatewayRefundedEgp,
-  );
-  const paymentUpdate: Record<string, unknown> = {
-    refundedAmountEgp,
-    ...(refundedAmountEgp > 0 ? { refundedAt: new Date() } : {}),
+
+  const walletRefundedMinor = walletRefundAgg._sum.amountMinor ?? BigInt(0);
+  const gatewayRefundedMinor = gatewayRefundAgg._sum.amountMinor ?? BigInt(0);
+  const totalRefundedSum = walletRefundedMinor + gatewayRefundedMinor;
+  const refundedMinor =
+    totalRefundedSum < payment.totalMinor
+      ? totalRefundedSum
+      : payment.totalMinor;
+
+  const paymentUpdateData: Prisma.PaymentUpdateInput = {
+    refundedMinor,
+    ...(refundedMinor > BigInt(0) ? { refundedAt: new Date() } : {}),
     ...(payment.overallStatus === "cancelled"
       ? {}
       : {
-          overallStatus:
-            refundedAmountEgp >= payment.totalEgp
-              ? "refunded"
-              : "partially_refunded",
+          overallStatus: (refundedMinor >= payment.totalMinor
+            ? "refunded"
+            : "partially_refunded") as PaymentOverallStatus,
         }),
-    ...(payment.walletAmountEgp > 0 &&
-    walletRefundedEgp >= payment.walletAmountEgp
-      ? { walletStatus: "refunded" }
+    ...(payment.walletAmountMinor > BigInt(0) &&
+    walletRefundedMinor >= payment.walletAmountMinor
+      ? { walletStatus: "refunded" as PaymentWalletLegStatus }
       : {}),
-    ...(payment.gatewayAmountEgp > 0 &&
-    gatewayRefundedEgp >= payment.gatewayAmountEgp
-      ? { gatewayStatus: "refunded" }
+    ...(payment.gatewayAmountMinor > BigInt(0) &&
+    gatewayRefundedMinor >= payment.gatewayAmountMinor
+      ? { gatewayStatus: "refunded" as PaymentGatewayLegStatus }
       : {}),
+    kashierRefundIds: addUniqueString(payment.kashierRefundIds, refundId),
   };
-  await Payment.updateOne(
-    { _id: payment._id },
-    {
-      $set: paymentUpdate,
-      $addToSet: { kashierRefundIds: refundId },
-    },
-  );
 
+  await prisma.payment.update({
+    where: { id: payment.id },
+    data: paymentUpdateData,
+  });
+
+  const refundedAmountEgp = fromMinor(refundedMinor);
   if (
     payment.overallStatus !== "cancelled" &&
-    refundedAmountEgp >= payment.totalEgp
+    refundedMinor >= payment.totalMinor
   ) {
     if (payableBooking.kind === "trip") {
       const fullRefundUpdate = fullyRefundedTripUpdate(
@@ -225,27 +243,23 @@ export async function reconcileKashierRefund(
         payableBooking.amountEgp,
       );
       if (fullRefundUpdate) {
-        await Trip.updateOne(
-          { _id: payment.bookingId, requestId: null },
-          { $set: fullRefundUpdate },
-        );
+        await prisma.trip.updateMany({
+          where: { id: payment.bookingId, requestId: null },
+          data: fullRefundUpdate,
+        });
       }
     } else {
-      await Request.updateOne(
-        { _id: payment.bookingId },
-        { $set: { paymentStatus: "refunded" } },
-      );
+      await prisma.request.updateMany({
+        where: { id: payment.bookingId },
+        data: { paymentStatus: "refunded" },
+      });
     }
   }
 
   if (matchingTrip) {
     const currentRefund = matchingTrip.adminRefund?.refundAmountEgp ?? 0;
     const currentCompensation =
-      (
-        matchingTrip.adminRefund as
-          | { compensationAmountEgp?: number }
-          | undefined
-      )?.compensationAmountEgp ?? 0;
+      matchingTrip.adminRefund?.compensationAmountEgp ?? 0;
     const refundedTripAmountEgp = currentRefund + amountEgp;
     const fullRefundUpdate = fullyRefundedTripUpdate(
       refundedTripAmountEgp,
@@ -253,35 +267,45 @@ export async function reconcileKashierRefund(
     );
     const fullyRefundedTrip = fullRefundUpdate !== null;
     const totalReturnEgp = refundedTripAmountEgp + currentCompensation;
-    await Trip.updateOne(
-      {
-        _id: matchingTrip._id,
-        "adminRefund.status": { $in: ["processing", "failed"] },
-      },
-      {
-        $set: {
-          ...(fullRefundUpdate ?? {}),
-          "adminRefund.status": fullyRefundedTrip ? "completed" : "failed",
-          "adminRefund.refundAmountEgp": refundedTripAmountEgp,
-          "adminRefund.totalReturnEgp": totalReturnEgp,
-          "adminRefund.refundedAt": new Date(),
-          "adminRefund.retryAllowed": !fullyRefundedTrip,
+
+    const latestTrip = await prisma.trip.findUnique({
+      where: { id: matchingTrip.id },
+      select: { adminRefund: true },
+    });
+    const latestAdminRef = asAdminRefund(latestTrip?.adminRefund ?? null);
+    if (
+      latestAdminRef &&
+      ["processing", "failed"].includes(String(latestAdminRef.status ?? ""))
+    ) {
+      const nextAdminRefund = mergeJsonRecord(
+        latestTrip?.adminRefund,
+        {
+          status: fullyRefundedTrip ? "completed" : "failed",
+          refundAmountEgp: refundedTripAmountEgp,
+          totalReturnEgp,
+          refundedAt: new Date().toISOString(),
+          retryAllowed: !fullyRefundedTrip,
           ...(!fullyRefundedTrip
             ? {
-                "adminRefund.failureReason":
+                failureReason:
                   "Kashier confirmed a partial refund; remaining trip balance may be refunded",
               }
             : {}),
         },
-        ...(fullyRefundedTrip
-          ? { $unset: { "adminRefund.failureReason": 1 } }
-          : {}),
-      },
-    );
+        fullyRefundedTrip ? ["failureReason"] : [],
+      );
+      await prisma.trip.update({
+        where: { id: matchingTrip.id },
+        data: {
+          ...(fullRefundUpdate ?? {}),
+          adminRefund: nextAdminRefund,
+        },
+      });
+    }
   }
 
   return {
-    tripId: matchingTrip ? String(matchingTrip._id) : null,
+    tripId: matchingTrip ? matchingTrip.id : null,
     alreadyRecorded,
   };
 }

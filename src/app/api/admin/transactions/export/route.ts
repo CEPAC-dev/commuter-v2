@@ -1,10 +1,9 @@
 import { NextRequest, NextResponse } from "next/server";
-import { connectDB } from "@/lib/db/mongoose";
-import { WalletTransaction } from "@/models/WalletTransaction";
-import { User } from "@/models/User";
+import { prisma } from "@/lib/db/prisma";
+import { fromMinor } from "@/lib/db/money";
 import { adminAuth } from "@/lib/middleware/adminAuth";
 import { PERMISSIONS } from "@/lib/auth/permissions";
-import { parseFilters, buildTxQuery } from "../route";
+import { parseFilters, buildTxWhere } from "../route";
 
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
@@ -38,62 +37,86 @@ export async function GET(req: NextRequest) {
   const auth = await adminAuth(PERMISSIONS.TRANSACTIONS_EXPORT);
   if (!auth.authorized) return auth.response;
 
-  await connectDB();
   const filters = parseFilters(req.nextUrl.searchParams);
-  const query = await buildTxQuery(filters);
-
-  const cursor = WalletTransaction.find(query).sort({ createdAt: -1 }).cursor();
+  const where = await buildTxWhere(filters);
 
   const encoder = new TextEncoder();
   const userCache = new Map<
     string,
-    { name?: string; email?: string; phone?: string }
+    { name?: string | null; email?: string | null; phone?: string | null }
   >();
 
-  async function userFor(id: unknown) {
-    if (!id) return null;
-    const key = String(id);
-    if (userCache.has(key)) return userCache.get(key)!;
-    const u = await User.findById(id)
-      .select("name email phone")
-      .lean<{ name?: string; email?: string; phone?: string } | null>();
-    const entry = u ?? {};
-    userCache.set(key, entry);
-    return entry;
+  async function hydrateUsers(ids: string[]) {
+    const missing = ids.filter((id) => id && !userCache.has(id));
+    if (missing.length === 0) return;
+    const rows = await prisma.user.findMany({
+      where: { id: { in: missing } },
+      select: { id: true, name: true, email: true, phone: true },
+    });
+    for (const u of rows) {
+      userCache.set(u.id, u);
+    }
+    for (const id of missing) {
+      if (!userCache.has(id)) userCache.set(id, {});
+    }
   }
 
   const stream = new ReadableStream({
     async start(controller) {
-      controller.enqueue(encoder.encode(HEADERS.map(csvCell).join(",") + "\n"));
-      for await (const doc of cursor as unknown as AsyncIterable<
-        Record<string, unknown>
-      >) {
-        const u = (await userFor(doc.userId)) ?? {};
-        const row = [
-          String(doc._id),
-          doc.createdAt instanceof Date
-            ? (doc.createdAt as Date).toISOString()
-            : String(doc.createdAt ?? ""),
-          doc.userId ? String(doc.userId) : "",
-          u.name ?? "",
-          u.email ?? "",
-          u.phone ?? "",
-          doc.tripId ? String(doc.tripId) : "",
-          doc.bookingId ? String(doc.bookingId) : "",
-          doc.paymentId ? String(doc.paymentId) : "",
-          doc.type ?? "",
-          doc.amountEgp ?? "",
-          "EGP",
-          doc.status ?? "",
-          doc.kashierOrderId ?? "",
-          Array.isArray(doc.kashierTransactionIds)
-            ? (doc.kashierTransactionIds as string[]).join(";")
-            : "",
-          doc.description ?? "",
-        ];
-        controller.enqueue(encoder.encode(row.map(csvCell).join(",") + "\n"));
+      try {
+        controller.enqueue(
+          encoder.encode(HEADERS.map(csvCell).join(",") + "\n"),
+        );
+        const batchSize = 500;
+        let skip = 0;
+
+        while (true) {
+          const batch = await prisma.walletTransaction.findMany({
+            where,
+            orderBy: [{ createdAt: "desc" }, { id: "desc" }],
+            skip,
+            take: batchSize,
+          });
+          if (batch.length === 0) break;
+
+          await hydrateUsers(
+            Array.from(new Set(batch.map((b) => b.userId).filter(Boolean))),
+          );
+
+          for (const doc of batch) {
+            const u = userCache.get(doc.userId) ?? {};
+            const row = [
+              doc.id,
+              doc.createdAt.toISOString(),
+              doc.userId ?? "",
+              u.name ?? "",
+              u.email ?? "",
+              u.phone ?? "",
+              doc.tripId ?? "",
+              doc.bookingId ?? "",
+              doc.paymentId ?? "",
+              doc.type ?? "",
+              fromMinor(doc.amountMinor),
+              "EGP",
+              doc.status ?? "",
+              doc.kashierOrderId ?? "",
+              Array.isArray(doc.kashierTransactionIds)
+                ? doc.kashierTransactionIds.join(";")
+                : "",
+              doc.description ?? "",
+            ];
+            controller.enqueue(
+              encoder.encode(row.map(csvCell).join(",") + "\n"),
+            );
+          }
+
+          if (batch.length < batchSize) break;
+          skip += batchSize;
+        }
+        controller.close();
+      } catch (err) {
+        controller.error(err);
       }
-      controller.close();
     },
   });
 

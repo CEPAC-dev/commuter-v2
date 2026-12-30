@@ -1,7 +1,9 @@
-import mongoose, { Types } from "mongoose";
 import { NextResponse } from "next/server";
+import type { Prisma } from "@prisma/client";
 import { adminAuth } from "@/lib/middleware/adminAuth";
-import { connectDB } from "@/lib/db/mongoose";
+import { lockOrCreateWallet, withTx } from "@/lib/db/prisma";
+import { isValidEntityId, newEntityId } from "@/lib/db/ids";
+import { fromMinor, toMinor } from "@/lib/db/money";
 import { getAdminSettings } from "@/lib/cancellationPolicy";
 import {
   getIncidentResolutionDecision,
@@ -9,41 +11,10 @@ import {
   shouldResetTripForIncidentCancellation,
 } from "@/lib/rideIncidentAdminGuards";
 import { notifyRideIncidentOutcome } from "@/lib/notifications/rideIncident";
-import { Log } from "@/models/Log";
-import { Ride } from "@/models/Ride";
-import { RideIncident } from "@/models/RideIncident";
-import { Trip } from "@/models/Trip";
-import { Wallet } from "@/models/Wallet";
-import { WalletTransaction } from "@/models/WalletTransaction";
-import { buildPenaltyWalletUpdate, computePenaltyApplication } from "@/lib/walletPenalty";
+import { computePenaltyApplication } from "@/lib/walletPenalty";
 
 interface RouteContext {
   params: Promise<{ id: string }>;
-}
-
-interface IncidentForResolution {
-  _id: Types.ObjectId;
-  rideId: Types.ObjectId;
-  driverId: Types.ObjectId;
-  affectedTripIds: Types.ObjectId[];
-  status: string;
-}
-
-interface RideForResolution {
-  _id: Types.ObjectId;
-  driverId?: Types.ObjectId;
-  status: string;
-  totalCost: number;
-  rideNumber?: number;
-  __v?: number;
-  passengers?: { tripId: Types.ObjectId; status: string }[];
-}
-
-interface TripForResolution {
-  _id: Types.ObjectId;
-  status: string;
-  paymentStatus: string;
-  userId: Types.ObjectId;
 }
 
 class ResolutionError extends Error {
@@ -111,7 +82,7 @@ export async function POST(request: Request, { params }: RouteContext) {
   if (!authorization.authorized) return authorization.response;
 
   const { id } = await params;
-  if (!Types.ObjectId.isValid(id)) {
+  if (!isValidEntityId(id)) {
     return NextResponse.json(
       { errorCode: "INCIDENT_NOT_FOUND", error: "Incident not found." },
       { status: 404 },
@@ -132,7 +103,6 @@ export async function POST(request: Request, { params }: RouteContext) {
     );
   }
 
-  await connectDB();
   const settings = await getAdminSettings();
   const highestTierPercent = Math.max(
     0,
@@ -141,7 +111,7 @@ export async function POST(request: Request, { params }: RouteContext) {
       .map((tier) => Number(tier.penaltyPercent))
       .filter(Number.isFinite),
   );
-  const dbSession = await mongoose.startSession();
+
   let result:
     | {
         action: "continue" | "cancel_no_penalty" | "cancel_with_penalty";
@@ -155,10 +125,11 @@ export async function POST(request: Request, { params }: RouteContext) {
     | undefined;
 
   try {
-    await dbSession.withTransaction(async () => {
-      const incident = await RideIncident.findById(id)
-        .session(dbSession)
-        .lean<IncidentForResolution | null>();
+    result = await withTx(async (tx) => {
+      const incident = await tx.rideIncident.findUnique({
+        where: { id },
+        include: { trips: { select: { tripId: true } } },
+      });
       if (!incident) {
         throw new ResolutionError(
           "INCIDENT_NOT_FOUND",
@@ -166,16 +137,18 @@ export async function POST(request: Request, { params }: RouteContext) {
           "Incident not found.",
         );
       }
-      const ride = await Ride.findById(incident.rideId)
-        .select("driverId status totalCost rideNumber __v passengers")
-        .session(dbSession)
-        .lean<RideForResolution | null>();
+
+      const ride = await tx.ride.findUnique({
+        where: { id: incident.rideId },
+        include: { passengers: { select: { tripId: true, status: true } } },
+      });
       if (!ride) {
         throw new ResolutionError("RIDE_NOT_FOUND", 404, "Ride not found.");
       }
 
+      const rideTotalCostEgp = fromMinor(ride.totalCostMinor);
       const maxPenaltyEgp = Math.round(
-        (ride.totalCost * highestTierPercent + Number.EPSILON) / 100,
+        (rideTotalCostEgp * highestTierPercent + Number.EPSILON) / 100,
       );
       const decision = getIncidentResolutionDecision({
         incidentStatus: incident.status,
@@ -187,45 +160,32 @@ export async function POST(request: Request, { params }: RouteContext) {
       });
       if (decision.kind !== "allowed") throw decisionError(decision.kind);
 
-      const rideVersionFilter =
-        typeof ride.__v === "number"
-          ? { __v: ride.__v }
-          : { __v: { $exists: false } };
       const isCancellation = decision.action !== "continue";
-      const rideUpdate = isCancellation
-        ? {
-            $set: {
+      const updatedRide = await tx.ride.updateMany({
+        where: {
+          id: ride.id,
+          status: ride.status,
+          hasOpenIncident: true,
+        },
+        data: isCancellation
+          ? {
               status: "cancelled",
               hasOpenIncident: false,
               cancellation: {
-                cancelledAt: new Date(),
+                cancelledAt: new Date().toISOString(),
                 tier: "admin_incident",
                 penaltyPercent:
-                  ride.totalCost > 0
-                    ? (decision.penaltyEgp / ride.totalCost) * 100
+                  rideTotalCostEgp > 0
+                    ? (decision.penaltyEgp / rideTotalCostEgp) * 100
                     : 0,
                 penaltyAmount: decision.penaltyEgp,
                 availabilityRemoved: false,
                 reason: "Cancelled by admin after incident review",
-              },
-            },
-            $inc: { __v: 1 },
-          }
-        : {
-            $set: { hasOpenIncident: false },
-            $inc: { __v: 1 },
-          };
-      const updatedRide = await Ride.updateOne(
-        {
-          _id: ride._id,
-          status: ride.status,
-          hasOpenIncident: true,
-          ...rideVersionFilter,
-        },
-        rideUpdate,
-        { session: dbSession },
-      );
-      if (updatedRide.matchedCount !== 1) {
+              } as Prisma.InputJsonValue,
+            }
+          : { hasOpenIncident: false },
+      });
+      if (updatedRide.count !== 1) {
         throw new ResolutionError(
           "RIDE_CHANGED",
           409,
@@ -233,59 +193,69 @@ export async function POST(request: Request, { params }: RouteContext) {
         );
       }
 
-      let needsFollowUpTripIds: Types.ObjectId[] = [];
+      const affectedTripIds = incident.trips.map((t) => t.tripId);
+      let needsFollowUpTripIds: string[] = [];
       let addedDebtEgp = 0;
+
       if (isCancellation) {
-        const trips = await Trip.find({
-          _id: { $in: incident.affectedTripIds },
-          rideId: ride._id,
-        })
-          .select("_id status paymentStatus userId")
-          .session(dbSession)
-          .lean<TripForResolution[]>();
+        const trips = affectedTripIds.length
+          ? await tx.trip.findMany({
+              where: {
+                id: { in: affectedTripIds },
+                rideId: ride.id,
+              },
+              select: {
+                id: true,
+                status: true,
+                paymentStatus: true,
+                userId: true,
+              },
+            })
+          : [];
         const passengerStatusByTripId = new Map(
-          (ride.passengers ?? []).map((passenger) => [
-            String(passenger.tripId),
+          ride.passengers.map((passenger) => [
+            passenger.tripId,
             passenger.status,
           ]),
         );
-        const followUpTrips = trips.filter((trip) => {
-          if (trip.status === "cancelled") return false;
-          return needsIncidentFollowUp(
-            trip.status,
-            passengerStatusByTripId.get(String(trip._id)) ?? "unknown",
-          );
-        });
-        needsFollowUpTripIds = followUpTrips.map((trip) => trip._id);
+
+        needsFollowUpTripIds = trips
+          .filter(
+            (trip) =>
+              trip.status !== "cancelled" &&
+              needsIncidentFollowUp(
+                trip.status,
+                passengerStatusByTripId.get(trip.id) ?? "unknown",
+              ),
+          )
+          .map((trip) => trip.id);
+
         const resettableTripIds = trips
           .filter(
             (trip) =>
               trip.status !== "cancelled" &&
               shouldResetTripForIncidentCancellation(
                 trip.status,
-                passengerStatusByTripId.get(String(trip._id)) ?? "unknown",
+                passengerStatusByTripId.get(trip.id) ?? "unknown",
               ),
           )
-          .map((trip) => trip._id);
+          .map((trip) => trip.id);
 
         if (resettableTripIds.length > 0) {
-          await Trip.updateMany(
-            {
-              _id: { $in: resettableTripIds },
-              rideId: ride._id,
-              status: { $in: ["matched", "confirmed", "active"] },
+          await tx.trip.updateMany({
+            where: {
+              id: { in: resettableTripIds },
+              rideId: ride.id,
+              status: { in: ["matched", "confirmed", "active"] },
             },
-            {
-              $set: {
-                rideId: null,
-                status: "submitted",
-                driverId: null,
-                assignedDriver: null,
-                seatNumbers: [],
-              },
+            data: {
+              rideId: null,
+              status: "submitted",
+              driverId: null,
+              assignedDriver: undefined,
+              seatNumbers: [],
             },
-            { session: dbSession },
-          );
+          });
         }
 
         if (
@@ -299,84 +269,97 @@ export async function POST(request: Request, { params }: RouteContext) {
               "A driver wallet cannot be identified for this ride.",
             );
           }
-          const userId = new Types.ObjectId(String(ride.driverId));
+          const driverId = ride.driverId;
           const appliedAt = new Date();
-          const walletBefore = await Wallet.findOneAndUpdate(
-            { userId },
-            buildPenaltyWalletUpdate(userId, decision.penaltyEgp, appliedAt),
-            { returnDocument: "before", upsert: true, session: dbSession },
-          );
+          const locked = await lockOrCreateWallet(tx, driverId);
           const application = computePenaltyApplication({
-            balanceEgp: walletBefore?.balanceEgp ?? 0,
-            owedEgp: walletBefore?.owedEgp ?? 0,
+            balanceEgp: fromMinor(locked.balance_minor),
+            owedEgp: fromMinor(locked.owed_minor),
             penaltyEgp: decision.penaltyEgp,
           });
           addedDebtEgp = application.addedDebtEgp;
-          if (application.deductedEgp > 0) {
-            await WalletTransaction.create(
-              [
-                {
-                  userId,
-                  type: "cancellation_penalty",
-                  amountEgp: application.deductedEgp,
-                  status: "completed",
-                  description: `Admin incident penalty for ride #${ride.rideNumber ?? ride._id}`,
-                  balanceAfterEgp: application.newBalanceEgp,
-                  rideId: ride._id,
-                },
-              ],
-              { session: dbSession },
-            );
-          }
-          await Log.create(
-            [
-              {
-                userId,
-                driverId: userId,
-                rideId: ride._id,
-                status: "cancelled",
-                action: "custom_action",
-                description: "Admin applied a penalty after ride incident review.",
-                actorType: "admin",
-                actorId: new Types.ObjectId(authorization.userId),
-                actionTimestamp: appliedAt,
-                metadata: {
-                  eventType: "admin_incident_penalty_applied",
-                  incidentId: String(incident._id),
-                  penaltyEgp: decision.penaltyEgp,
-                  deductedEgp: application.deductedEgp,
-                  addedDebtEgp: application.addedDebtEgp,
-                },
+          const deductedMinor = toMinor(application.deductedEgp);
+          const nextBalanceMinor = toMinor(application.newBalanceEgp);
+          const nextOwedMinor = toMinor(application.newOwedEgp);
+
+          await tx.wallet.update({
+            where: { userId: driverId },
+            data: {
+              balanceMinor: nextBalanceMinor,
+              owedMinor: nextOwedMinor,
+              totalDebitedMinor: locked.total_debited_minor + deductedMinor,
+              lastTransactionAt: appliedAt,
+            },
+          });
+
+          if (deductedMinor > BigInt(0)) {
+            await tx.walletTransaction.create({
+              data: {
+                id: newEntityId(),
+                userId: driverId,
+                type: "cancellation_penalty",
+                amountMinor: deductedMinor,
+                status: "completed",
+                description: `Admin incident penalty for ride #${ride.rideNumber ?? ride.id}`,
+                balanceAfterMinor: nextBalanceMinor,
+                rideId: ride.id,
               },
-            ],
-            { session: dbSession },
-          );
+            });
+          }
+
+          await tx.auditLog.create({
+            data: {
+              id: newEntityId(),
+              userId: driverId,
+              driverId,
+              rideId: ride.id,
+              status: "cancelled",
+              action: "custom_action",
+              description: "Admin applied a penalty after ride incident review.",
+              actorType: "admin",
+              actorId: authorization.userId,
+              actionTimestamp: appliedAt,
+              metadata: {
+                eventType: "admin_incident_penalty_applied",
+                incidentId: incident.id,
+                penaltyEgp: decision.penaltyEgp,
+                deductedEgp: application.deductedEgp,
+                addedDebtEgp: application.addedDebtEgp,
+              },
+            },
+          });
         }
       }
 
       const resolvedAt = new Date();
-      const updatedIncident = await RideIncident.findOneAndUpdate(
-        { _id: incident._id, status: "open" },
-        {
-          $set: {
-            status: "resolved",
-            resolution: decision.action,
-            adminNote: decision.adminNote,
-            resolvedBy: new Types.ObjectId(authorization.userId),
-            resolvedAt,
-            needsFollowUpTripIds,
-          },
+      const updatedIncident = await tx.rideIncident.updateMany({
+        where: { id: incident.id, status: "open" },
+        data: {
+          status: "resolved",
+          resolution: decision.action,
+          adminNote: decision.adminNote,
+          resolvedById: authorization.userId,
+          resolvedAt,
         },
-        { returnDocument: "after", session: dbSession },
-      );
-      if (!updatedIncident) throw decisionError("already_resolved");
+      });
+      if (updatedIncident.count !== 1) throw decisionError("already_resolved");
 
-      result = {
+      if (needsFollowUpTripIds.length > 0) {
+        await tx.rideIncidentTrip.updateMany({
+          where: {
+            incidentId: incident.id,
+            tripId: { in: needsFollowUpTripIds },
+          },
+          data: { needsFollowUp: true },
+        });
+      }
+
+      return {
         action: decision.action,
-        needsFollowUpTripIds: needsFollowUpTripIds.map(String),
+        needsFollowUpTripIds,
         rideNumber: ride.rideNumber ?? 0,
-        driverId: String(ride.driverId ?? incident.driverId),
-        affectedTripIds: incident.affectedTripIds.map(String),
+        driverId: ride.driverId ?? incident.driverId,
+        affectedTripIds,
         penaltyEgp: decision.penaltyEgp,
         addedDebtEgp,
       };
@@ -393,8 +376,6 @@ export async function POST(request: Request, { params }: RouteContext) {
       { errorCode: "RESOLUTION_FAILED", error: "Could not resolve this incident." },
       { status: 500 },
     );
-  } finally {
-    await dbSession.endSession();
   }
 
   if (!result) {

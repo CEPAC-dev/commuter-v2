@@ -1,53 +1,67 @@
-import { NextRequest, NextResponse } from "next/server";
+import { NextResponse } from "next/server";
 import { adminAuth } from "@/lib/middleware/adminAuth";
-import { connectDB } from "@/lib/db/mongoose";
-import { User } from "@/models/User";
-import { ReferralUsage } from "@/models/ReferralUsage";
+import { prisma } from "@/lib/db/prisma";
 import { getOrCreateReferralSettings } from "@/lib/referral";
 
-export async function GET(req: NextRequest) {
+export async function GET() {
   const auth = await adminAuth();
   if (!auth.authorized) return auth.response;
 
-  await connectDB();
-
-  const users = await User.find({ referralUnlimited: true })
-    .select("_id userNumber name role phone referralCode referralUnlimited")
-    .lean();
+  const users = await prisma.user.findMany({
+    where: { referralUnlimited: true },
+    select: {
+      id: true,
+      userNumber: true,
+      name: true,
+      role: true,
+      phone: true,
+      referralCode: true,
+      referralUnlimited: true,
+    },
+  });
 
   const [passengerSettings, driverSettings] = await Promise.all([
     getOrCreateReferralSettings("passenger"),
     getOrCreateReferralSettings("driver"),
   ]);
 
-  const results = await Promise.all(
-    users.map(async (u) => {
-      const [total, credited] = await Promise.all([
-        ReferralUsage.countDocuments({ referrer: u._id }),
-        ReferralUsage.countDocuments({ referrer: u._id, status: "credited" }),
-      ]);
+  const userIds = users.map((u) => u.id);
+  const [totals, crediteds] = userIds.length
+    ? await Promise.all([
+        prisma.referralUsage.groupBy({
+          by: ["referrerId"],
+          where: { referrerId: { in: userIds } },
+          _count: { _all: true },
+        }),
+        prisma.referralUsage.groupBy({
+          by: ["referrerId"],
+          where: { referrerId: { in: userIds }, status: "credited" },
+          _count: { _all: true },
+        }),
+      ])
+    : [[], []];
 
-      const cap =
-        u.role === "driver"
-          ? driverSettings.maxUsersPerCode
-          : passengerSettings.maxUsersPerCode;
-
-      return {
-        id: String(u._id),
-        userNumber: u.userNumber ?? null,
-        name: u.name,
-        role: u.role,
-        phone: u.phone,
-        referralCode: u.referralCode ?? null,
-        referralUnlimited: Boolean(u.referralUnlimited),
-        usageCount: total,
-        creditedCount: credited,
-        maxUsersPerCode: cap,
-      };
-    }),
+  const totalMap = new Map(totals.map((t) => [t.referrerId, t._count._all]));
+  const creditedMap = new Map(
+    crediteds.map((t) => [t.referrerId, t._count._all]),
   );
 
-  // Sort by usage count descending as a helpful default
+  const results = users.map((u) => ({
+    id: u.id,
+    userNumber: u.userNumber ?? null,
+    name: u.name,
+    role: u.role,
+    phone: u.phone,
+    referralCode: u.referralCode ?? null,
+    referralUnlimited: Boolean(u.referralUnlimited),
+    usageCount: totalMap.get(u.id) ?? 0,
+    creditedCount: creditedMap.get(u.id) ?? 0,
+    maxUsersPerCode:
+      u.role === "driver"
+        ? driverSettings.maxUsersPerCode
+        : passengerSettings.maxUsersPerCode,
+  }));
+
   results.sort((a, b) => b.usageCount - a.usageCount);
 
   return NextResponse.json({ data: results });

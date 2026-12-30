@@ -1,7 +1,10 @@
-import mongoose, { Types } from "mongoose";
-import { Wallet } from "@/models/Wallet";
-import { WalletTransaction } from "@/models/WalletTransaction";
-import { Trip } from "@/models/Trip";
+import { lockOrCreateWallet, prisma, withTx } from "@/lib/db/prisma";
+import { isValidEntityId, newEntityId } from "@/lib/db/ids";
+import { fromMinor, toMinor } from "@/lib/db/money";
+import {
+  isPrismaUniqueViolation,
+  mergeJsonRecord,
+} from "@/lib/repositories/ledger.repo";
 import {
   refundKashierPayment,
   resolveKashierRefundOrderId,
@@ -9,12 +12,15 @@ import {
 import { planRefundSplit } from "@/lib/payments/refundMath";
 
 export type RefundablePayment = {
-  _id: Types.ObjectId;
-  userId: Types.ObjectId;
-  bookingId: Types.ObjectId;
+  _id?: string | { toString(): string };
+  id?: string;
+  userId: string | { toString(): string };
+  bookingId: string | { toString(): string };
   walletStatus: string;
-  walletAmountEgp: number;
-  gatewayAmountEgp: number;
+  walletAmountEgp?: number;
+  walletAmountMinor?: bigint;
+  gatewayAmountEgp?: number;
+  gatewayAmountMinor?: bigint;
   kashierSessionId?: string | null;
   kashierOrderId?: string | null;
   kashierRefundIds?: string[];
@@ -27,7 +33,7 @@ export type RefundDisbursementResult = {
   walletRefundEgp: number;
   gatewayRefundEgp: number;
   confirmedGatewayRefundEgp: number;
-  walletRefundTxId: Types.ObjectId | null;
+  walletRefundTxId: string | null;
   kashierRefundId: string | null;
   attemptedKashierRefundId: string | null;
   gatewayRefundFailed: boolean;
@@ -37,104 +43,120 @@ export type RefundDisbursementResult = {
   timelineEvents: { event: string; detail?: string }[];
 };
 
+function resolvePaymentId(p: RefundablePayment): string {
+  const raw = p.id ?? (p._id ? String(p._id) : "");
+  if (!raw) throw new Error("Missing payment ID on RefundablePayment");
+  return raw;
+}
+
+function resolveWalletAmountEgp(p: RefundablePayment): number {
+  if (typeof p.walletAmountEgp === "number") return p.walletAmountEgp;
+  if (typeof p.walletAmountMinor === "bigint")
+    return fromMinor(p.walletAmountMinor);
+  return 0;
+}
+
 async function creditRefundWalletOnce(input: {
   operationId: string;
-  userId: Types.ObjectId;
-  bookingId: Types.ObjectId;
-  paymentId?: Types.ObjectId;
+  userId: string;
+  bookingId: string;
+  paymentId?: string;
   tripId: string;
   amountEgp: number;
   reason?: string;
-}): Promise<{ transactionId: Types.ObjectId; amountEgp: number }> {
-  const existing = await WalletTransaction.findOne({
-    refundOperationId: input.operationId,
-    type: "refund",
-    status: "completed",
-  })
-    .select("_id amountEgp")
-    .lean<{ _id: Types.ObjectId; amountEgp: number } | null>();
+}): Promise<{ transactionId: string; amountEgp: number }> {
+  const amountMinor = toMinor(input.amountEgp);
+
+  const existing = await prisma.walletTransaction.findFirst({
+    where: {
+      refundOperationId: input.operationId,
+      type: "refund",
+      status: "completed",
+    },
+    select: { id: true, amountMinor: true },
+  });
   if (existing) {
-    if (existing.amountEgp !== input.amountEgp) {
+    if (existing.amountMinor !== amountMinor) {
       throw new Error(
         "Refund operation already exists with a different amount.",
       );
     }
-    return { transactionId: existing._id, amountEgp: existing.amountEgp };
+    return {
+      transactionId: existing.id,
+      amountEgp: fromMinor(existing.amountMinor),
+    };
   }
 
-  const session = await mongoose.startSession();
-  let result: { transactionId: Types.ObjectId; amountEgp: number } | null =
-    null;
   try {
-    await session.withTransaction(async () => {
-      const duplicate = await WalletTransaction.findOne({
-        refundOperationId: input.operationId,
-        type: "refund",
-        status: "completed",
-      })
-        .select("_id amountEgp")
-        .session(session)
-        .lean<{ _id: Types.ObjectId; amountEgp: number } | null>();
+    return await withTx(async (tx) => {
+      const duplicate = await tx.walletTransaction.findFirst({
+        where: {
+          refundOperationId: input.operationId,
+          type: "refund",
+          status: "completed",
+        },
+        select: { id: true, amountMinor: true },
+      });
       if (duplicate) {
-        if (duplicate.amountEgp !== input.amountEgp) {
+        if (duplicate.amountMinor !== amountMinor) {
           throw new Error(
             "Refund operation already exists with a different amount.",
           );
         }
-        result = {
-          transactionId: duplicate._id,
-          amountEgp: duplicate.amountEgp,
+        return {
+          transactionId: duplicate.id,
+          amountEgp: fromMinor(duplicate.amountMinor),
         };
-        return;
       }
 
-      const wallet = await Wallet.findOneAndUpdate(
-        { userId: input.userId },
-        {
-          $inc: {
-            balanceEgp: input.amountEgp,
-            totalCreditedEgp: input.amountEgp,
-          },
-          $set: { lastTransactionAt: new Date() },
+      const locked = await lockOrCreateWallet(tx, input.userId);
+      const nextBalanceMinor = locked.balance_minor + amountMinor;
+      await tx.wallet.update({
+        where: { userId: input.userId },
+        data: {
+          balanceMinor: nextBalanceMinor,
+          totalCreditedMinor: locked.total_credited_minor + amountMinor,
+          lastTransactionAt: new Date(),
         },
-        { returnDocument: "after", upsert: true, session, runValidators: true },
-      );
-      const [transaction] = await WalletTransaction.create(
-        [
-          {
-            userId: input.userId,
-            type: "refund",
-            amountEgp: input.amountEgp,
-            status: "completed",
-            description: `Refund for booking ${input.bookingId}${input.reason ? ` — ${input.reason}` : ""}`,
-            balanceAfterEgp: wallet.balanceEgp,
-            bookingId: input.bookingId,
-            ...(input.paymentId ? { paymentId: input.paymentId } : {}),
-            tripId: new Types.ObjectId(input.tripId),
-            refundOperationId: input.operationId,
-          },
-        ],
-        { session },
-      );
-      result = { transactionId: transaction._id, amountEgp: input.amountEgp };
+      });
+
+      const transaction = await tx.walletTransaction.create({
+        data: {
+          id: newEntityId(),
+          userId: input.userId,
+          type: "refund",
+          amountMinor,
+          status: "completed",
+          description: `Refund for booking ${input.bookingId}${input.reason ? ` — ${input.reason}` : ""}`,
+          balanceAfterMinor: nextBalanceMinor,
+          bookingId: input.bookingId,
+          paymentId: input.paymentId ?? null,
+          tripId: input.tripId,
+          refundOperationId: input.operationId,
+        },
+      });
+
+      return { transactionId: transaction.id, amountEgp: input.amountEgp };
     });
   } catch (error) {
-    const retried = await WalletTransaction.findOne({
-      refundOperationId: input.operationId,
-      type: "refund",
-      status: "completed",
-    })
-      .select("_id amountEgp")
-      .lean<{ _id: Types.ObjectId; amountEgp: number } | null>();
-    if (retried && retried.amountEgp === input.amountEgp) {
-      return { transactionId: retried._id, amountEgp: retried.amountEgp };
+    if (isPrismaUniqueViolation(error)) {
+      const retried = await prisma.walletTransaction.findFirst({
+        where: {
+          refundOperationId: input.operationId,
+          type: "refund",
+          status: "completed",
+        },
+        select: { id: true, amountMinor: true },
+      });
+      if (retried && retried.amountMinor === amountMinor) {
+        return {
+          transactionId: retried.id,
+          amountEgp: fromMinor(retried.amountMinor),
+        };
+      }
     }
     throw error;
-  } finally {
-    await session.endSession();
   }
-  if (!result) throw new Error("Wallet refund was not recorded.");
-  return result;
 }
 
 export async function disburseTripRefund(input: {
@@ -150,60 +172,66 @@ export async function disburseTripRefund(input: {
     );
   }
 
-  const existingWalletRefund = await WalletTransaction.findOne({
-    refundOperationId: input.operationId,
-    type: "refund",
-    status: "completed",
-  })
-    .select("_id amountEgp")
-    .lean<{ _id: Types.ObjectId; amountEgp: number } | null>();
-  const walletRefunds = await WalletTransaction.aggregate<{
-    amountEgp: number;
-  }>([
-    {
-      $match: {
-        paymentId: input.payment._id,
-        type: "refund",
-        status: "completed",
-      },
-    },
-    { $group: { _id: null, amountEgp: { $sum: "$amountEgp" } } },
-  ]);
+  const paymentId = resolvePaymentId(input.payment);
+  const userId = String(input.payment.userId);
+  const bookingId = String(input.payment.bookingId);
+  const walletAmountEgp = resolveWalletAmountEgp(input.payment);
+
+  const [existingWalletRefund, walletRefundAgg, completedGatewayRefunds] =
+    await Promise.all([
+      prisma.walletTransaction.findFirst({
+        where: {
+          refundOperationId: input.operationId,
+          type: "refund",
+          status: "completed",
+        },
+        select: { id: true, amountMinor: true },
+      }),
+      prisma.walletTransaction.aggregate({
+        where: {
+          paymentId,
+          type: "refund",
+          status: "completed",
+        },
+        _sum: { amountMinor: true },
+      }),
+      prisma.walletTransaction.findMany({
+        where: {
+          paymentId,
+          type: "payment_refund_partial",
+          status: "completed",
+        },
+        select: { amountMinor: true },
+      }),
+    ]);
+
   const walletCapturedEgp =
-    input.payment.walletStatus === "captured"
-      ? input.payment.walletAmountEgp
-      : 0;
+    input.payment.walletStatus === "captured" ? walletAmountEgp : 0;
   const walletAlreadyRefundedEgp = Math.min(
     walletCapturedEgp,
-    walletRefunds[0]?.amountEgp ?? 0,
+    fromMinor(walletRefundAgg._sum.amountMinor ?? BigInt(0)),
   );
   const split = planRefundSplit(
     input.amountEgp,
     walletCapturedEgp,
     walletAlreadyRefundedEgp,
   );
-  const walletRefundEgp =
-    existingWalletRefund?.amountEgp ?? split.walletRefundEgp;
+  const walletRefundEgp = existingWalletRefund
+    ? fromMinor(existingWalletRefund.amountMinor)
+    : split.walletRefundEgp;
   const gatewayRefundEgp = input.amountEgp - walletRefundEgp;
-  const completedGatewayRefunds = await WalletTransaction.find({
-    paymentId: input.payment._id,
-    type: "payment_refund_partial",
-    status: "completed",
-  })
-    .select("amountEgp")
-    .lean<{ amountEgp: number }[]>();
   const gatewayAlreadyRefundedEgp = completedGatewayRefunds.reduce(
-    (total, entry) => total + entry.amountEgp,
+    (total, entry) => total + fromMinor(entry.amountMinor),
     0,
   );
-  let walletRefundTxId: Types.ObjectId | null =
-    existingWalletRefund?._id ?? null;
+
+  let walletRefundTxId: string | null = existingWalletRefund?.id ?? null;
   if (walletRefundEgp > 0 && !walletRefundTxId) {
     const walletRefund = await creditRefundWalletOnce({
       operationId: input.operationId,
-      userId: input.payment.userId,
-      bookingId: input.payment.bookingId,
-      paymentId: input.payment._id,
+      userId,
+      bookingId,
+      paymentId,
       tripId: input.tripId,
       amountEgp: walletRefundEgp,
       reason: input.reason,
@@ -214,19 +242,17 @@ export async function disburseTripRefund(input: {
   const timelineEvents: RefundDisbursementResult["timelineEvents"] = [
     { event: "refund_requested", detail: `${input.amountEgp} EGP` },
   ];
-  const existingGatewayRefund = await WalletTransaction.findOne({
-    refundOperationId: input.operationId,
-    type: "payment_refund_partial",
-    status: "completed",
-  })
-    .select("_id amountEgp kashierRefundId")
-    .lean<{
-      _id: Types.ObjectId;
-      amountEgp: number;
-      kashierRefundId?: string;
-    } | null>();
+
+  const existingGatewayRefund = await prisma.walletTransaction.findFirst({
+    where: {
+      refundOperationId: input.operationId,
+      type: "payment_refund_partial",
+      status: "completed",
+    },
+    select: { id: true, amountMinor: true, kashierRefundId: true },
+  });
   if (existingGatewayRefund) {
-    if (existingGatewayRefund.amountEgp !== gatewayRefundEgp) {
+    if (fromMinor(existingGatewayRefund.amountMinor) !== gatewayRefundEgp) {
       throw new Error(
         "Gateway refund operation already exists with a different amount.",
       );
@@ -261,14 +287,29 @@ export async function disburseTripRefund(input: {
   const previouslyRecordedRefundIds = new Set(
     input.payment.kashierRefundIds ?? [],
   );
+
   if (gatewayRefundEgp > 0) {
-    await Trip.updateOne(
-      {
-        _id: new Types.ObjectId(input.tripId),
-        "adminRefund.refundOperationId": input.operationId,
-      },
-      { $set: { "adminRefund.gatewayRefundAmountEgp": gatewayRefundEgp } },
-    );
+    const tripRow = await prisma.trip.findUnique({
+      where: { id: input.tripId },
+      select: { adminRefund: true },
+    });
+    const adminRef =
+      tripRow?.adminRefund &&
+      typeof tripRow.adminRefund === "object" &&
+      !Array.isArray(tripRow.adminRefund)
+        ? (tripRow.adminRefund as Record<string, unknown>)
+        : null;
+    if (adminRef?.refundOperationId === input.operationId) {
+      await prisma.trip.update({
+        where: { id: input.tripId },
+        data: {
+          adminRefund: mergeJsonRecord(tripRow?.adminRefund, {
+            gatewayRefundAmountEgp: gatewayRefundEgp,
+          }),
+        },
+      });
+    }
+
     const orderId = await resolveKashierRefundOrderId(
       input.payment.kashierSessionId ?? null,
       input.payment.kashierOrderId ?? null,
@@ -298,19 +339,22 @@ export async function disburseTripRefund(input: {
         });
       } else if (result.status === "succeeded") {
         kashierRefundId = result.refundId;
-        await WalletTransaction.create({
-          userId: input.payment.userId,
-          type: "payment_refund_partial",
-          amountEgp: gatewayRefundEgp,
-          status: "completed",
-          description: `Kashier refund for booking ${input.payment.bookingId}${input.reason ? ` — ${input.reason}` : ""}`,
-          paymentId: input.payment._id,
-          bookingId: input.payment.bookingId,
-          tripId: new Types.ObjectId(input.tripId),
-          refundOperationId: input.operationId,
-          kashierOrderId: orderId,
-          ...(result.refundId ? { kashierRefundId: result.refundId } : {}),
-          kashierTransactionIds: result.refundId ? [result.refundId] : [],
+        await prisma.walletTransaction.create({
+          data: {
+            id: newEntityId(),
+            userId,
+            type: "payment_refund_partial",
+            amountMinor: toMinor(gatewayRefundEgp),
+            status: "completed",
+            description: `Kashier refund for booking ${bookingId}${input.reason ? ` — ${input.reason}` : ""}`,
+            paymentId,
+            bookingId,
+            tripId: input.tripId,
+            refundOperationId: input.operationId,
+            kashierOrderId: orderId,
+            kashierRefundId: result.refundId ?? null,
+            kashierTransactionIds: result.refundId ? [result.refundId] : [],
+          },
         });
         timelineEvents.push({
           event: "kashier_refunded",
@@ -359,11 +403,11 @@ export async function disburseLegacyWalletRefund(input: {
   tripId: string;
   amountEgp: number;
   reason?: string;
-}): Promise<{ transactionId: Types.ObjectId; amountEgp: number }> {
+}): Promise<{ transactionId: string; amountEgp: number }> {
   if (
-    !Types.ObjectId.isValid(input.userId) ||
-    !Types.ObjectId.isValid(input.bookingId) ||
-    !Types.ObjectId.isValid(input.tripId) ||
+    !isValidEntityId(input.userId) ||
+    !isValidEntityId(input.bookingId) ||
+    !isValidEntityId(input.tripId) ||
     !Number.isSafeInteger(input.amountEgp) ||
     input.amountEgp <= 0
   ) {
@@ -373,8 +417,8 @@ export async function disburseLegacyWalletRefund(input: {
   }
   return creditRefundWalletOnce({
     operationId: input.operationId,
-    userId: new Types.ObjectId(input.userId),
-    bookingId: new Types.ObjectId(input.bookingId),
+    userId: input.userId,
+    bookingId: input.bookingId,
     tripId: input.tripId,
     amountEgp: input.amountEgp,
     reason: input.reason,

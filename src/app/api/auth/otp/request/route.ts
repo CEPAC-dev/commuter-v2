@@ -1,5 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
-import { connectDB } from "@/lib/db/mongoose";
+import { prisma } from "@/lib/db/prisma";
+import { isValidEntityId } from "@/lib/db/ids";
+import { findUserByPhoneAndRole } from "@/lib/repositories/user.repo";
 import { getSession } from "@/lib/auth/session";
 import { normalizeEgyptPhone } from "@/lib/auth/validation";
 import {
@@ -8,7 +10,6 @@ import {
   type SmsOtpPurpose,
 } from "@/lib/auth/smsOtp";
 import { sendSmsMisrOtp } from "@/lib/smsmisr";
-import { User } from "@/models/User";
 import { validateMutationRequest } from "@/lib/security/request";
 import { enforceRateLimit } from "@/lib/security/rateLimit";
 import { getActiveVerificationMethod } from "@/lib/auth/securityQuestion";
@@ -37,7 +38,6 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    await connectDB();
     const method = await getActiveVerificationMethod();
     if (method !== "sms_otp") {
       return NextResponse.json(
@@ -48,6 +48,7 @@ export async function POST(req: NextRequest) {
         { status: 400 },
       );
     }
+
     let target: {
       purpose: SmsOtpPurpose;
       userId?: string;
@@ -69,9 +70,7 @@ export async function POST(req: NextRequest) {
           { status: 400 },
         );
       }
-      const user = await User.findOne({ phone: normalizedPhone, role })
-        .select("_id")
-        .lean();
+      const user = await findUserByPhoneAndRole(normalizedPhone, role);
       if (!user) {
         return NextResponse.json(
           { error: "No account found with this phone number." },
@@ -80,17 +79,18 @@ export async function POST(req: NextRequest) {
       }
       target = {
         purpose,
-        userId: String(user._id),
+        userId: user.id,
         phone: normalizedPhone,
         role,
       };
     } else {
       const session = await getSession();
-      if (!session)
+      if (!session || !isValidEntityId(session.userId))
         return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
-      const user = await User.findById(session.userId)
-        .select("phone role")
-        .lean();
+      const user = await prisma.user.findUnique({
+        where: { id: session.userId },
+        select: { phone: true, role: true },
+      });
       if (!user?.phone) {
         return NextResponse.json(
           { error: "Add a valid phone number to your profile first." },
@@ -101,12 +101,7 @@ export async function POST(req: NextRequest) {
         purpose,
         userId: session.userId,
         phone: user.phone,
-        role:
-          user.role === "driver"
-            ? "driver"
-            : user.role === "admin"
-              ? "admin"
-              : "passenger",
+        role: user.role,
       };
     }
 

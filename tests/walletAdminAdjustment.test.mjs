@@ -126,7 +126,7 @@ test("adjustment route uses admin auth and one database transaction", async () =
     "utf8",
   );
   assert.match(route, /adminAuth\(\)/);
-  assert.match(route, /withTransaction/);
-  assert.match(route, /buildAdminWalletAdjustmentUpdate/);
-  assert.match(route, /Log\.create/);
+  assert.match(route, /withTx\(/);
+  assert.match(route, /lockOrCreateWallet/);
+  assert.match(route, /auditLog\.create/);
 });

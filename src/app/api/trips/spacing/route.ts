@@ -1,8 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { getSession } from "@/lib/auth/session";
-import { connectDB } from "@/lib/db/mongoose";
+import { prisma } from "@/lib/db/prisma";
 import { HOLDING_TRIP_STATUSES } from "@/lib/validation/tripSpacing";
-import { Trip } from "@/models/Trip";
 
 export async function GET(req: NextRequest) {
   const session = await getSession();
@@ -22,21 +21,26 @@ export async function GET(req: NextRequest) {
     return NextResponse.json({ error: "Invalid date" }, { status: 400 });
   }
 
-  await connectDB();
-  const trips = await Trip.find({
-    userId: session.userId,
-    date,
-    status: { $in: HOLDING_TRIP_STATUSES },
-  })
-    .select("date arrivalTime status requestId")
-    .lean();
+  const trips = await prisma.trip.findMany({
+    where: {
+      userId: session.userId,
+      date,
+      status: { in: [...HOLDING_TRIP_STATUSES] },
+    },
+    select: {
+      date: true,
+      arrivalTime: true,
+      status: true,
+      requestId: true,
+    },
+  });
 
   return NextResponse.json({
     data: trips.map((trip) => ({
       date: trip.date,
       arrivalTime: trip.arrivalTime,
       status: trip.status,
-      requestId: trip.requestId ? String(trip.requestId) : null,
+      requestId: trip.requestId ?? null,
     })),
   });
 }

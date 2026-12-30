@@ -1,4 +1,6 @@
-import { Types } from "mongoose";
+const LEGACY_OBJECT_ID_RE = /^[0-9a-fA-F]{24}$/;
+const UUID_RE =
+  /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}$/;
 
 export const MAX_AVAILABILITY_MINUTES = 8 * 60;
 
@@ -65,7 +67,7 @@ export function isValidAvailabilityId(value: unknown): value is string {
   return (
     typeof value === "string" &&
     value.trim().length > 0 &&
-    Types.ObjectId.isValid(value)
+    (LEGACY_OBJECT_ID_RE.test(value) || UUID_RE.test(value))
   );
 }
 

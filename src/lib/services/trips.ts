@@ -1,14 +1,13 @@
 import "server-only";
-import { Types } from "mongoose";
-import { connectDB } from "@/lib/db/mongoose";
-import { Trip } from "@/models/Trip";
-import { Request as RequestModel } from "@/models/Request";
-import { User } from "@/models/User";
-import { Driver } from "@/models/Driver";
-import { Rating } from "@/models/Rating";
-import { Payment } from "@/models/Payment";
-import { Ride } from "@/models/Ride";
-import { serializePrivateRideOffer } from "@/lib/privateRideOffer";
+import type { Prisma } from "@prisma/client";
+import { prisma, type TxClient } from "@/lib/db/prisma";
+import { isValidEntityId } from "@/lib/db/ids";
+import { fromMinor } from "@/lib/db/money";
+import { mapTripToDto, tripInclude } from "@/lib/repositories/booking.repo";
+import {
+  serializePrivateRideOffer,
+  type PrivateRideOffer,
+} from "@/lib/privateRideOffer";
 import {
   canPassengerSeeDriverPhone,
   serializePassengerAssignedDriver,
@@ -22,7 +21,20 @@ import type {
 } from "@/types/booking";
 import type { GeoPoint, StationSelection } from "@/types/geo";
 import { getCairoNowParts, hasPastPickup } from "@/lib/time/cairoTime";
-import { buildHistoryTripMatch } from "@/lib/tripHistoryFilters.ts";
+
+type DbClient = TxClient | typeof prisma;
+
+function resolveDb(candidate?: unknown): DbClient {
+  if (
+    candidate &&
+    typeof candidate === "object" &&
+    "$queryRaw" in candidate &&
+    "user" in candidate
+  ) {
+    return candidate as TxClient;
+  }
+  return prisma;
+}
 
 export interface StationOption extends StationSelection {
   distanceKm: number;
@@ -69,88 +81,88 @@ export interface DriverSummarySnapshot {
 
 export async function getDriverSummaryByUserNumber(
   userNumber: number | string,
+  txOrSession?: TxClient | unknown,
 ): Promise<DriverSummarySnapshot | null> {
-  await connectDB();
-
   const normalizedUserNumber = Number(userNumber);
   if (!Number.isFinite(normalizedUserNumber)) return null;
 
-  const user = await User.findOne({ userNumber: normalizedUserNumber })
-    .select("_id name phone")
-    .lean<{
-      _id?: unknown;
-      name?: string;
-      phone?: string;
-    }>();
+  const db = resolveDb(txOrSession);
+  const user = await db.user.findUnique({
+    where: { userNumber: normalizedUserNumber },
+    select: { id: true, name: true, phone: true },
+  });
 
-  if (!user?._id) return null;
+  if (!user) return null;
 
-  const driver = await Driver.findOne({ userId: user._id })
-    .select(
-      "gender carBrand carModel carType modelYear vehicleColor carCapacity documents plateChar1 plateChar2 plateChar3 plateDigits",
-    )
-    .lean<{
-      gender?: string;
-      carBrand?: string;
-      carModel?: string;
-      carType?: string;
-      modelYear?: number;
-      vehicleColor?: string;
-      carCapacity?: number;
-      documents?: { profilePic?: string; carImage?: string };
-      plateChar1?: string;
-      plateChar2?: string;
-      plateChar3?: string;
-      plateDigits?: string;
-    }>();
+  const driver = await db.driver.findUnique({
+    where: { userId: user.id },
+    select: {
+      gender: true,
+      carBrand: true,
+      carModel: true,
+      carType: true,
+      modelYear: true,
+      vehicleColor: true,
+      carCapacity: true,
+      docProfilePic: true,
+      docCarImage: true,
+      plateChar1: true,
+      plateChar2: true,
+      plateChar3: true,
+      plateDigits: true,
+    },
+  });
 
   return {
     name: user.name,
     phone: user.phone,
-    gender: driver?.gender,
-    carBrand: driver?.carBrand,
-    carModel: driver?.carModel,
-    carType: driver?.carType,
+    gender: driver?.gender ?? undefined,
+    carBrand: driver?.carBrand ?? undefined,
+    carModel: driver?.carModel ?? undefined,
+    carType: driver?.carType ?? undefined,
     modelYear: driver?.modelYear ? String(driver.modelYear) : undefined,
-    vehicleColor: driver?.vehicleColor,
-    carCapacity: driver?.carCapacity,
-    profilePicture: driver?.documents?.profilePic,
-    carImage: driver?.documents?.carImage,
-    plateChar1: driver?.plateChar1,
-    plateChar2: driver?.plateChar2,
-    plateChar3: driver?.plateChar3,
-    plateDigits: driver?.plateDigits,
+    vehicleColor: driver?.vehicleColor ?? undefined,
+    carCapacity: driver?.carCapacity ?? undefined,
+    profilePicture: driver?.docProfilePic ?? undefined,
+    carImage: driver?.docCarImage ?? undefined,
+    plateChar1: driver?.plateChar1 ?? undefined,
+    plateChar2: driver?.plateChar2 ?? undefined,
+    plateChar3: driver?.plateChar3 ?? undefined,
+    plateDigits: driver?.plateDigits ?? undefined,
   };
 }
 
 /**
- * Fetch assignedDriver data from User and Driver documents using driverId.
+ * Fetch assignedDriver data from User and Driver rows using driverId.
  * Combines user info (name, phone) with driver info (car details, documents).
  */
 export async function buildAssignedDriver(
   driverId: unknown,
+  txOrSession?: TxClient | unknown,
 ): Promise<AssignedDriver | null> {
-  if (!driverId || !Types.ObjectId.isValid(String(driverId))) return null;
+  const id = driverId ? String(driverId) : "";
+  if (!isValidEntityId(id)) return null;
 
+  const db = resolveDb(txOrSession);
   const [user, driver] = await Promise.all([
-    User.findById(driverId)
-      .select("name phone")
-      .lean<{ name?: string; phone?: string }>(),
-    Driver.findOne({ userId: driverId })
-      .select(
-        "carBrand carModel modelYear vehicleColor plateChar1 plateChar2 plateChar3 plateDigits documents",
-      )
-      .lean<{
-        carBrand?: string;
-        carModel?: string;
-        modelYear?: number;
-        vehicleColor?: string;
-        plateChar1?: string;
-        plateChar2?: string;
-        plateChar3?: string;
-        plateDigits?: string;
-        documents?: { profilePic?: string };
-      }>(),
+    db.user.findUnique({
+      where: { id },
+      select: { name: true, phone: true },
+    }),
+    db.driver.findUnique({
+      where: { userId: id },
+      select: {
+        carBrand: true,
+        carModel: true,
+        modelYear: true,
+        vehicleColor: true,
+        plateChar1: true,
+        plateChar2: true,
+        plateChar3: true,
+        plateDigits: true,
+        docProfilePic: true,
+      },
+    }),
   ]);
 
   if (!user) return null;
@@ -167,19 +179,14 @@ export async function buildAssignedDriver(
   return {
     name: user.name,
     phone: user.phone,
-    profilePic: driver?.documents?.profilePic,
-    carBrand: driver?.carBrand,
-    carModel: driver?.carModel,
+    profilePic: driver?.docProfilePic ?? undefined,
+    carBrand: driver?.carBrand ?? undefined,
+    carModel: driver?.carModel ?? undefined,
     modelYear: driver?.modelYear ? String(driver.modelYear) : undefined,
-    vehicleColor: driver?.vehicleColor,
-    carColor: driver?.vehicleColor,
+    vehicleColor: driver?.vehicleColor ?? undefined,
+    carColor: driver?.vehicleColor ?? undefined,
     plate,
   };
-}
-
-export interface StationOption extends StationSelection {
-  distanceKm: number;
-  walkingMin: number;
 }
 
 type StatusGroup = "pending_payment" | "upcoming" | "ongoing" | "previous";
@@ -209,12 +216,63 @@ export interface ListUserTripsOptions {
   dateTo?: string;
 }
 
+function parseAssignedDriverJson(
+  value: Prisma.JsonValue | null | undefined,
+): AssignedDriver | null {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  return value as unknown as AssignedDriver;
+}
+
+function parseCancellationJson(
+  value: Prisma.JsonValue | null | undefined,
+): { refundStatus?: string; refundAmount?: number; reason?: string } | null {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  return value as unknown as {
+    refundStatus?: string;
+    refundAmount?: number;
+    reason?: string;
+  };
+}
+
+function parsePrivateRideOfferJson(
+  value: Prisma.JsonValue | null | undefined,
+): PrivateRideOffer | null {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  return value as unknown as PrivateRideOffer;
+}
+
+function parseGeoPointJson(
+  value: unknown,
+): GeoPoint | null {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const obj = value as Record<string, unknown>;
+  if (typeof obj.lat !== "number" || typeof obj.lng !== "number") return null;
+  return {
+    address: typeof obj.address === "string" ? obj.address : "",
+    lat: obj.lat,
+    lng: obj.lng,
+  };
+}
+
+function buildPrismaHistoryTripWhere(
+  userId: string,
+  filters: { tripNumber?: number | null; from?: string; to?: string },
+): Prisma.TripWhereInput {
+  const where: Prisma.TripWhereInput = { userId };
+  if (filters.tripNumber != null) where.tripNumber = filters.tripNumber;
+  if (filters.from || filters.to) {
+    where.date = {
+      ...(filters.from ? { gte: filters.from } : {}),
+      ...(filters.to ? { lte: filters.to } : {}),
+    };
+  }
+  return where;
+}
+
 export async function listDriverTrips(
   driverId: string,
   options: ListUserTripsOptions,
 ): Promise<{ rows: TripListRow[]; total: number; page: number }> {
-  await connectDB();
-
   const {
     page,
     pageSize = 12,
@@ -225,124 +283,100 @@ export async function listDriverTrips(
     dateTo,
   } = options;
 
-  const tripMatch: Record<string, unknown> = {
-    driverId: new Types.ObjectId(driverId),
-  };
-  if (paymentStatus) tripMatch.paymentStatus = paymentStatus;
-  if (vehicleType) tripMatch.vehicleType = vehicleType;
+  const where: Prisma.TripWhereInput = { driverId };
+  if (paymentStatus) where.paymentStatus = paymentStatus;
+  if (vehicleType) where.vehicleType = vehicleType;
   if (statusGroup && STATUS_GROUPS[statusGroup]) {
-    tripMatch.status = { $in: STATUS_GROUPS[statusGroup] };
+    where.status = { in: [...STATUS_GROUPS[statusGroup]] };
   }
   if (dateFrom || dateTo) {
-    const dateCond: Record<string, string> = {};
-    if (dateFrom) dateCond.$gte = dateFrom;
-    dateCond.$lte = dateTo || dateFrom!;
-    tripMatch.date = dateCond;
+    where.date = {
+      ...(dateFrom ? { gte: dateFrom } : {}),
+      lte: dateTo || dateFrom!,
+    };
   }
 
   const [total, rawTrips] = await Promise.all([
-    Trip.countDocuments(tripMatch),
-    Trip.find(tripMatch)
-      .sort({ date: 1, cycleIndex: 1 })
-      .skip((page - 1) * pageSize)
-      .limit(pageSize)
-      .lean<
-        {
-          _id: unknown;
-          tripNumber: number;
-          requestId: unknown;
-          driverId?: unknown;
-          assignedDriver?: AssignedDriver | null;
-          date: string;
-          paymentStatus: string;
-          status: string;
-          rejectionReason?: string | null;
-          reviewedAt?: Date | string | null;
-          vehicleType: string;
-          pickup: GeoPoint;
-          dropoff: GeoPoint;
-          pickupTime: string;
-          arrivalTime: string;
-          priceEgp: number;
-          distanceKm: number;
-          durationMinutes: number;
-          createdAt: Date | string;
-        }[]
-      >(),
+    prisma.trip.count({ where }),
+    prisma.trip.findMany({
+      where,
+      orderBy: [{ date: "asc" }, { cycleIndex: "asc" }],
+      skip: (page - 1) * pageSize,
+      take: pageSize,
+    }),
   ]);
 
   const driverIds = Array.from(
     new Set(
       rawTrips
-        .map((trip) => (trip.driverId ? String(trip.driverId) : null))
+        .map((trip) => trip.driverId)
         .filter((id): id is string => Boolean(id)),
     ),
   );
   const assignedDriverEntries = await Promise.all(
     driverIds.map(
-      async (driverId) =>
-        [driverId, await buildAssignedDriver(driverId)] as const,
+      async (dId) => [dId, await buildAssignedDriver(dId)] as const,
     ),
   );
   const assignedDriverById = new Map(
     assignedDriverEntries
       .filter(([, assignedDriver]) => Boolean(assignedDriver))
-      .map(([driverId, assignedDriver]) => [driverId, assignedDriver]),
+      .map(([dId, assignedDriver]) => [dId, assignedDriver]),
   );
 
   const requestIds = Array.from(
-    new Set(rawTrips.flatMap((trip) => trip.requestId ? [String(trip.requestId)] : [])),
+    new Set(
+      rawTrips.flatMap((trip) => (trip.requestId ? [trip.requestId] : [])),
+    ),
   );
   const requests = requestIds.length
-    ? await RequestModel.find({ _id: { $in: requestIds } })
-    .select("amountEgp")
-    .lean<{ _id: unknown; amountEgp: number }[]>()
+    ? await prisma.request.findMany({
+        where: { id: { in: requestIds } },
+        select: { id: true, amountMinor: true },
+      })
     : [];
   const amountByRequestId = new Map(
-    requests.map((r) => [String(r._id), r.amountEgp]),
+    requests.map((r) => [r.id, fromMinor(r.amountMinor)]),
   );
 
   return {
     total,
     page,
-    rows: rawTrips.map((trip) => ({
-      id: String(trip._id),
-      tripNumber: trip.tripNumber,
-      requestId: trip.requestId ? String(trip.requestId) : String(trip._id),
-      isStandalone: trip.requestId == null,
-      date: trip.date,
-      paymentStatus: (trip.paymentStatus as PaymentStatus) ?? "pending",
-      status: (trip.status as TripStatus) ?? "pending_payment",
-      vehicleType: trip.vehicleType,
-      pickupAddress: trip.pickup?.address ?? "—",
-      dropoffAddress: trip.dropoff?.address ?? "—",
-      pickup:
-        typeof trip.pickup?.lat === "number"
-          ? { lat: trip.pickup.lat, lng: trip.pickup.lng }
+    rows: rawTrips.map((trip) => {
+      const priceEgp = fromMinor(trip.priceMinor);
+      const snapshotDriver = parseAssignedDriverJson(trip.assignedDriver);
+      return {
+        id: trip.id,
+        tripNumber: trip.tripNumber,
+        requestId: trip.requestId ?? trip.id,
+        isStandalone: trip.requestId == null,
+        date: trip.date,
+        paymentStatus: (trip.paymentStatus as PaymentStatus) ?? "pending",
+        status: (trip.status as TripStatus) ?? "pending_payment",
+        vehicleType: trip.vehicleType,
+        pickupAddress: trip.pickupAddress || "—",
+        dropoffAddress: trip.dropoffAddress || "—",
+        pickup: Number.isFinite(trip.pickupLat)
+          ? { lat: trip.pickupLat, lng: trip.pickupLng }
           : null,
-      dropoff:
-        typeof trip.dropoff?.lat === "number"
-          ? { lat: trip.dropoff.lat, lng: trip.dropoff.lng }
+        dropoff: Number.isFinite(trip.dropoffLat)
+          ? { lat: trip.dropoffLat, lng: trip.dropoffLng }
           : null,
-      pickupTime: trip.pickupTime,
-      arrivalTime: trip.arrivalTime,
-      priceEgp: trip.priceEgp,
-      distanceKm: trip.distanceKm,
-      durationMinutes: trip.durationMinutes,
-      bookingAmountEgp:
-        (trip.requestId
-          ? amountByRequestId.get(String(trip.requestId))
-          : undefined) ?? trip.priceEgp,
-      createdAt:
-        trip.createdAt instanceof Date
-          ? trip.createdAt.toISOString()
-          : String(trip.createdAt),
-      assignedDriver: trip.driverId
-        ? (trip.assignedDriver ??
-          assignedDriverById.get(String(trip.driverId)) ??
-          null)
-        : (trip.assignedDriver ?? null),
-    })),
+        pickupTime: trip.pickupTime,
+        arrivalTime: trip.arrivalTime,
+        priceEgp,
+        distanceKm: trip.distanceKm,
+        durationMinutes: trip.durationMinutes,
+        bookingAmountEgp:
+          (trip.requestId
+            ? amountByRequestId.get(trip.requestId)
+            : undefined) ?? priceEgp,
+        createdAt: trip.createdAt.toISOString(),
+        assignedDriver: trip.driverId
+          ? (snapshotDriver ?? assignedDriverById.get(trip.driverId) ?? null)
+          : snapshotDriver,
+      };
+    }),
   };
 }
 
@@ -366,169 +400,142 @@ export async function listUserTrips(
   page: number;
   totalRequests?: number;
 }> {
-  await connectDB();
-
-  const tripMatch: Record<string, unknown> = {
-    ...buildHistoryTripMatch(userId, {
-      tripNumber,
-      from: groupByRequest && tripNumber != null ? undefined : dateFrom,
-      to: groupByRequest && tripNumber != null ? undefined : dateTo,
-    }),
-    userId: new Types.ObjectId(userId),
-  };
-  if (paymentStatus) tripMatch.paymentStatus = paymentStatus;
-  if (vehicleType) tripMatch.vehicleType = vehicleType;
+  const tripWhere: Prisma.TripWhereInput = buildPrismaHistoryTripWhere(userId, {
+    tripNumber,
+    from: groupByRequest && tripNumber != null ? undefined : dateFrom,
+    to: groupByRequest && tripNumber != null ? undefined : dateTo,
+  });
+  if (paymentStatus) tripWhere.paymentStatus = paymentStatus;
+  if (vehicleType) tripWhere.vehicleType = vehicleType;
   if (statusGroup && STATUS_GROUPS[statusGroup]) {
-    tripMatch.status = { $in: STATUS_GROUPS[statusGroup] };
+    tripWhere.status = { in: [...STATUS_GROUPS[statusGroup]] };
   }
-
-  type UserTripListDocument = {
-    _id: unknown;
-    userId?: unknown;
-    tripNumber: number;
-    requestId: unknown;
-    driverId?: unknown;
-    rideId?: unknown;
-    date: string;
-    paymentStatus: string;
-    status: string;
-    rejectionReason?: string | null;
-    reviewedAt?: Date | string | null;
-    vehicleType: string;
-    pickup: GeoPoint;
-    dropoff: GeoPoint;
-    pickupTime: string;
-    arrivalTime: string;
-    priceEgp: number;
-    distanceKm: number;
-    durationMinutes: number;
-    createdAt: Date | string;
-    cancelledBy?: string;
-    cancelReason?: string;
-    cancellation?: {
-      refundStatus?: string;
-      refundAmount?: number;
-      reason?: string;
-    } | null;
-    noShowReviewRequestedAt?: Date | string | null;
-    privateRideOffer?: {
-      vehicleType: "private_car" | "taxi_private";
-      priceEgp: number;
-      offeredAt?: Date | string | null;
-      expiresAt?: Date | string | null;
-    } | null;
-  };
 
   let total: number;
   let totalRequests: number | undefined;
-  let rawTrips: UserTripListDocument[];
+  let rawTrips: Awaited<ReturnType<typeof prisma.trip.findMany>>;
+
   if (groupByRequest) {
-    const [matchedTripCount, matchingRequestIds] = await Promise.all([
-      Trip.countDocuments(tripMatch),
-      Trip.distinct("requestId", tripMatch),
+    const [matchedTripCount, distinctRequestRows] = await Promise.all([
+      prisma.trip.count({ where: tripWhere }),
+      prisma.trip.findMany({
+        where: { ...tripWhere, requestId: { not: null } },
+        distinct: ["requestId"],
+        select: { requestId: true },
+      }),
     ]);
     total = matchedTripCount;
-    let scopedRequestIds = matchingRequestIds.filter(
-      (requestId): requestId is NonNullable<typeof requestId> =>
-        requestId !== null && requestId !== undefined,
-    );
-    const standaloneMatch: Record<string, unknown> = {
-      ...tripMatch,
+    let scopedRequestIds = distinctRequestRows
+      .map((row) => row.requestId)
+      .filter((id): id is string => id !== null);
+
+    const standaloneWhere: Prisma.TripWhereInput = {
+      ...tripWhere,
       requestId: null,
     };
+
     if (tripNumber != null && (dateFrom || dateTo)) {
-      const dateMatch = {
-        ...buildHistoryTripMatch(userId, { from: dateFrom, to: dateTo }),
-        userId: new Types.ObjectId(userId),
-      };
-      const [dateRequestIds, dateStandaloneIds] = await Promise.all([
-        Trip.distinct("requestId", dateMatch),
-        Trip.distinct("_id", {
-          ...dateMatch,
-          ...tripMatch,
-          requestId: null,
+      const dateWhere = buildPrismaHistoryTripWhere(userId, {
+        from: dateFrom,
+        to: dateTo,
+      });
+      const [dateRequestRows, dateStandaloneRows] = await Promise.all([
+        prisma.trip.findMany({
+          where: { ...dateWhere, requestId: { not: null } },
+          distinct: ["requestId"],
+          select: { requestId: true },
+        }),
+        prisma.trip.findMany({
+          where: {
+            AND: [dateWhere, tripWhere, { requestId: null }],
+          },
+          select: { id: true },
         }),
       ]);
-      const dateRequestIdSet = new Set(dateRequestIds.map(String));
-      scopedRequestIds = matchingRequestIds.filter((requestId) =>
-        requestId != null && dateRequestIdSet.has(String(requestId)),
+      const dateRequestIdSet = new Set(
+        dateRequestRows
+          .map((row) => row.requestId)
+          .filter((id): id is string => id !== null),
       );
-      standaloneMatch._id = { $in: dateStandaloneIds };
+      scopedRequestIds = scopedRequestIds.filter((reqId) =>
+        dateRequestIdSet.has(reqId),
+      );
+      standaloneWhere.id = { in: dateStandaloneRows.map((row) => row.id) };
     }
-    const candidateLimit = fetchAll ? 0 : page * pageSize;
-    const requestQuery = scopedRequestIds.length
-      ? RequestModel.find({
-          _id: { $in: scopedRequestIds },
-          userId: new Types.ObjectId(userId),
-        })
-          .select("_id createdAt")
-          .sort({ createdAt: -1 })
-      : null;
-    const standaloneQuery = Trip.find(standaloneMatch)
-      .select("_id createdAt")
-      .sort({ createdAt: -1 });
-    if (candidateLimit > 0) {
-      requestQuery?.limit(candidateLimit);
-      standaloneQuery.limit(candidateLimit);
-    }
+
+    const candidateLimit = fetchAll ? undefined : page * pageSize;
     const [requestCandidates, standaloneCandidates, standaloneCount] =
       await Promise.all([
-        requestQuery
-          ? requestQuery.lean<{ _id: Types.ObjectId; createdAt: Date | string }[]>()
+        scopedRequestIds.length
+          ? prisma.request.findMany({
+              where: { id: { in: scopedRequestIds }, userId },
+              select: { id: true, createdAt: true },
+              orderBy: { createdAt: "desc" },
+              ...(candidateLimit ? { take: candidateLimit } : {}),
+            })
           : Promise.resolve([]),
-        standaloneQuery.lean<{ _id: Types.ObjectId; createdAt: Date | string }[]>(),
-        Trip.countDocuments(standaloneMatch),
+        prisma.trip.findMany({
+          where: standaloneWhere,
+          select: { id: true, createdAt: true },
+          orderBy: { createdAt: "desc" },
+          ...(candidateLimit ? { take: candidateLimit } : {}),
+        }),
+        prisma.trip.count({ where: standaloneWhere }),
       ]);
+
     const requestGroups = requestCandidates.map((request) => ({
       kind: "request" as const,
-      id: String(request._id),
+      id: request.id,
       createdAt: request.createdAt,
     }));
     const standaloneGroups = standaloneCandidates.map((trip) => ({
       kind: "trip" as const,
-      id: String(trip._id),
+      id: trip.id,
       createdAt: trip.createdAt,
     }));
     const sortedGroups = [...requestGroups, ...standaloneGroups].sort(
-      (left, right) =>
-        new Date(right.createdAt).getTime() -
-        new Date(left.createdAt).getTime(),
+      (left, right) => right.createdAt.getTime() - left.createdAt.getTime(),
     );
     const selectedGroups = fetchAll
       ? sortedGroups
       : sortedGroups.slice((page - 1) * pageSize, page * pageSize);
     const pageRequestIds = selectedGroups
       .filter((group) => group.kind === "request")
-      .map((group) => new Types.ObjectId(group.id));
+      .map((group) => group.id);
     const pageStandaloneIds = selectedGroups
       .filter((group) => group.kind === "trip")
-      .map((group) => new Types.ObjectId(group.id));
+      .map((group) => group.id);
     totalRequests = scopedRequestIds.length + standaloneCount;
 
-    const selectedTripConditions: Record<string, unknown>[] = [];
+    const selectedTripConditions: Prisma.TripWhereInput[] = [];
     if (pageRequestIds.length) {
-      selectedTripConditions.push({ requestId: { $in: pageRequestIds } });
+      selectedTripConditions.push({ requestId: { in: pageRequestIds } });
     }
     if (pageStandaloneIds.length) {
       selectedTripConditions.push({
-        _id: { $in: pageStandaloneIds },
+        id: { in: pageStandaloneIds },
         requestId: null,
       });
     }
     rawTrips = selectedTripConditions.length
-      ? await Trip.find({
-          userId: new Types.ObjectId(userId),
-          $or: selectedTripConditions,
+      ? await prisma.trip.findMany({
+          where: {
+            userId,
+            OR: selectedTripConditions,
+          },
+          orderBy: [{ date: "asc" }, { cycleIndex: "asc" }],
         })
-          .sort({ date: 1, cycleIndex: 1 })
-          .lean<UserTripListDocument[]>()
       : [];
   } else {
-    const tripsQuery = Trip.find(tripMatch).sort({ date: 1, cycleIndex: 1 });
-    if (!fetchAll) tripsQuery.skip((page - 1) * pageSize).limit(pageSize);
     const [tripCount, trips] = await Promise.all([
-      Trip.countDocuments(tripMatch),
-      tripsQuery.lean<UserTripListDocument[]>(),
+      prisma.trip.count({ where: tripWhere }),
+      prisma.trip.findMany({
+        where: tripWhere,
+        orderBy: [{ date: "asc" }, { cycleIndex: "asc" }],
+        ...(!fetchAll
+          ? { skip: (page - 1) * pageSize, take: pageSize }
+          : {}),
+      }),
     ]);
     total = tripCount;
     rawTrips = trips;
@@ -537,99 +544,113 @@ export async function listUserTrips(
   const driverIds = Array.from(
     new Set(
       rawTrips
-        .map((trip) => (trip.driverId ? String(trip.driverId) : null))
+        .map((trip) => trip.driverId)
         .filter((id): id is string => Boolean(id)),
     ),
   );
   const assignedDriverEntries = await Promise.all(
     driverIds.map(
-      async (driverId) =>
-        [driverId, await buildAssignedDriver(driverId)] as const,
+      async (dId) => [dId, await buildAssignedDriver(dId)] as const,
     ),
   );
   const assignedDriverById = new Map(
     assignedDriverEntries
       .filter(([, assignedDriver]) => Boolean(assignedDriver))
-      .map(([driverId, assignedDriver]) => [driverId, assignedDriver]),
+      .map(([dId, assignedDriver]) => [dId, assignedDriver]),
   );
 
   const rideIds = Array.from(
-    new Set(rawTrips.map((trip) => trip.rideId).filter(Boolean).map(String)),
+    new Set(
+      rawTrips
+        .map((trip) => trip.rideId)
+        .filter((id): id is string => Boolean(id)),
+    ),
   );
   const rides = rideIds.length
-    ? await Ride.find({ _id: { $in: rideIds } })
-        .select("_id driverId status passengers.tripId passengers.status")
-        .lean<{
-          _id: unknown;
-          driverId?: unknown;
-          status?: string;
-          passengers?: { tripId?: unknown; status?: string }[];
-        }[]>()
+    ? await prisma.ride.findMany({
+        where: { id: { in: rideIds } },
+        select: {
+          id: true,
+          driverId: true,
+          status: true,
+          passengers: { select: { tripId: true, status: true } },
+        },
+      })
     : [];
-  const rideById = new Map(rides.map((ride) => [String(ride._id), ride]));
+  const rideById = new Map(
+    rides.map((ride) => [ride.id, { ...ride, _id: ride.id }]),
+  );
   const currentRideDriverIds = Array.from(
-    new Set(rides.map((ride) => ride.driverId).filter(Boolean).map(String)),
+    new Set(
+      rides
+        .map((ride) => ride.driverId)
+        .filter((id): id is string => Boolean(id)),
+    ),
   );
   const currentDriverUsers = currentRideDriverIds.length
-    ? await User.find({ _id: { $in: currentRideDriverIds } })
-        .select("_id phone")
-        .lean<{ _id: unknown; phone?: string }[]>()
+    ? await prisma.user.findMany({
+        where: { id: { in: currentRideDriverIds } },
+        select: { id: true, phone: true },
+      })
     : [];
   const currentPhoneByDriverId = new Map(
-    currentDriverUsers.map((driver) => [String(driver._id), driver.phone]),
+    currentDriverUsers.map((driver) => [driver.id, driver.phone]),
   );
 
   const requestIds = Array.from(
-    new Set(rawTrips.flatMap((trip) => trip.requestId ? [String(trip.requestId)] : [])),
+    new Set(
+      rawTrips.flatMap((trip) => (trip.requestId ? [trip.requestId] : [])),
+    ),
   );
   const requests = requestIds.length
-    ? await RequestModel.find({
-        _id: { $in: requestIds },
-        userId: new Types.ObjectId(userId),
+    ? await prisma.request.findMany({
+        where: { id: { in: requestIds }, userId },
+        select: {
+          id: true,
+          amountMinor: true,
+          status: true,
+          paymentStatus: true,
+          rejectionReason: true,
+          reviewedAt: true,
+        },
       })
-        .select("amountEgp status paymentStatus rejectionReason reviewedAt")
-        .lean<
-      {
-        _id: unknown;
-        amountEgp: number;
-        status: BookingStatus;
-        paymentStatus: PaymentStatus;
-        rejectionReason?: string | null;
-        reviewedAt?: Date | null;
-      }[]
-        >()
     : [];
   const amountByRequestId = new Map(
-    requests.map((r) => [String(r._id), r.amountEgp]),
+    requests.map((r) => [r.id, fromMinor(r.amountMinor)]),
   );
-  const requestById = new Map(requests.map((request) => [String(request._id), request]));
+  const requestById = new Map(requests.map((request) => [request.id, request]));
   const requestTrips = requestIds.length
-    ? await Trip.find({ requestId: { $in: requestIds } })
-        .select("requestId date pickupTime")
-        .lean<{ requestId: unknown; date: string; pickupTime: string }[]>()
+    ? await prisma.trip.findMany({
+        where: { requestId: { in: requestIds } },
+        select: { requestId: true, date: true, pickupTime: true },
+      })
     : [];
   const nowCairo = getCairoNowParts();
   const hasPastTripByRequestId = new Map<string, boolean>();
   for (const trip of requestTrips) {
-    const requestId = String(trip.requestId);
+    if (!trip.requestId) continue;
     if (
-      hasPastPickup([{ date: trip.date, pickupTime: trip.pickupTime }], nowCairo)
+      hasPastPickup(
+        [{ date: trip.date, pickupTime: trip.pickupTime }],
+        nowCairo,
+      )
     ) {
-      hasPastTripByRequestId.set(requestId, true);
+      hasPastTripByRequestId.set(trip.requestId, true);
     }
   }
 
   const completedTripIds = rawTrips
     .filter((trip) => trip.status === "completed")
-    .map((trip) => trip._id);
+    .map((trip) => trip.id);
   const ratings = completedTripIds.length
-    ? await Rating.find({ tripId: { $in: completedTripIds } })
-        .select("tripId driverRating carRating")
-        .lean<{ tripId: unknown; driverRating: number; carRating: number }[]>()
+    ? await prisma.rating.findMany({
+        where: { tripId: { in: completedTripIds } },
+        select: { tripId: true, driverRating: true, carRating: true },
+      })
     : [];
   const ratingByTripId = new Map(
     ratings.map((r) => [
-      String(r.tripId),
+      r.tripId,
       { driverRating: r.driverRating, carRating: r.carRating },
     ]),
   );
@@ -639,86 +660,90 @@ export async function listUserTrips(
     ...(totalRequests !== undefined ? { totalRequests } : {}),
     page,
     rows: rawTrips.map((trip) => {
-      const requestId = trip.requestId
-        ? String(trip.requestId)
-        : String(trip._id);
+      const requestId = trip.requestId ?? trip.id;
       const isStandalone = trip.requestId == null;
       const parentRequest = requestById.get(requestId);
+      const priceEgp = fromMinor(trip.priceMinor);
       return {
-      id: String(trip._id),
-      tripNumber: trip.tripNumber,
-      requestId,
-      isStandalone,
-      date: trip.date,
-      paymentStatus: (trip.paymentStatus as PaymentStatus) ?? "pending",
-      status: (trip.status as TripStatus) ?? "pending_payment",
-      privateRideOffer: serializePrivateRideOffer(trip.privateRideOffer),
-      vehicleType: trip.vehicleType,
-      pickupAddress: trip.pickup?.address ?? "—",
-      dropoffAddress: trip.dropoff?.address ?? "—",
-      pickup:
-        typeof trip.pickup?.lat === "number"
-          ? { lat: trip.pickup.lat, lng: trip.pickup.lng }
+        id: trip.id,
+        tripNumber: trip.tripNumber,
+        requestId,
+        isStandalone,
+        date: trip.date,
+        paymentStatus: (trip.paymentStatus as PaymentStatus) ?? "pending",
+        status: (trip.status as TripStatus) ?? "pending_payment",
+        privateRideOffer: serializePrivateRideOffer(
+          parsePrivateRideOfferJson(trip.privateRideOffer),
+        ),
+        vehicleType: trip.vehicleType,
+        pickupAddress: trip.pickupAddress || "—",
+        dropoffAddress: trip.dropoffAddress || "—",
+        pickup: Number.isFinite(trip.pickupLat)
+          ? { lat: trip.pickupLat, lng: trip.pickupLng }
           : null,
-      dropoff:
-        typeof trip.dropoff?.lat === "number"
-          ? { lat: trip.dropoff.lat, lng: trip.dropoff.lng }
+        dropoff: Number.isFinite(trip.dropoffLat)
+          ? { lat: trip.dropoffLat, lng: trip.dropoffLng }
           : null,
-      pickupTime: trip.pickupTime,
-      arrivalTime: trip.arrivalTime,
-      priceEgp: trip.priceEgp,
-      distanceKm: trip.distanceKm,
-      durationMinutes: trip.durationMinutes,
-      bookingAmountEgp:
-        (trip.requestId ? amountByRequestId.get(requestId) : undefined) ??
-        trip.priceEgp,
-      parentRequestStatus: parentRequest?.status,
-      parentPaymentStatus: parentRequest?.paymentStatus,
-      rejectionReason: isStandalone
-        ? trip.rejectionReason ?? null
-        : parentRequest?.rejectionReason ?? null,
-      reviewedAt: isStandalone
-        ? trip.reviewedAt instanceof Date
-          ? trip.reviewedAt.toISOString()
-          : trip.reviewedAt ?? null
-        : parentRequest?.reviewedAt?.toISOString() ?? null,
-      hasPastTrip: trip.requestId
-        ? hasPastTripByRequestId.get(requestId) ?? false
-        : hasPastPickup(
-            [{ date: trip.date, pickupTime: trip.pickupTime }],
-            nowCairo,
-          ),
-      cancelledBy: trip.cancelledBy,
-      cancelReason: trip.cancelReason,
-      cancellation: trip.cancellation,
-      noShowReviewRequestedAt:
-        trip.noShowReviewRequestedAt instanceof Date
-          ? trip.noShowReviewRequestedAt.toISOString()
-          : typeof trip.noShowReviewRequestedAt === "string"
-            ? trip.noShowReviewRequestedAt
-            : null,
-      createdAt:
-        trip.createdAt instanceof Date
-          ? trip.createdAt.toISOString()
-          : String(trip.createdAt),
-      assignedDriver: (() => {
-        const driver = trip.driverId
-          ? assignedDriverById.get(String(trip.driverId)) ?? null
-          : null;
-        const ride = trip.rideId
-          ? rideById.get(String(trip.rideId)) ?? null
-          : null;
-        const visibility = canPassengerSeeDriverPhone({
-          userId,
-          trip,
-          ride,
-        });
-        const currentPhone = ride?.driverId
-          ? currentPhoneByDriverId.get(String(ride.driverId))
-          : undefined;
-        return serializePassengerAssignedDriver(driver, visibility, currentPhone) ?? null;
-      })(),
-      rating: ratingByTripId.get(String(trip._id)) ?? null,
+        pickupTime: trip.pickupTime,
+        arrivalTime: trip.arrivalTime,
+        priceEgp,
+        distanceKm: trip.distanceKm,
+        durationMinutes: trip.durationMinutes,
+        bookingAmountEgp:
+          (trip.requestId ? amountByRequestId.get(requestId) : undefined) ??
+          priceEgp,
+        parentRequestStatus: parentRequest?.status as BookingStatus | undefined,
+        parentPaymentStatus: parentRequest?.paymentStatus as
+          | PaymentStatus
+          | undefined,
+        rejectionReason: isStandalone
+          ? (trip.rejectionReason ?? null)
+          : (parentRequest?.rejectionReason ?? null),
+        reviewedAt: isStandalone
+          ? (trip.reviewedAt?.toISOString() ?? null)
+          : (parentRequest?.reviewedAt?.toISOString() ?? null),
+        hasPastTrip: trip.requestId
+          ? (hasPastTripByRequestId.get(requestId) ?? false)
+          : hasPastPickup(
+              [{ date: trip.date, pickupTime: trip.pickupTime }],
+              nowCairo,
+            ),
+        cancelledBy: trip.cancelledBy ?? undefined,
+        cancelReason: trip.cancelReason ?? undefined,
+        cancellation: parseCancellationJson(trip.cancellation),
+        noShowReviewRequestedAt:
+          trip.noShowReviewRequestedAt?.toISOString() ?? null,
+        createdAt: trip.createdAt.toISOString(),
+        assignedDriver: (() => {
+          const driver = trip.driverId
+            ? (assignedDriverById.get(trip.driverId) ?? null)
+            : null;
+          const ride = trip.rideId
+            ? (rideById.get(trip.rideId) ?? null)
+            : null;
+          const visibility = canPassengerSeeDriverPhone({
+            userId,
+            trip: {
+              _id: trip.id,
+              userId: trip.userId,
+              driverId: trip.driverId,
+              rideId: trip.rideId,
+              status: trip.status,
+            },
+            ride,
+          });
+          const currentPhone = ride?.driverId
+            ? currentPhoneByDriverId.get(ride.driverId)
+            : undefined;
+          return (
+            serializePassengerAssignedDriver(
+              driver,
+              visibility,
+              currentPhone,
+            ) ?? null
+          );
+        })(),
+        rating: ratingByTripId.get(trip.id) ?? null,
       };
     }),
   };
@@ -796,116 +821,80 @@ export async function getDriverTrip(
   driverId: string,
   tripId: string,
 ): Promise<UserTripDetail | null> {
-  if (!Types.ObjectId.isValid(tripId)) return null;
+  if (!isValidEntityId(tripId) || !isValidEntityId(driverId)) return null;
 
-  await connectDB();
-  const trip = await Trip.findOne({
-    _id: tripId,
-    driverId: new Types.ObjectId(driverId),
-  }).lean<{
-    _id: unknown;
-    userId?: unknown;
-    tripNumber: number;
-    requestId: unknown;
-    driverId?: unknown;
-    date: string;
-    cycleIndex: number;
-    pickup: GeoPoint;
-    dropoff: GeoPoint;
-    vehicleType: string;
-    rideType: string;
-    arrivalTime: string;
-    pickupTime: string;
-    distanceKm: number;
-    durationMinutes: number;
-    priceEgp: number;
-    extraPassengers: number;
-    pickupStation?: StationSelection;
-    dropoffStation?: StationSelection;
-    walkingMinToStation?: number;
-    walkingMinFromStation?: number;
-    pickupStationOptions?: StationOption[];
-    dropoffStationOptions?: StationOption[];
-    passengers: {
-      sameAsMain: boolean;
-      pickup?: GeoPoint | null;
-      dropoff?: GeoPoint | null;
-    }[];
-    numberOfPassengers: number;
-    stops: {
-      point: GeoPoint;
-      alighting: number;
-      boarding: number;
-      waitingMinutes: number;
-    }[];
-    paymentStatus: string;
-    status: string;
-    rejectionReason?: string | null;
-    reviewedAt?: Date | string | null;
-    noShowReviewRequestedAt?: Date | string | null;
-    privateRideOffer?: {
-      vehicleType: "private_car" | "taxi_private";
-      priceEgp: number;
-      offeredAt?: Date | string | null;
-      expiresAt?: Date | string | null;
-    } | null;
-    cancelledBy?: string;
-    cancelReason?: string;
-    cancellation?: {
-      refundStatus?: string;
-      refundAmount?: number;
-      reason?: string;
-    } | null;
-    createdAt: Date | string;
-  }>();
+  const row = await prisma.trip.findFirst({
+    where: { id: tripId, driverId },
+    include: tripInclude,
+  });
+  if (!row) return null;
 
-  if (!trip) return null;
+  const dto = mapTripToDto(row);
 
-  const parentRequest = trip.requestId
-    ? await RequestModel.findById(trip.requestId)
-        .select("amountEgp status paymentStatus rejectionReason")
-        .lean<{
-          amountEgp: number;
-          status: BookingStatus;
-          paymentStatus: PaymentStatus;
-          rejectionReason?: string | null;
-        } | null>()
-    : null;
-
-  const assignedDriver = trip.driverId
-    ? await buildAssignedDriver(trip.driverId)
-    : null;
+  const [parentRequest, assignedDriver] = await Promise.all([
+    row.requestId
+      ? prisma.request.findUnique({
+          where: { id: row.requestId },
+          select: {
+            amountMinor: true,
+            status: true,
+            paymentStatus: true,
+            rejectionReason: true,
+          },
+        })
+      : Promise.resolve(null),
+    row.driverId ? buildAssignedDriver(row.driverId) : Promise.resolve(null),
+  ]);
 
   return {
-    ...trip,
-    id: String(trip._id),
-    requestId: trip.requestId ? String(trip.requestId) : String(trip._id),
-    isStandalone: trip.requestId == null,
-    requestAmountEgp: parentRequest?.amountEgp ?? trip.priceEgp,
-    privateRideOffer: serializePrivateRideOffer(trip.privateRideOffer),
-    parentRequestStatus: parentRequest?.status,
-    parentPaymentStatus: parentRequest?.paymentStatus,
+    ...dto,
+    id: row.id,
+    requestId: row.requestId ?? row.id,
+    isStandalone: row.requestId == null,
+    requestAmountEgp: parentRequest
+      ? fromMinor(parentRequest.amountMinor)
+      : dto.priceEgp,
+    privateRideOffer: serializePrivateRideOffer(
+      parsePrivateRideOfferJson(row.privateRideOffer),
+    ),
+    parentRequestStatus: parentRequest?.status as BookingStatus | undefined,
+    parentPaymentStatus: parentRequest?.paymentStatus as
+      | PaymentStatus
+      | undefined,
     rejectionReason:
-      (trip.requestId ? parentRequest?.rejectionReason : trip.rejectionReason) ??
+      (row.requestId ? parentRequest?.rejectionReason : row.rejectionReason) ??
       null,
-    reviewedAt: trip.requestId
-      ? null
-      : trip.reviewedAt instanceof Date
-        ? trip.reviewedAt.toISOString()
-        : trip.reviewedAt ?? null,
+    reviewedAt: row.requestId ? null : (row.reviewedAt?.toISOString() ?? null),
     noShowReviewRequestedAt:
-      trip.noShowReviewRequestedAt instanceof Date
-        ? trip.noShowReviewRequestedAt.toISOString()
-        : typeof trip.noShowReviewRequestedAt === "string"
-          ? trip.noShowReviewRequestedAt
-          : null,
-    paymentStatus: (trip.paymentStatus as PaymentStatus) ?? "pending",
-    pickupStationOptions: trip.pickupStationOptions ?? [],
-    dropoffStationOptions: trip.dropoffStationOptions ?? [],
-    createdAt:
-      trip.createdAt instanceof Date
-        ? trip.createdAt.toISOString()
-        : String(trip.createdAt),
+      row.noShowReviewRequestedAt?.toISOString() ?? null,
+    cancelledBy: row.cancelledBy ?? undefined,
+    cancelReason: row.cancelReason ?? undefined,
+    cancellation: parseCancellationJson(row.cancellation),
+    pickupStation: (row.pickupStation as StationSelection | null) ?? undefined,
+    dropoffStation:
+      (row.dropoffStation as StationSelection | null) ?? undefined,
+    walkingMinToStation: row.walkingMinToStation ?? undefined,
+    walkingMinFromStation: row.walkingMinFromStation ?? undefined,
+    pickupStationOptions: Array.isArray(row.pickupStationOptions)
+      ? (row.pickupStationOptions as unknown as StationOption[])
+      : [],
+    dropoffStationOptions: Array.isArray(row.dropoffStationOptions)
+      ? (row.dropoffStationOptions as unknown as StationOption[])
+      : [],
+    passengers: dto.passengers.map((p) => ({
+      sameAsMain: p.sameAsMain,
+      pickup: parseGeoPointJson(p.pickup),
+      dropoff: parseGeoPointJson(p.dropoff),
+    })),
+    stops: dto.stops.map((s) => ({
+      point: s.point,
+      alighting: s.alighting,
+      boarding: s.boarding,
+      waitingMinutes: s.waitingMinutes,
+    })),
+    rideId: row.rideId ?? undefined,
+    paymentStatus: (row.paymentStatus as PaymentStatus) ?? "pending",
+    createdAt: row.createdAt.toISOString(),
     assignedDriver,
   };
 }
@@ -915,145 +904,97 @@ export async function getUserTrip(
   tripId: string,
   includeSiblingTrips = false,
 ): Promise<UserTripDetail | null> {
-  if (!Types.ObjectId.isValid(tripId)) return null;
+  if (!isValidEntityId(tripId) || !isValidEntityId(userId)) return null;
 
-  await connectDB();
-  const trip = await Trip.findOne({
-    _id: tripId,
-    userId: new Types.ObjectId(userId),
-  }).lean<{
-    _id: unknown;
-    userId?: unknown;
-    tripNumber: number;
-    requestId: unknown;
-    driverId?: unknown;
-    date: string;
-    cycleIndex: number;
-    pickup: GeoPoint;
-    dropoff: GeoPoint;
-    vehicleType: string;
-    rideType: string;
-    arrivalTime: string;
-    pickupTime: string;
-    distanceKm: number;
-    durationMinutes: number;
-    priceEgp: number;
-    extraPassengers: number;
-    pickupStation?: StationSelection;
-    dropoffStation?: StationSelection;
-    seatNumbers?: number[];
-    rideId?: unknown;
-    walkingMinToStation?: number;
-    walkingMinFromStation?: number;
-    pickupStationOptions?: StationOption[];
-    dropoffStationOptions?: StationOption[];
-    passengers: {
-      sameAsMain: boolean;
-      pickup?: GeoPoint | null;
-      dropoff?: GeoPoint | null;
-    }[];
-    numberOfPassengers: number;
-    stops: {
-      point: GeoPoint;
-      alighting: number;
-      boarding: number;
-      waitingMinutes: number;
-    }[];
-    paymentStatus: string;
-    status: string;
-    rejectionReason?: string | null;
-    reviewedAt?: Date | string | null;
-    cancelledBy?: string;
-    cancelReason?: string;
-    cancellation?: {
-      refundStatus?: string;
-      refundAmount?: number;
-      reason?: string;
-    } | null;
-    privateRideOffer?: {
-      vehicleType: "private_car" | "taxi_private";
-      priceEgp: number;
-      offeredAt?: Date | string | null;
-      expiresAt?: Date | string | null;
-      offeredBy?: unknown;
-      respondedAt?: Date | string | null;
-      decision?: "accepted" | "cancelled" | "expired";
-    } | null;
-    createdAt: Date | string;
-  }>();
+  const row = await prisma.trip.findFirst({
+    where: { id: tripId, userId },
+    include: tripInclude,
+  });
+  if (!row) return null;
 
-  if (!trip) return null;
+  const dto = mapTripToDto(row);
 
-  const parentRequest = includeSiblingTrips && trip.requestId
-    ? await RequestModel.findOne({
-        _id: trip.requestId,
-        userId: new Types.ObjectId(userId),
-      })
-        .select("amountEgp status paymentStatus rejectionReason reviewedAt")
-        .lean<{
-          amountEgp: number;
-          status: BookingStatus;
-          paymentStatus: PaymentStatus;
-          rejectionReason?: string | null;
-          reviewedAt?: Date | null;
-        } | null>()
+  const [parentRequest, requestTrips, paymentRow, assignedDriver, rideForPhone] =
+    await Promise.all([
+      includeSiblingTrips && row.requestId
+        ? prisma.request.findFirst({
+            where: { id: row.requestId, userId },
+            select: {
+              amountMinor: true,
+              status: true,
+              paymentStatus: true,
+              rejectionReason: true,
+              reviewedAt: true,
+            },
+          })
+        : Promise.resolve(null),
+      includeSiblingTrips && row.requestId
+        ? prisma.trip.findMany({
+            where: { requestId: row.requestId, userId },
+            select: {
+              id: true,
+              date: true,
+              pickupTime: true,
+              cycleIndex: true,
+            },
+            orderBy: [{ date: "asc" }, { cycleIndex: "asc" }],
+          })
+        : Promise.resolve([]),
+      includeSiblingTrips
+        ? prisma.payment.findFirst({
+            where: { bookingId: row.requestId ?? row.id, userId },
+            select: { walletAmountMinor: true, gatewayAmountMinor: true },
+            orderBy: { createdAt: "desc" },
+          })
+        : Promise.resolve(null),
+      row.driverId ? buildAssignedDriver(row.driverId) : Promise.resolve(null),
+      row.rideId
+        ? prisma.ride.findUnique({
+            where: { id: row.rideId },
+            select: {
+              id: true,
+              driverId: true,
+              status: true,
+              passengers: { select: { tripId: true, status: true } },
+            },
+          })
+        : Promise.resolve(null),
+    ]);
+
+  const paymentBreakdown = paymentRow
+    ? {
+        walletAmountEgp: fromMinor(paymentRow.walletAmountMinor),
+        gatewayAmountEgp: fromMinor(paymentRow.gatewayAmountMinor),
+      }
     : null;
-  const requestTrips = includeSiblingTrips && trip.requestId
-    ? await Trip.find({
-        requestId: trip.requestId,
-        userId: new Types.ObjectId(userId),
-      })
-        .select("_id date pickupTime cycleIndex")
-        .sort({ date: 1, cycleIndex: 1 })
-        .lean<{
-          _id: unknown;
-          date: string;
-          pickupTime: string;
-          cycleIndex: number;
-        }[]>()
-    : [];
-  const paymentBreakdown = includeSiblingTrips
-    ? await Payment.findOne({
-        bookingId: trip.requestId ?? trip._id,
-        userId: new Types.ObjectId(userId),
-      })
-        .select("walletAmountEgp gatewayAmountEgp")
-        .sort({ createdAt: -1 })
-        .lean<{ walletAmountEgp: number; gatewayAmountEgp: number } | null>()
-    : null;
-  const hasPastTrip = trip.requestId
-    ? hasPastPickup(requestTrips, getCairoNowParts())
+
+  const nowCairo = getCairoNowParts();
+  const hasPastTrip = row.requestId
+    ? hasPastPickup(requestTrips, nowCairo)
     : hasPastPickup(
-        [{ date: trip.date, pickupTime: trip.pickupTime }],
-        getCairoNowParts(),
+        [{ date: row.date, pickupTime: row.pickupTime }],
+        nowCairo,
       );
   const otherTrips = requestTrips.filter(
-    (requestTrip) => String(requestTrip._id) !== String(trip._id),
+    (requestTrip) => requestTrip.id !== row.id,
   );
 
-  const assignedDriver = trip.driverId
-    ? await buildAssignedDriver(trip.driverId)
-    : null;
-
-  const rideForPhone = trip.rideId
-    ? await Ride.findById(trip.rideId)
-        .select("_id driverId status passengers.tripId passengers.status")
-        .lean<{
-          _id: unknown;
-          driverId?: unknown;
-          status?: string;
-          passengers?: { tripId?: unknown; status?: string }[];
-        } | null>()
-    : null;
   const currentDriver = rideForPhone?.driverId
-    ? await User.findById(rideForPhone.driverId)
-        .select("phone")
-        .lean<{ phone?: string } | null>()
+    ? await prisma.user.findUnique({
+        where: { id: rideForPhone.driverId },
+        select: { phone: true },
+      })
     : null;
   const passengerPhoneVisibility = canPassengerSeeDriverPhone({
     userId,
-    trip,
-    ride: rideForPhone,
+    trip: {
+      _id: row.id,
+      userId: row.userId,
+      driverId: row.driverId,
+      rideId: row.rideId,
+      status: row.status,
+    },
+    ride: rideForPhone ? { ...rideForPhone, _id: rideForPhone.id } : null,
   });
   const passengerAssignedDriver = serializePassengerAssignedDriver(
     assignedDriver,
@@ -1062,53 +1003,78 @@ export async function getUserTrip(
   );
 
   const { getRideById } = await import("./rideService");
-  const rideDetails = trip.rideId
-    ? await getRideById(String(trip.rideId))
-    : null;
-
-  const rating =
-    trip.status === "completed"
-      ? await Rating.findOne({ tripId: trip._id })
-          .select("driverRating carRating")
-          .lean<{ driverRating: number; carRating: number } | null>()
-      : null;
+  const [rideDetails, rating] = await Promise.all([
+    row.rideId ? getRideById(row.rideId) : Promise.resolve(null),
+    row.status === "completed"
+      ? prisma.rating.findUnique({
+          where: { tripId: row.id },
+          select: { driverRating: true, carRating: true },
+        })
+      : Promise.resolve(null),
+  ]);
 
   return {
-    ...trip,
-    id: String(trip._id),
-    requestId: trip.requestId ? String(trip.requestId) : String(trip._id),
-    isStandalone: trip.requestId == null,
-    requestAmountEgp: parentRequest?.amountEgp ?? trip.priceEgp,
+    ...dto,
+    id: row.id,
+    requestId: row.requestId ?? row.id,
+    isStandalone: row.requestId == null,
+    requestAmountEgp: parentRequest
+      ? fromMinor(parentRequest.amountMinor)
+      : dto.priceEgp,
     paymentBreakdown,
-    privateRideOffer: serializePrivateRideOffer(trip.privateRideOffer),
-    parentRequestStatus: parentRequest?.status,
-    parentPaymentStatus: parentRequest?.paymentStatus,
-    rejectionReason: trip.requestId
-      ? parentRequest?.rejectionReason ?? null
-      : trip.rejectionReason ?? null,
-    reviewedAt: trip.requestId
-      ? parentRequest?.reviewedAt?.toISOString() ?? null
-      : trip.reviewedAt instanceof Date
-        ? trip.reviewedAt.toISOString()
-        : trip.reviewedAt ?? null,
+    privateRideOffer: serializePrivateRideOffer(
+      parsePrivateRideOfferJson(row.privateRideOffer),
+    ),
+    parentRequestStatus: parentRequest?.status as BookingStatus | undefined,
+    parentPaymentStatus: parentRequest?.paymentStatus as
+      | PaymentStatus
+      | undefined,
+    rejectionReason: row.requestId
+      ? (parentRequest?.rejectionReason ?? null)
+      : (row.rejectionReason ?? null),
+    reviewedAt: row.requestId
+      ? (parentRequest?.reviewedAt?.toISOString() ?? null)
+      : (row.reviewedAt?.toISOString() ?? null),
+    noShowReviewRequestedAt:
+      row.noShowReviewRequestedAt?.toISOString() ?? null,
     hasPastTrip,
     otherTrips: otherTrips.map((otherTrip) => ({
-      id: String(otherTrip._id),
+      id: otherTrip.id,
       date: otherTrip.date,
     })),
-    seatNumbers: trip.seatNumbers ?? [],
-    rideId: trip.rideId ? String(trip.rideId) : undefined,
+    cancelledBy: row.cancelledBy ?? undefined,
+    cancelReason: row.cancelReason ?? undefined,
+    cancellation: parseCancellationJson(row.cancellation),
+    pickupStation: (row.pickupStation as StationSelection | null) ?? undefined,
+    dropoffStation:
+      (row.dropoffStation as StationSelection | null) ?? undefined,
+    walkingMinToStation: row.walkingMinToStation ?? undefined,
+    walkingMinFromStation: row.walkingMinFromStation ?? undefined,
+    pickupStationOptions: Array.isArray(row.pickupStationOptions)
+      ? (row.pickupStationOptions as unknown as StationOption[])
+      : [],
+    dropoffStationOptions: Array.isArray(row.dropoffStationOptions)
+      ? (row.dropoffStationOptions as unknown as StationOption[])
+      : [],
+    passengers: dto.passengers.map((p) => ({
+      sameAsMain: p.sameAsMain,
+      pickup: parseGeoPointJson(p.pickup),
+      dropoff: parseGeoPointJson(p.dropoff),
+    })),
+    stops: dto.stops.map((s) => ({
+      point: s.point,
+      alighting: s.alighting,
+      boarding: s.boarding,
+      waitingMinutes: s.waitingMinutes,
+    })),
+    seatNumbers: row.seatNumbers ?? [],
+    rideId: row.rideId ?? undefined,
     rideDetails,
     rating: rating
       ? { driverRating: rating.driverRating, carRating: rating.carRating }
       : null,
-    paymentStatus: (trip.paymentStatus as PaymentStatus) ?? "pending",
-    pickupStationOptions: trip.pickupStationOptions ?? [],
-    dropoffStationOptions: trip.dropoffStationOptions ?? [],
-    createdAt:
-      trip.createdAt instanceof Date
-        ? trip.createdAt.toISOString()
-        : String(trip.createdAt),
-    assignedDriver: passengerAssignedDriver,
+    paymentStatus: (row.paymentStatus as PaymentStatus) ?? "pending",
+    createdAt: row.createdAt.toISOString(),
+    assignedDriver: passengerAssignedDriver ?? null,
   };
 }

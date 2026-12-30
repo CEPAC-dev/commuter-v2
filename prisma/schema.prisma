@@ -1,0 +1,2089 @@
+generator client {
+  provider        = "prisma-client-js"
+  previewFeatures = ["postgresqlExtensions"]
+}
+
+datasource db {
+  provider   = "postgresql"
+  url        = env("DATABASE_URL")
+  directUrl  = env("DIRECT_URL")
+  extensions = [postgis(schema: "extensions"), pgcrypto(schema: "extensions")]
+}
+
+// ---------------------------------------------------------------------------
+// Core Enums (strict domain invariants; extensible event/status catalogs use String)
+// ---------------------------------------------------------------------------
+
+enum UserRole {
+  passenger
+  driver
+  admin
+}
+
+enum Gender {
+  male
+  female
+}
+
+enum RegionCode {
+  EGY
+  KSA
+  UAE
+}
+
+enum CurrencyCode {
+  EGP
+  SAR
+  AED
+}
+
+enum ReferralClaimType {
+  user
+  admin_campaign
+}
+
+enum DriverVerificationStatus {
+  incomplete
+  pending
+  verified
+}
+
+enum PayoutMethod {
+  mobile_wallet
+  bank
+}
+
+enum RideType {
+  private
+  shared
+}
+
+enum BillingSource {
+  B2C
+  B2B_ALLOWANCE
+}
+
+enum TenantType {
+  client_org
+  fleet_provider
+  platform
+}
+
+enum TenantMembershipStatus {
+  active
+  invited
+  suspended
+}
+
+enum OrgWalletTxType {
+  allocation_credit
+  trip_reserve
+  trip_release
+  trip_capture
+  trip_refund
+  admin_adjustment_credit
+  admin_adjustment_debit
+}
+
+enum PurchaseOrderStatus {
+  draft
+  pending_approval
+  approved
+  rejected
+  funded
+  cancelled
+}
+
+enum FleetVehicleStatus {
+  available
+  on_trip
+  maintenance
+  inactive
+}
+
+enum ProviderDriverStatus {
+  online
+  on_trip
+  offline
+  suspended
+}
+
+enum ProviderShiftStatus {
+  planned
+  live
+  completed
+  cancelled
+}
+
+enum ProviderContractStatus {
+  draft
+  active
+  renewal
+  expired
+  terminated
+}
+
+enum ProviderWalletTxType {
+  trip_earning_credit
+  commission_deduction
+  sla_bonus_credit
+  sla_penalty_debit
+  payout_reserve
+  payout_release
+  payout_settled
+  admin_adjustment_credit
+  admin_adjustment_debit
+}
+
+enum ProviderPayoutStatus {
+  pending
+  approved
+  paid
+  rejected
+}
+
+enum WalletStatus {
+  active
+  frozen
+}
+
+enum WalletTxType {
+  topup
+  payment
+  refund
+  earning
+  referral_bonus
+  withdrawal
+  payment_reserved
+  payment_released
+  payment_captured
+  payment_refund_partial
+  compensation
+  kashier_payment
+  cancellation_penalty
+  debt_repayment
+}
+
+enum WalletTxStatus {
+  pending
+  completed
+  failed
+}
+
+enum PaymentOverallStatus {
+  created
+  wallet_reserved
+  kashier_pending
+  paid
+  failed
+  cancelled
+  refunded
+  partially_refunded
+}
+
+enum PaymentWalletLegStatus {
+  none
+  reserved
+  captured
+  released
+  refunded
+}
+
+enum PaymentGatewayLegStatus {
+  none
+  pending
+  success
+  failed
+  cancelled
+  refunded
+}
+
+enum DiscountType {
+  percentage
+  fixed
+}
+
+// ---------------------------------------------------------------------------
+// 1. Identity, Auth, Drivers & Ephemeral Security
+// ---------------------------------------------------------------------------
+
+model User {
+  id                  String             @id @default(uuid())
+  userNumber          Int                @unique @map("user_number")
+  name                String
+  role                UserRole           @default(passenger)
+  phone               String
+  phoneVerifiedAt     DateTime?          @map("phone_verified_at")
+  gender              Gender?
+  passwordHash        String             @map("password_hash")
+  resetPassword       Boolean            @default(false) @map("reset_password")
+  securityQuestionId  String?            @map("security_question_id")
+  securityAnswerHash  String?            @map("security_answer_hash")
+  email               String?
+  profilePic          String?            @map("profile_pic")
+  region              RegionCode?
+  defaultRegionCode   RegionCode?        @map("default_region_code")
+  defaultCityCode     String?            @map("default_city_code")
+  allowedRegionCodes  RegionCode[]       @default([]) @map("allowed_region_codes")
+  permissions         String[]           @default([])
+  referralCode        String?            @unique @map("referral_code")
+  referredById        String?            @map("referred_by_id")
+  referralClaimedAt   DateTime?          @map("referral_claimed_at")
+  referralClaimType   ReferralClaimType? @map("referral_claim_type")
+  referralUnlimited   Boolean            @default(false) @map("referral_unlimited")
+  referralLockVersion Int                @default(0) @map("referral_lock_version")
+  createdAt           DateTime           @default(now()) @map("created_at")
+  updatedAt           DateTime           @updatedAt @map("updated_at")
+
+  referredBy      User?              @relation("UserReferrals", fields: [referredById], references: [id], onDelete: SetNull)
+  referrals       User[]             @relation("UserReferrals")
+  savedAddresses  UserSavedAddress[]
+  driverProfile   Driver?
+  wallet          Wallet?
+  employeeProfile       EmployeeProfile?
+  providerDriverProfile ProviderDriver?
+  tenantMemberships     TenantMembership[]
+  requests          Request[]          @relation("PassengerRequests")
+  trips           Trip[]             @relation("PassengerTrips")
+  drivenTrips     Trip[]             @relation("DriverTrips")
+  drivenRides     Ride[]             @relation("DriverRides")
+  availabilities  Availability[]
+
+  @@unique([phone, role])
+  @@index([region])
+  @@index([defaultRegionCode, defaultCityCode])
+  @@map("users")
+}
+
+model UserSavedAddress {
+  id        String @id @default(uuid())
+  userId    String @map("user_id")
+  label     String
+  address   String
+  lat       Float
+  lng       Float
+  sortOrder Int    @default(0) @map("sort_order")
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, sortOrder])
+  @@map("user_saved_addresses")
+}
+
+model Driver {
+  id                  String                   @id @default(uuid())
+  userId              String                   @unique @map("user_id")
+  gender              Gender
+  carType             String?                  @map("car_type")
+  carBrand            String?                  @map("car_brand")
+  carModel            String?                  @map("car_model")
+  modelYear           Int?                     @map("model_year")
+  vehicleColor        String?                  @map("vehicle_color")
+  plateChar1          String?                  @map("plate_char1")
+  plateChar2          String?                  @map("plate_char2")
+  plateChar3          String?                  @map("plate_char3")
+  plateDigits         String?                  @map("plate_digits")
+  licenseExpiry       String?                  @map("license_expiry")
+  carCapacity         Int?                     @map("car_capacity")
+  verificationStatus  DriverVerificationStatus @default(incomplete) @map("verification_status")
+  docNationalIdFront  String?                  @map("doc_national_id_front")
+  docNationalIdBack   String?                  @map("doc_national_id_back")
+  docDrivingLicense   String?                  @map("doc_driving_license")
+  docCarLicenseFront  String?                  @map("doc_car_license_front")
+  docCarLicenseBack   String?                  @map("doc_car_license_back")
+  docCriminalRecord   String?                  @map("doc_criminal_record")
+  docProfilePic       String?                  @map("doc_profile_pic")
+  docCarImage         String?                  @map("doc_car_image")
+  payoutMethod        PayoutMethod?            @map("payout_method")
+  payoutMobile        String?                  @map("payout_mobile")
+  payoutBankName      String?                  @map("payout_bank_name")
+  payoutAccountNumber String?                  @map("payout_account_number")
+  payoutAccountHolder String?                  @map("payout_account_holder")
+  createdAt           DateTime                 @default(now()) @map("created_at")
+  updatedAt           DateTime                 @updatedAt @map("updated_at")
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([verificationStatus])
+  @@map("drivers")
+}
+
+model SmsOtp {
+  id        String    @id @default(uuid())
+  purpose   String
+  userId    String?   @map("user_id")
+  phone     String
+  role      UserRole?
+  codeHash  String    @map("code_hash")
+  attempts  Int       @default(0)
+  expiresAt DateTime  @map("expires_at")
+  createdAt DateTime  @default(now()) @map("created_at")
+  updatedAt DateTime  @updatedAt @map("updated_at")
+
+  @@index([purpose, userId, phone, createdAt(sort: Desc)])
+  @@index([expiresAt])
+  @@map("sms_otps")
+}
+
+model SecurityRateLimit {
+  key       String   @id
+  count     Int      @default(0)
+  expiresAt DateTime @map("expires_at")
+
+  @@index([expiresAt])
+  @@map("security_rate_limits")
+}
+
+// ---------------------------------------------------------------------------
+// 2. B2B Multi-Authority & Employee Monthly Allowance Packages
+// ---------------------------------------------------------------------------
+
+model Organization {
+  id           String       @id @default(uuid())
+  slug         String       @unique
+  name         String
+  nameAr       String       @default("") @map("name_ar")
+  regionCode   RegionCode   @default(EGY) @map("region_code")
+  cityCode     String       @default("cairo") @map("city_code")
+  currencyCode CurrencyCode @default(EGP) @map("currency_code")
+  ssoProvider  String?      @map("sso_provider")
+  ssoDomain    String?      @map("sso_domain")
+  ssoConfig    Json?        @map("sso_config")
+  policyConfig Json?        @map("policy_config")
+  active       Boolean      @default(true)
+  createdAt    DateTime     @default(now()) @map("created_at")
+  updatedAt    DateTime     @updatedAt @map("updated_at")
+
+  departments        OrganizationDepartment[]
+  roles              OrganizationRole[]
+  packages           B2bPackage[]
+  employees          EmployeeProfile[]
+  wallet             OrganizationWallet?
+  walletTransactions OrganizationWalletTransaction[]
+  purchaseOrders     PurchaseOrder[]
+  requests           Request[]
+  trips              Trip[]
+
+  @@index([regionCode, cityCode, active])
+  @@map("organizations")
+}
+
+model OrganizationDepartment {
+  id             String   @id @default(uuid())
+  organizationId String   @map("organization_id")
+  name           String
+  nameAr         String   @default("") @map("name_ar")
+  createdAt      DateTime @default(now()) @map("created_at")
+  updatedAt      DateTime @updatedAt @map("updated_at")
+
+  organization Organization      @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  employees    EmployeeProfile[]
+
+  @@unique([organizationId, name])
+  @@map("organization_departments")
+}
+
+model OrganizationRole {
+  id               String   @id @default(uuid())
+  organizationId   String   @map("organization_id")
+  name             String
+  nameAr           String   @default("") @map("name_ar")
+  defaultPackageId String?  @map("default_package_id")
+  createdAt        DateTime @default(now()) @map("created_at")
+  updatedAt        DateTime @updatedAt @map("updated_at")
+
+  organization   Organization      @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  defaultPackage B2bPackage?       @relation("RoleDefaultPackage", fields: [defaultPackageId], references: [id], onDelete: SetNull)
+  employees      EmployeeProfile[]
+
+  @@unique([organizationId, name])
+  @@map("organization_roles")
+}
+
+model B2bPackage {
+  id                 String   @id @default(uuid())
+  organizationId     String   @map("organization_id")
+  name               String
+  nameAr             String   @default("") @map("name_ar")
+  monthlyBudgetMinor BigInt   @default(0) @map("monthly_budget_minor")
+  monthlyKmLimit     Float    @default(0) @map("monthly_km_limit")
+  dailyTripLimit     Int?     @map("daily_trip_limit")
+  allowedVehicleKeys String[] @default([]) @map("allowed_vehicle_keys")
+  allowScheduled     Boolean  @default(true) @map("allow_scheduled")
+  allowAirport       Boolean  @default(false) @map("allow_airport")
+  active             Boolean  @default(true)
+  createdAt          DateTime @default(now()) @map("created_at")
+  updatedAt          DateTime @updatedAt @map("updated_at")
+
+  organization      Organization       @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  defaultForRoles   OrganizationRole[] @relation("RoleDefaultPackage")
+  overrideEmployees EmployeeProfile[]  @relation("EmployeeOverridePackage")
+
+  @@unique([organizationId, name])
+  @@map("b2b_packages")
+}
+
+model EmployeeProfile {
+  id                   String    @id @default(uuid())
+  organizationId       String    @map("organization_id")
+  userId               String?   @unique @map("user_id")
+  employeeCode         String    @map("employee_code")
+  name                 String
+  nameAr               String    @default("") @map("name_ar")
+  email                String?
+  phone                String
+  departmentId         String?   @map("department_id")
+  roleId               String?   @map("role_id")
+  overridePackageId    String?   @map("override_package_id")
+  eligible             Boolean   @default(true)
+  eligibilityStartDate DateTime? @map("eligibility_start_date")
+  createdAt            DateTime  @default(now()) @map("created_at")
+  updatedAt            DateTime  @updatedAt @map("updated_at")
+
+  organization     Organization              @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  user             User?                     @relation(fields: [userId], references: [id], onDelete: SetNull)
+  department       OrganizationDepartment?   @relation(fields: [departmentId], references: [id], onDelete: SetNull)
+  role             OrganizationRole?         @relation(fields: [roleId], references: [id], onDelete: SetNull)
+  overridePackage  B2bPackage?               @relation("EmployeeOverridePackage", fields: [overridePackageId], references: [id], onDelete: SetNull)
+  allowancePeriods EmployeeAllowancePeriod[]
+  scheduleAudits   EmployeeScheduleAudit[]
+  requests         Request[]
+  trips            Trip[]
+
+  @@unique([organizationId, employeeCode])
+  @@index([organizationId, eligible])
+  @@map("employee_profiles")
+}
+
+model EmployeeAllowancePeriod {
+  id                  String   @id @default(uuid())
+  employeeProfileId   String   @map("employee_profile_id")
+  periodStart         DateTime @map("period_start")
+  periodEnd           DateTime @map("period_end")
+  budgetLimitMinor    BigInt   @map("budget_limit_minor")
+  budgetReservedMinor BigInt   @default(0) @map("budget_reserved_minor")
+  budgetSpentMinor    BigInt   @default(0) @map("budget_spent_minor")
+  kmLimit             Float    @map("km_limit")
+  kmReserved          Float    @default(0) @map("km_reserved")
+  kmSpent             Float    @default(0) @map("km_spent")
+  createdAt           DateTime @default(now()) @map("created_at")
+  updatedAt           DateTime @updatedAt @map("updated_at")
+
+  employeeProfile EmployeeProfile @relation(fields: [employeeProfileId], references: [id], onDelete: Cascade)
+
+  @@unique([employeeProfileId, periodStart])
+  @@index([periodStart, periodEnd])
+  @@map("employee_allowance_periods")
+}
+
+model EmployeeScheduleAudit {
+  id                String   @id @default(uuid())
+  employeeProfileId String   @map("employee_profile_id")
+  actorUserId       String?  @map("actor_user_id")
+  tripId            String?  @map("trip_id")
+  action            String
+  beforeState       Json?    @map("before_state")
+  afterState        Json?    @map("after_state")
+  reason            String?
+  createdAt         DateTime @default(now()) @map("created_at")
+
+  employeeProfile EmployeeProfile @relation(fields: [employeeProfileId], references: [id], onDelete: Cascade)
+
+  @@index([employeeProfileId, createdAt(sort: Desc)])
+  @@map("employee_schedule_audits")
+}
+
+model FleetProvider {
+  id                String       @id @default(uuid())
+  slug              String       @unique
+  name              String
+  nameAr            String       @default("") @map("name_ar")
+  regionCode        RegionCode   @default(EGY) @map("region_code")
+  cityCode          String       @default("cairo") @map("city_code")
+  currencyCode      CurrencyCode @default(EGP) @map("currency_code")
+  contactEmail      String?      @map("contact_email")
+  contactPhone      String?      @map("contact_phone")
+  taxRegistrationNo String?      @map("tax_registration_no")
+  commercialRegNo   String?      @map("commercial_reg_no")
+  complianceConfig  Json?        @map("compliance_config")
+  active            Boolean      @default(true)
+  createdAt         DateTime     @default(now()) @map("created_at")
+  updatedAt         DateTime     @updatedAt @map("updated_at")
+
+  vehicles           FleetVehicle[]
+  drivers            ProviderDriver[]
+  shifts             ProviderShift[]
+  contracts          ProviderContract[]
+  wallet             ProviderWallet?
+  walletTransactions ProviderWalletTransaction[]
+  payoutRequests     ProviderPayoutRequest[]
+  trips              Trip[]
+  rides              Ride[]
+
+  @@index([regionCode, cityCode, active])
+  @@map("fleet_providers")
+}
+
+model ProviderShift {
+  id            String              @id @default(uuid())
+  providerId    String              @map("provider_id")
+  name          String
+  nameAr        String              @default("") @map("name_ar")
+  startTime     String              @map("start_time")
+  endTime       String              @map("end_time")
+  coverageZone  String              @default("") @map("coverage_zone")
+  targetDrivers Int                 @default(1) @map("target_drivers")
+  status        ProviderShiftStatus @default(planned)
+  createdAt     DateTime            @default(now()) @map("created_at")
+  updatedAt     DateTime            @updatedAt @map("updated_at")
+
+  provider FleetProvider    @relation(fields: [providerId], references: [id], onDelete: Cascade)
+  drivers  ProviderDriver[]
+
+  @@unique([providerId, name])
+  @@index([providerId, status])
+  @@map("provider_shifts")
+}
+
+model ProviderDriver {
+  id               String               @id @default(uuid())
+  providerId       String               @map("provider_id")
+  userId           String?              @unique @map("user_id")
+  driverCode       String               @map("driver_code")
+  name             String
+  nameAr           String               @default("") @map("name_ar")
+  phone            String
+  email            String?
+  licenseNumber    String               @map("license_number")
+  licenseExpiry    DateTime?            @map("license_expiry")
+  nationalIdExpiry DateTime?            @map("national_id_expiry")
+  status           ProviderDriverStatus @default(offline)
+  shiftId          String?              @map("shift_id")
+  rating           Float                @default(5.0)
+  completedTrips   Int                  @default(0) @map("completed_trips")
+  compliant        Boolean              @default(true)
+  createdAt        DateTime             @default(now()) @map("created_at")
+  updatedAt        DateTime             @updatedAt @map("updated_at")
+
+  provider         FleetProvider  @relation(fields: [providerId], references: [id], onDelete: Cascade)
+  user             User?          @relation(fields: [userId], references: [id], onDelete: SetNull)
+  shift            ProviderShift? @relation(fields: [shiftId], references: [id], onDelete: SetNull)
+  assignedVehicles FleetVehicle[]
+
+  @@unique([providerId, driverCode])
+  @@unique([providerId, phone])
+  @@index([providerId, status])
+  @@map("provider_drivers")
+}
+
+model FleetVehicle {
+  id                 String             @id @default(uuid())
+  providerId         String             @map("provider_id")
+  vehicleCode        String             @map("vehicle_code")
+  plate              String
+  category           String             @default("Sedan")
+  vehicleTypeKey     String             @default("private_car") @map("vehicle_type_key")
+  manufacturer       String
+  model              String
+  color              String             @default("")
+  year               Int
+  capacity           Int                @default(4)
+  fuel               String             @default("Petrol")
+  transmission       String             @default("Automatic")
+  status             FleetVehicleStatus @default(available)
+  assignedDriverId   String?            @map("assigned_driver_id")
+  registrationExpiry DateTime?          @map("registration_expiry")
+  insuranceExpiry    DateTime?          @map("insurance_expiry")
+  metadata           Json?
+  createdAt          DateTime           @default(now()) @map("created_at")
+  updatedAt          DateTime           @updatedAt @map("updated_at")
+
+  provider       FleetProvider   @relation(fields: [providerId], references: [id], onDelete: Cascade)
+  assignedDriver ProviderDriver? @relation(fields: [assignedDriverId], references: [id], onDelete: SetNull)
+  trips          Trip[]
+  rides          Ride[]
+
+  @@unique([providerId, plate])
+  @@unique([providerId, vehicleCode])
+  @@index([providerId, status])
+  @@map("fleet_vehicles")
+}
+
+model ProviderContract {
+  id                 String                 @id @default(uuid())
+  providerId         String                 @map("provider_id")
+  contractNumber     String                 @map("contract_number")
+  currencyCode       CurrencyCode           @default(EGP) @map("currency_code")
+  status             ProviderContractStatus @default(active)
+  startDate          DateTime               @map("start_date")
+  endDate            DateTime               @map("end_date")
+  contractValueMinor BigInt                 @default(0) @map("contract_value_minor")
+  commissionBps      Int                    @default(1500) @map("commission_bps")
+  perKmRateMinor     BigInt                 @default(0) @map("per_km_rate_minor")
+  baseFareMinor      BigInt                 @default(0) @map("base_fare_minor")
+  slaOnTimeTargetPct Float                  @default(95.0) @map("sla_on_time_target_pct")
+  terms              Json?
+  createdAt          DateTime               @default(now()) @map("created_at")
+  updatedAt          DateTime               @updatedAt @map("updated_at")
+
+  provider FleetProvider @relation(fields: [providerId], references: [id], onDelete: Cascade)
+
+  @@unique([providerId, contractNumber])
+  @@index([providerId, status])
+  @@map("provider_contracts")
+}
+
+model ProviderWallet {
+  id                  String       @id @default(uuid())
+  providerId          String       @unique @map("provider_id")
+  currencyCode        CurrencyCode @default(EGP) @map("currency_code")
+  balanceMinor        BigInt       @default(0) @map("balance_minor")
+  pendingPayoutMinor  BigInt       @default(0) @map("pending_payout_minor")
+  totalEarnedMinor    BigInt       @default(0) @map("total_earned_minor")
+  totalSettledMinor   BigInt       @default(0) @map("total_settled_minor")
+  totalPenaltiesMinor BigInt       @default(0) @map("total_penalties_minor")
+  status              WalletStatus @default(active)
+  createdAt           DateTime     @default(now()) @map("created_at")
+  updatedAt           DateTime     @updatedAt @map("updated_at")
+
+  provider     FleetProvider               @relation(fields: [providerId], references: [id], onDelete: Cascade)
+  transactions ProviderWalletTransaction[]
+
+  @@map("provider_wallets")
+}
+
+model ProviderWalletTransaction {
+  id                      String               @id @default(uuid())
+  walletId                String               @map("wallet_id")
+  providerId              String               @map("provider_id")
+  currencyCode            CurrencyCode         @default(EGP) @map("currency_code")
+  type                    ProviderWalletTxType
+  amountMinor             BigInt               @map("amount_minor")
+  balanceAfterMinor       BigInt               @map("balance_after_minor")
+  pendingPayoutAfterMinor BigInt               @map("pending_payout_after_minor")
+  referenceType           String?              @map("reference_type")
+  referenceId             String?              @map("reference_id")
+  idempotencyKey          String               @unique @map("idempotency_key")
+  description             String               @default("")
+  actorUserId             String?              @map("actor_user_id")
+  metadata                Json?
+  createdAt               DateTime             @default(now()) @map("created_at")
+
+  wallet   ProviderWallet @relation(fields: [walletId], references: [id], onDelete: Restrict)
+  provider FleetProvider  @relation(fields: [providerId], references: [id], onDelete: Restrict)
+
+  @@index([providerId, createdAt(sort: Desc)])
+  @@index([referenceType, referenceId])
+  @@map("provider_wallet_transactions")
+}
+
+model ProviderPayoutRequest {
+  id                String               @id @default(uuid())
+  providerId        String               @map("provider_id")
+  payoutNumber      String               @map("payout_number")
+  currencyCode      CurrencyCode         @default(EGP) @map("currency_code")
+  amountMinor       BigInt               @map("amount_minor")
+  status            ProviderPayoutStatus @default(pending)
+  bankReference     String?              @map("bank_reference")
+  note              String               @default("")
+  requestedByUserId String?              @map("requested_by_user_id")
+  reviewedByUserId  String?              @map("reviewed_by_user_id")
+  reviewedAt        DateTime?            @map("reviewed_at")
+  settledAt         DateTime?            @map("settled_at")
+  rejectionReason   String?              @map("rejection_reason")
+  createdAt         DateTime             @default(now()) @map("created_at")
+  updatedAt         DateTime             @updatedAt @map("updated_at")
+
+  provider FleetProvider @relation(fields: [providerId], references: [id], onDelete: Cascade)
+
+  @@unique([providerId, payoutNumber])
+  @@index([providerId, status, createdAt(sort: Desc)])
+  @@map("provider_payout_requests")
+}
+
+model TenantMembership {
+  id                String                 @id @default(uuid())
+  userId            String                 @map("user_id")
+  tenantType        TenantType             @map("tenant_type")
+  tenantId          String                 @map("tenant_id")
+  role              String
+  permissions       String[]               @default([])
+  deniedPermissions String[]               @default([]) @map("denied_permissions")
+  status            TenantMembershipStatus @default(active)
+  invitedByUserId   String?                @map("invited_by_user_id")
+  lastAccessedAt    DateTime?              @map("last_accessed_at")
+  createdAt         DateTime               @default(now()) @map("created_at")
+  updatedAt         DateTime               @updatedAt @map("updated_at")
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, tenantType, tenantId])
+  @@index([tenantType, tenantId, status])
+  @@index([userId, status])
+  @@map("tenant_memberships")
+}
+
+model TenantAuditLog {
+  id          String     @id @default(uuid())
+  tenantType  TenantType @map("tenant_type")
+  tenantId    String     @map("tenant_id")
+  actorUserId String?    @map("actor_user_id")
+  actorRole   String?    @map("actor_role")
+  action      String
+  entityType  String     @map("entity_type")
+  entityId    String?    @map("entity_id")
+  beforeJson  Json?      @map("before_json")
+  afterJson   Json?      @map("after_json")
+  reason      String?
+  metadata    Json?
+  createdAt   DateTime   @default(now()) @map("created_at")
+
+  @@index([tenantType, tenantId, createdAt(sort: Desc)])
+  @@index([entityType, entityId, createdAt(sort: Desc)])
+  @@index([actorUserId, createdAt(sort: Desc)])
+  @@map("tenant_audit_logs")
+}
+
+model OrganizationWallet {
+  id                 String       @id @default(uuid())
+  organizationId     String       @unique @map("organization_id")
+  currencyCode       CurrencyCode @default(EGP) @map("currency_code")
+  balanceMinor       BigInt       @default(0) @map("balance_minor")
+  reservedMinor      BigInt       @default(0) @map("reserved_minor")
+  totalCreditedMinor BigInt       @default(0) @map("total_credited_minor")
+  totalDebitedMinor  BigInt       @default(0) @map("total_debited_minor")
+  status             WalletStatus @default(active)
+  createdAt          DateTime     @default(now()) @map("created_at")
+  updatedAt          DateTime     @updatedAt @map("updated_at")
+
+  organization Organization                    @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  transactions OrganizationWalletTransaction[]
+
+  @@map("organization_wallets")
+}
+
+model OrganizationWalletTransaction {
+  id                 String          @id @default(uuid())
+  walletId           String          @map("wallet_id")
+  organizationId     String          @map("organization_id")
+  currencyCode       CurrencyCode    @default(EGP) @map("currency_code")
+  type               OrgWalletTxType
+  amountMinor        BigInt          @map("amount_minor")
+  balanceAfterMinor  BigInt          @map("balance_after_minor")
+  reservedAfterMinor BigInt          @map("reserved_after_minor")
+  referenceType      String?         @map("reference_type")
+  referenceId        String?         @map("reference_id")
+  idempotencyKey     String          @unique @map("idempotency_key")
+  description        String          @default("")
+  actorUserId        String?         @map("actor_user_id")
+  metadata           Json?
+  createdAt          DateTime        @default(now()) @map("created_at")
+
+  wallet       OrganizationWallet @relation(fields: [walletId], references: [id], onDelete: Restrict)
+  organization Organization       @relation(fields: [organizationId], references: [id], onDelete: Restrict)
+
+  @@index([organizationId, createdAt(sort: Desc)])
+  @@index([referenceType, referenceId])
+  @@map("organization_wallet_transactions")
+}
+
+model PurchaseOrder {
+  id                  String              @id @default(uuid())
+  organizationId      String              @map("organization_id")
+  poNumber            String              @map("po_number")
+  currencyCode        CurrencyCode        @default(EGP) @map("currency_code")
+  amountMinor         BigInt              @map("amount_minor")
+  title               String
+  description         String              @default("")
+  billingReference    String?             @map("billing_reference")
+  status              PurchaseOrderStatus @default(draft)
+  requestedByUserId   String?             @map("requested_by_user_id")
+  approvedByUserId    String?             @map("approved_by_user_id")
+  approvedAt          DateTime?           @map("approved_at")
+  rejectedByUserId    String?             @map("rejected_by_user_id")
+  rejectedAt          DateTime?           @map("rejected_at")
+  rejectionReason     String?             @map("rejection_reason")
+  fundedByUserId      String?             @map("funded_by_user_id")
+  fundedAt            DateTime?           @map("funded_at")
+  walletTransactionId String?             @unique @map("wallet_transaction_id")
+  metadata            Json?
+  createdAt           DateTime            @default(now()) @map("created_at")
+  updatedAt           DateTime            @updatedAt @map("updated_at")
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+
+  @@unique([organizationId, poNumber])
+  @@index([organizationId, status, createdAt(sort: Desc)])
+  @@map("purchase_orders")
+}
+
+// ---------------------------------------------------------------------------
+// 3. Bookings (Request), Trips, Shared Rides, Availabilities & Live Tracking
+// ---------------------------------------------------------------------------
+
+model Request {
+  id                     String        @id @default(uuid())
+  userId                 String        @map("user_id")
+  organizationId         String?       @map("organization_id")
+  employeeProfileId      String?       @map("employee_profile_id")
+  billingSource          BillingSource @default(B2C) @map("billing_source")
+  regionCode             RegionCode?   @map("region_code")
+  cityCode               String?       @map("city_code")
+  currencyCode           CurrencyCode  @default(EGP) @map("currency_code")
+  dates                  String[]
+  amountMinor            BigInt        @map("amount_minor")
+  note                   String        @default("")
+  reviewedById           String?       @map("reviewed_by_id")
+  reviewedAt             DateTime?     @map("reviewed_at")
+  rejectionReason        String?       @map("rejection_reason")
+  paymentStatus          String        @default("pending") @map("payment_status")
+  kashierSessionId       String?       @map("kashier_session_id")
+  kashierOrderId         String?       @map("kashier_order_id")
+  kashierTransactionIds  String[]      @default([]) @map("kashier_transaction_ids")
+  paidAt                 DateTime?     @map("paid_at")
+  status                 String        @default("pending_payment")
+  createdAt              DateTime      @default(now()) @map("created_at")
+  updatedAt              DateTime      @updatedAt @map("updated_at")
+
+  user            User             @relation("PassengerRequests", fields: [userId], references: [id], onDelete: Restrict)
+  organization    Organization?    @relation(fields: [organizationId], references: [id], onDelete: SetNull)
+  employeeProfile EmployeeProfile? @relation(fields: [employeeProfileId], references: [id], onDelete: SetNull)
+  trips           Trip[]
+
+  @@index([userId, status, paymentStatus, createdAt(sort: Desc)])
+  @@index([regionCode, cityCode, createdAt(sort: Desc)])
+  @@index([organizationId, createdAt(sort: Desc)])
+  @@map("requests")
+}
+
+model Trip {
+  id                      String                                   @id @default(uuid())
+  tripNumber              Int                                      @unique @map("trip_number")
+  requestId               String?                                  @map("request_id")
+  batchId                 String?                                  @map("batch_id")
+  organizationId          String?                                  @map("organization_id")
+  employeeProfileId       String?                                  @map("employee_profile_id")
+  fleetProviderId         String?                                  @map("fleet_provider_id")
+  fleetVehicleId          String?                                  @map("fleet_vehicle_id")
+  billingSource           BillingSource                            @default(B2C) @map("billing_source")
+  regionCode              RegionCode?                              @map("region_code")
+  cityCode                String?                                  @map("city_code")
+  currencyCode            CurrencyCode                             @default(EGP) @map("currency_code")
+  userId                  String                                   @map("user_id")
+  driverId                String?                                  @map("driver_id")
+  assignedDriver          Json?                                    @map("assigned_driver")
+  date                    String
+  cycleIndex              Int                                      @map("cycle_index")
+  pickupAddress           String                                   @map("pickup_address")
+  pickupLat               Float                                    @map("pickup_lat")
+  pickupLng               Float                                    @map("pickup_lng")
+  pickupGeom              Unsupported("extensions.geography(Point, 4326)")?   @map("pickup_geom")
+  dropoffAddress          String                                   @map("dropoff_address")
+  dropoffLat              Float                                    @map("dropoff_lat")
+  dropoffLng              Float                                    @map("dropoff_lng")
+  dropoffGeom             Unsupported("extensions.geography(Point, 4326)")?   @map("dropoff_geom")
+  vehicleType             String                                   @map("vehicle_type")
+  retryAllowed            Boolean                                  @default(false) @map("retry_allowed")
+  rideType                RideType                                 @map("ride_type")
+  arrivalTime             String                                   @map("arrival_time")
+  pickupTime              String                                   @map("pickup_time")
+  distanceKm              Float                                    @map("distance_km")
+  durationMinutes         Float                                    @map("duration_minutes")
+  routeCoordinates        Json?                                    @map("route_coordinates")
+  priceMinor              BigInt                                   @map("price_minor")
+  basePriceMinor          BigInt?                                  @map("base_price_minor")
+  appliedPromoCodeId      String?                                  @map("applied_promo_code_id")
+  promoDiscountType       DiscountType?                            @map("promo_discount_type")
+  promoDiscountValue      Float?                                   @map("promo_discount_value")
+  promoDiscountMinor      BigInt?                                  @map("promo_discount_minor")
+  note                    String?
+  reviewedById            String?                                  @map("reviewed_by_id")
+  reviewedAt              DateTime?                                @map("reviewed_at")
+  rejectionReason         String?                                  @map("rejection_reason")
+  privateRideOffer        Json?                                    @map("private_ride_offer")
+  kashierSessionId        String?                                  @map("kashier_session_id")
+  kashierOrderId          String?                                  @map("kashier_order_id")
+  kashierTransactionIds   String[]                                 @default([]) @map("kashier_transaction_ids")
+  paidAt                  DateTime?                                @map("paid_at")
+  settlementPaymentId     String?                                  @map("settlement_payment_id")
+  extraPassengers         Int                                      @default(0) @map("extra_passengers")
+  preferedGender          Gender?                                  @map("prefered_gender")
+  numberOfPassengers      Int                                      @default(1) @map("number_of_passengers")
+  pickupStation           Json?                                    @map("pickup_station")
+  dropoffStation          Json?                                    @map("dropoff_station")
+  seatNumbers             Int[]                                    @default([]) @map("seat_numbers")
+  pickupStationOptions    Json?                                    @map("pickup_station_options")
+  dropoffStationOptions   Json?                                    @map("dropoff_station_options")
+  walkingMinToStation     Float?                                   @map("walking_min_to_station")
+  walkingMinFromStation   Float?                                   @map("walking_min_from_station")
+  paymentStatus           String                                   @default("pending") @map("payment_status")
+  status                  String                                   @default("pending_payment")
+  cancelledBy             String?                                  @map("cancelled_by")
+  cancelReason            String?                                  @map("cancel_reason")
+  rideId                  String?                                  @map("ride_id")
+  pinVersion              Int                                      @default(0) @map("pin_version")
+  pinFailedAttempts       Int                                      @default(0) @map("pin_failed_attempts")
+  pinLockedUntil          DateTime?                                @map("pin_locked_until")
+  pickupEtaNotifiedRideId String?                                  @map("pickup_eta_notified_ride_id")
+  pickupEtaNotifiedAt     DateTime?                                @map("pickup_eta_notified_at")
+  noShowAt                DateTime?                                @map("no_show_at")
+  noShowReviewRequestedAt DateTime?                                @map("no_show_review_requested_at")
+  summary                 Json?
+  details                 Json?
+  cancellation            Json?
+  adminRefund             Json?                                    @map("admin_refund")
+  createdAt               DateTime                                 @default(now()) @map("created_at")
+  updatedAt               DateTime                                 @updatedAt @map("updated_at")
+
+  request         Request?         @relation(fields: [requestId], references: [id], onDelete: SetNull)
+  organization    Organization?    @relation(fields: [organizationId], references: [id], onDelete: SetNull)
+  employeeProfile EmployeeProfile? @relation(fields: [employeeProfileId], references: [id], onDelete: SetNull)
+  fleetProvider   FleetProvider?   @relation(fields: [fleetProviderId], references: [id], onDelete: SetNull)
+  fleetVehicle    FleetVehicle?    @relation(fields: [fleetVehicleId], references: [id], onDelete: SetNull)
+  user            User             @relation("PassengerTrips", fields: [userId], references: [id], onDelete: Restrict)
+  driver          User?            @relation("DriverTrips", fields: [driverId], references: [id], onDelete: SetNull)
+  ride            Ride?            @relation(fields: [rideId], references: [id], onDelete: SetNull)
+  promoCode       PromoCode?       @relation(fields: [appliedPromoCodeId], references: [id], onDelete: SetNull)
+  passengers      TripPassenger[]
+  stops           TripStop[]
+  ridePassengers  RidePassenger[]
+  rating          Rating?
+  messages        TripMessage[]
+
+  @@index([userId, date(sort: Desc), cycleIndex])
+  @@index([userId, status, date(sort: Desc)])
+  @@index([userId, createdAt(sort: Desc)])
+  @@index([driverId, date(sort: Desc), cycleIndex])
+  @@index([requestId, date])
+  @@index([rideId])
+  @@index([regionCode, cityCode, date(sort: Desc), pickupTime(sort: Desc)])
+  @@index([organizationId, date(sort: Desc)])
+  @@index([fleetProviderId, date(sort: Desc)])
+  @@index([kashierOrderId])
+  @@map("trips")
+}
+
+model TripPassenger {
+  id         String  @id @default(uuid())
+  tripId     String  @map("trip_id")
+  idx        Int
+  sameAsMain Boolean @default(true) @map("same_as_main")
+  pickup     Json?
+  dropoff    Json?
+
+  trip Trip @relation(fields: [tripId], references: [id], onDelete: Cascade)
+
+  @@unique([tripId, idx])
+  @@map("trip_passengers")
+}
+
+model TripStop {
+  id              String  @id @default(uuid())
+  tripId          String  @map("trip_id")
+  idx             Int
+  pointAddress    String  @map("point_address")
+  pointLat        Float   @map("point_lat")
+  pointLng        Float   @map("point_lng")
+  alighting       Int
+  boarding        Int
+  waitingMinutes  Float   @map("waiting_minutes")
+  departure       String?
+  arrival         String?
+  boardingPoint   Json?   @map("boarding_point")
+  alightingPoint  Json?   @map("alighting_point")
+  seatNumber      Int?    @map("seat_number")
+  passengerNumber Int?    @map("passenger_number")
+  rideType        String? @map("ride_type")
+  tripNumber      Int?    @map("trip_number")
+
+  trip Trip @relation(fields: [tripId], references: [id], onDelete: Cascade)
+
+  @@unique([tripId, idx])
+  @@map("trip_stops")
+}
+
+model Availability {
+  id                        String                                 @id @default(uuid())
+  driverId                  String                                 @map("driver_id")
+  regionCode                RegionCode?                            @map("region_code")
+  cityCode                  String?                                @map("city_code")
+  dayOfWeek                 String                                 @map("day_of_week")
+  originAddress             String                                 @map("origin_address")
+  originLat                 Float                                  @map("origin_lat")
+  originLng                 Float                                  @map("origin_lng")
+  originGeom                Unsupported("extensions.geography(Point, 4326)")? @map("origin_geom")
+  destinationAddress        String?                                @map("destination_address")
+  destinationLat            Float?                                 @map("destination_lat")
+  destinationLng            Float?                                 @map("destination_lng")
+  destinationGeom           Unsupported("extensions.geography(Point, 4326)")? @map("destination_geom")
+  startNearestStation       Json?                                  @map("start_nearest_station")
+  destinationNearestStation Json?                                  @map("destination_nearest_station")
+  startTime                 String                                 @map("start_time")
+  endTime                   String                                 @map("end_time")
+  active                    Boolean                                @default(true)
+  createdAt                 DateTime                               @default(now()) @map("created_at")
+  updatedAt                 DateTime                               @updatedAt @map("updated_at")
+
+  driver User   @relation(fields: [driverId], references: [id], onDelete: Cascade)
+  rides  Ride[]
+
+  @@index([driverId, regionCode, cityCode, dayOfWeek])
+  @@index([regionCode, cityCode, dayOfWeek, active])
+  @@map("availabilities")
+}
+
+model Ride {
+  id                      String      @id @default(uuid())
+  rideNumber              Int         @unique @map("ride_number")
+  regionCode              RegionCode? @map("region_code")
+  cityCode                String?     @map("city_code")
+  availabilityId          String?     @map("availability_id")
+  driverId                String?     @map("driver_id")
+  fleetProviderId         String?     @map("fleet_provider_id")
+  fleetVehicleId          String?     @map("fleet_vehicle_id")
+  assignedDriver          Json?       @map("assigned_driver")
+  date                    String
+  rideType                RideType    @map("ride_type")
+  vehicleType             String      @map("vehicle_type")
+  routeCoordinates        Json?       @map("route_coordinates")
+  pickupStation           Json?       @map("pickup_station")
+  dropoffStation          Json?       @map("dropoff_station")
+  driverOrigin            Json?       @map("driver_origin")
+  driverDestination       Json?       @map("driver_destination")
+  startTime               String      @map("start_time")
+  endTime                 String      @map("end_time")
+  passengersCount         Int?        @map("passengers_count")
+  passengerNumberSequence Int         @default(0) @map("passenger_number_sequence")
+  totalCostMinor          BigInt      @default(0) @map("total_cost_minor")
+  additionalFeesMinor     BigInt      @default(0) @map("additional_fees_minor")
+  kmRate                  Float       @default(0) @map("km_rate")
+  hrRate                  Float       @default(0) @map("hr_rate")
+  cancellation            Json?
+  status                  String      @default("matched")
+  completedAt             DateTime?   @map("completed_at")
+  needsManualAssignment   Boolean     @default(false) @map("needs_manual_assignment")
+  hasOpenIncident         Boolean     @default(false) @map("has_open_incident")
+  createdAt               DateTime    @default(now()) @map("created_at")
+  updatedAt               DateTime    @updatedAt @map("updated_at")
+
+  availability  Availability?     @relation(fields: [availabilityId], references: [id], onDelete: SetNull)
+  driver        User?             @relation("DriverRides", fields: [driverId], references: [id], onDelete: SetNull)
+  fleetProvider FleetProvider?    @relation(fields: [fleetProviderId], references: [id], onDelete: SetNull)
+  fleetVehicle  FleetVehicle?     @relation(fields: [fleetVehicleId], references: [id], onDelete: SetNull)
+  trips         Trip[]
+  passengers   RidePassenger[]
+  stops        RideStop[]
+  logs         RideLog[]
+  driverOffers RideDriverOffer[]
+  incidents    RideIncident[]
+
+  @@index([driverId, date(sort: Desc)])
+  @@index([availabilityId])
+  @@index([regionCode, cityCode, date(sort: Desc), startTime(sort: Desc)])
+  @@index([fleetProviderId, date(sort: Desc)])
+  @@map("rides")
+}
+
+model RidePassenger {
+  id                 String    @id @default(uuid())
+  rideId             String    @map("ride_id")
+  tripId             String    @map("trip_id")
+  tripNumber         Int?      @map("trip_number")
+  userId             String    @map("user_id")
+  passengerNumber    Int?      @map("passenger_number")
+  pickupAddress      String    @map("pickup_address")
+  pickupLat          Float     @map("pickup_lat")
+  pickupLng          Float     @map("pickup_lng")
+  dropoffAddress     String    @map("dropoff_address")
+  dropoffLat         Float     @map("dropoff_lat")
+  dropoffLng         Float     @map("dropoff_lng")
+  pickupOrder        Int       @map("pickup_order")
+  dropoffOrder       Int       @map("dropoff_order")
+  numberOfPassengers Int       @default(1) @map("number_of_passengers")
+  tripCostMinor      BigInt    @default(0) @map("trip_cost_minor")
+  pickupStation      Json?     @map("pickup_station")
+  dropoffStation     Json?     @map("dropoff_station")
+  seatNumbers        Int[]     @default([]) @map("seat_numbers")
+  arrivedAt          DateTime? @map("arrived_at")
+  noShowAt           DateTime? @map("no_show_at")
+  status             String    @default("waiting")
+
+  ride Ride @relation(fields: [rideId], references: [id], onDelete: Cascade)
+  trip Trip @relation(fields: [tripId], references: [id], onDelete: Restrict)
+
+  @@unique([rideId, tripId])
+  @@index([tripId])
+  @@index([userId])
+  @@map("ride_passengers")
+}
+
+model RideStop {
+  id              String  @id @default(uuid())
+  rideId          String  @map("ride_id")
+  idx             Int
+  pointAddress    String  @map("point_address")
+  pointLat        Float   @map("point_lat")
+  pointLng        Float   @map("point_lng")
+  arrival         String?
+  departure       String?
+  waitingMinutes  Float   @default(0) @map("waiting_minutes")
+  boardingNumber  Int     @default(0) @map("boarding_number")
+  alightingNumber Int     @default(0) @map("alighting_number")
+  boarding        Json?
+  alighting       Json?
+
+  ride Ride @relation(fields: [rideId], references: [id], onDelete: Cascade)
+
+  @@unique([rideId, idx])
+  @@map("ride_stops")
+}
+
+model RideLog {
+  id             String   @id @default(uuid())
+  rideId         String   @map("ride_id")
+  idx            Int
+  action         String
+  tripId         String?  @map("trip_id")
+  userId         String?  @map("user_id")
+  stationIndex   Int?     @map("station_index")
+  stationName    String?  @map("station_name")
+  previousStatus String?  @map("previous_status")
+  newStatus      String?  @map("new_status")
+  metadata       Json?
+  createdAt      DateTime @default(now()) @map("created_at")
+
+  ride Ride @relation(fields: [rideId], references: [id], onDelete: Cascade)
+
+  @@index([rideId, idx])
+  @@map("ride_logs")
+}
+
+model RideDriverOffer {
+  rideId    String   @map("ride_id")
+  driverId  String   @map("driver_id")
+  state     String // "offered" | "rejected"
+  updatedAt DateTime @default(now()) @map("updated_at")
+
+  ride Ride @relation(fields: [rideId], references: [id], onDelete: Cascade)
+
+  @@id([rideId, driverId])
+  @@index([driverId, state])
+  @@map("ride_driver_offers")
+}
+
+model DriverLocation {
+  id                 String    @id @default(uuid())
+  subjectType        String    @map("subject_type")
+  subjectId          String    @map("subject_id")
+  driverId           String    @map("driver_id")
+  lat                Float
+  lng                Float
+  accuracy           Float?
+  heading            Float?
+  speed              Float?
+  recordedAt         DateTime  @map("recorded_at")
+  receivedAt         DateTime  @map("received_at")
+  pickupEtaCheckedAt DateTime? @map("pickup_eta_checked_at")
+  expiresAt          DateTime  @map("expires_at")
+
+  @@unique([subjectType, subjectId])
+  @@index([expiresAt])
+  @@map("driver_locations")
+}
+
+model RideLocationSample {
+  id         String   @id @default(uuid())
+  rideId     String   @map("ride_id")
+  driverId   String   @map("driver_id")
+  lat        Float
+  lng        Float
+  accuracy   Float?
+  heading    Float?
+  speed      Float?
+  recordedAt DateTime @map("recorded_at")
+  receivedAt DateTime @map("received_at")
+  expiresAt  DateTime @map("expires_at")
+
+  @@index([rideId, recordedAt])
+  @@index([expiresAt])
+  @@map("ride_location_samples")
+}
+
+model TripShare {
+  id             String    @id @default(uuid())
+  tripId         String    @map("trip_id")
+  rideId         String?   @map("ride_id")
+  userId         String    @map("user_id")
+  active         Boolean   @default(true)
+  consentAt      DateTime  @map("consent_at")
+  consentVersion String    @map("consent_version")
+  expiresAt      DateTime  @map("expires_at")
+  revokedAt      DateTime? @map("revoked_at")
+  endedAt        DateTime? @map("ended_at")
+  lastLocation   Json?     @map("last_location")
+  viewCount      Int       @default(0) @map("view_count")
+  lastViewedAt   DateTime? @map("last_viewed_at")
+  deleteAt       DateTime  @map("delete_at")
+  createdAt      DateTime  @default(now()) @map("created_at")
+  updatedAt      DateTime  @updatedAt @map("updated_at")
+
+  @@index([tripId, active])
+  @@index([deleteAt])
+  @@map("trip_shares")
+}
+
+// ---------------------------------------------------------------------------
+// 4. Financial Ledger, Payments, Promos & Referrals
+// ---------------------------------------------------------------------------
+
+model Wallet {
+  id                      String       @id @default(uuid())
+  userId                  String       @unique @map("user_id")
+  balanceMinor            BigInt       @default(0) @map("balance_minor")
+  owedMinor               BigInt       @default(0) @map("owed_minor")
+  reserveMinor            BigInt?      @map("reserve_minor")
+  withdrawalLimitMinor    BigInt?      @map("withdrawal_limit_minor")
+  pendingWithdrawalMinor  BigInt       @default(0) @map("pending_withdrawal_minor")
+  reservedMinor           BigInt       @default(0) @map("reserved_minor")
+  totalCreditedMinor      BigInt       @default(0) @map("total_credited_minor")
+  totalDebitedMinor       BigInt       @default(0) @map("total_debited_minor")
+  status                  WalletStatus @default(active)
+  lastTransactionAt       DateTime?    @map("last_transaction_at")
+  createdAt               DateTime     @default(now()) @map("created_at")
+  updatedAt               DateTime     @updatedAt @map("updated_at")
+
+  user User @relation(fields: [userId], references: [id], onDelete: Restrict)
+
+  @@map("wallets")
+}
+
+model WalletTransaction {
+  id                      String         @id @default(uuid())
+  userId                  String         @map("user_id")
+  type                    WalletTxType
+  amountMinor             BigInt         @map("amount_minor")
+  status                  WalletTxStatus @default(completed)
+  description             String
+  balanceAfterMinor       BigInt?        @map("balance_after_minor")
+  bookingId               String?        @map("booking_id") // polymorphic: Request.id or standalone Trip.id
+  rideId                  String?        @map("ride_id")
+  paymentId               String?        @map("payment_id")
+  refundOperationId       String?        @map("refund_operation_id")
+  tripId                  String?        @map("trip_id")
+  referralUsageId         String?        @map("referral_usage_id")
+  adminReferralUsageId    String?        @map("admin_referral_usage_id")
+  kashierSessionId        String?        @map("kashier_session_id")
+  kashierSessionUrl       String?        @map("kashier_session_url")
+  kashierSessionExpiresAt DateTime?      @map("kashier_session_expires_at")
+  kashierOrderId          String?        @map("kashier_order_id")
+  kashierTransactionIds   String[]       @default([]) @map("kashier_transaction_ids")
+  kashierRefundId         String?        @map("kashier_refund_id")
+  kashierPayoutId         String?        @map("kashier_payout_id")
+  payoutMethod            PayoutMethod?  @map("payout_method")
+  payoutDestination       String?        @map("payout_destination")
+  createdAt               DateTime       @default(now()) @map("created_at")
+  updatedAt               DateTime       @updatedAt @map("updated_at")
+
+  @@index([userId, createdAt(sort: Desc)])
+  @@index([type, status, createdAt(sort: Desc)])
+  @@index([createdAt(sort: Desc)])
+  @@index([paymentId])
+  @@index([kashierOrderId])
+  @@index([referralUsageId])
+  @@index([adminReferralUsageId])
+  @@map("wallet_transactions")
+}
+
+model Payment {
+  id                    String                  @id @default(uuid())
+  userId                String                  @map("user_id")
+  bookingId             String                  @map("booking_id") // polymorphic: Request.id or standalone Trip.id
+  currencyCode          CurrencyCode            @default(EGP) @map("currency_code")
+  totalMinor            BigInt                  @map("total_minor")
+  walletAmountMinor     BigInt                  @default(0) @map("wallet_amount_minor")
+  gatewayAmountMinor    BigInt                  @default(0) @map("gateway_amount_minor")
+  walletStatus          PaymentWalletLegStatus  @default(none) @map("wallet_status")
+  gatewayStatus         PaymentGatewayLegStatus @default(none) @map("gateway_status")
+  overallStatus         PaymentOverallStatus    @default(created) @map("overall_status")
+  kashierSessionId      String?                 @map("kashier_session_id")
+  kashierOrderId        String?                 @map("kashier_order_id")
+  kashierTransactionIds String[]                @default([]) @map("kashier_transaction_ids")
+  kashierRefundIds      String[]                @default([]) @map("kashier_refund_ids")
+  walletReservationTxId String?                 @map("wallet_reservation_tx_id")
+  walletCaptureTxId     String?                 @map("wallet_capture_tx_id")
+  walletReleaseTxId     String?                 @map("wallet_release_tx_id")
+  walletRefundTxIds     String[]                @default([]) @map("wallet_refund_tx_ids")
+  idempotencyKey        String?                 @unique @map("idempotency_key")
+  paidAt                DateTime?               @map("paid_at")
+  refundedAt            DateTime?               @map("refunded_at")
+  refundedMinor         BigInt                  @default(0) @map("refunded_minor")
+  compensatedMinor      BigInt                  @default(0) @map("compensated_minor")
+  lastRefundAttemptAt   DateTime?               @map("last_refund_attempt_at")
+  refundLockToken       String?                 @map("refund_lock_token")
+  refundLockAcquiredAt  DateTime?               @map("refund_lock_acquired_at")
+  createdAt             DateTime                @default(now()) @map("created_at")
+  updatedAt             DateTime                @updatedAt @map("updated_at")
+
+  timeline PaymentTimelineEvent[]
+
+  @@index([userId, createdAt(sort: Desc)])
+  @@index([overallStatus, createdAt(sort: Desc)])
+  @@index([bookingId])
+  @@index([kashierSessionId])
+  @@index([kashierOrderId])
+  @@map("payments")
+}
+
+model PaymentTimelineEvent {
+  id        String   @id @default(uuid())
+  paymentId String   @map("payment_id")
+  idx       Int
+  at        DateTime @default(now())
+  event     String
+  detail    String?
+  actor     String   @default("system")
+  meta      Json?
+
+  payment Payment @relation(fields: [paymentId], references: [id], onDelete: Cascade)
+
+  @@index([paymentId, idx])
+  @@map("payment_timeline_events")
+}
+
+model WithdrawalRequest {
+  id                String       @id @default(uuid())
+  driverId          String       @map("driver_id")
+  amountMinor       BigInt       @map("amount_minor")
+  status            String       @default("pending")
+  payoutMethod      PayoutMethod @map("payout_method")
+  payoutDestination String       @map("payout_destination")
+  rejectionReason   String?      @map("rejection_reason")
+  resolvedById      String?      @map("resolved_by_id")
+  requestedAt       DateTime     @default(now()) @map("requested_at")
+  resolvedAt        DateTime?    @map("resolved_at")
+  createdAt         DateTime     @default(now()) @map("created_at")
+  updatedAt         DateTime     @updatedAt @map("updated_at")
+
+  @@index([driverId, status, createdAt(sort: Desc)])
+  @@index([status, createdAt(sort: Desc)])
+  @@map("withdrawal_requests")
+}
+
+model RefundRequest {
+  id              String    @id @default(uuid())
+  tripId          String    @map("trip_id")
+  passengerId     String    @map("passenger_id")
+  requestedAt     DateTime  @default(now()) @map("requested_at")
+  refundMinor     BigInt    @map("refund_minor")
+  retainedMinor   BigInt    @map("retained_minor")
+  tier            String
+  status          String    @default("pending")
+  reviewedAt      DateTime? @map("reviewed_at")
+  reviewedById    String?   @map("reviewed_by_id")
+  rejectionReason String?   @map("rejection_reason")
+  createdAt       DateTime  @default(now()) @map("created_at")
+  updatedAt       DateTime  @updatedAt @map("updated_at")
+
+  @@index([status, requestedAt(sort: Desc)])
+  @@index([passengerId, requestedAt(sort: Desc)])
+  @@index([tripId])
+  @@map("refund_requests")
+}
+
+model PromoCode {
+  id            String       @id @default(uuid())
+  code          String       @unique
+  discountType  DiscountType @default(percentage) @map("discount_type")
+  discountValue Float        @map("discount_value")
+  maxUses       Int?         @map("max_uses")
+  expiresAt     DateTime?    @map("expires_at")
+  usedCount     Int          @default(0) @map("used_count")
+  isActive      Boolean      @default(true) @map("is_active")
+  createdById   String?      @map("created_by_id")
+  createdAt     DateTime     @default(now()) @map("created_at")
+  updatedAt     DateTime     @updatedAt @map("updated_at")
+
+  usages PromoCodeUsage[]
+  trips  Trip[]
+
+  @@index([expiresAt])
+  @@map("promo_codes")
+}
+
+model PromoCodeUsage {
+  id            String       @id @default(uuid())
+  promoCodeId   String       @map("promo_code_id")
+  userId        String       @map("user_id")
+  tripId        String       @map("trip_id")
+  discountType  DiscountType @default(percentage) @map("discount_type")
+  discountValue Float        @map("discount_value")
+  createdAt     DateTime     @default(now()) @map("created_at")
+  updatedAt     DateTime     @updatedAt @map("updated_at")
+
+  promoCode PromoCode @relation(fields: [promoCodeId], references: [id], onDelete: Restrict)
+
+  @@index([promoCodeId, createdAt(sort: Desc)])
+  @@index([userId])
+  @@index([tripId])
+  @@map("promo_code_usages")
+}
+
+model ReferralSettings {
+  id                       String   @id @default(uuid())
+  singletonKey             String   @unique @default("passenger") @map("singleton_key")
+  referrerBonusMinor       BigInt   @default(5000) @map("referrer_bonus_minor")
+  refereeBonusMinor        BigInt   @default(10000) @map("referee_bonus_minor")
+  maxUsersPerCode          Int      @default(5) @map("max_users_per_code")
+  isActive                 Boolean  @default(true) @map("is_active")
+  createdAt                DateTime @default(now()) @map("created_at")
+  updatedAt                DateTime @updatedAt @map("updated_at")
+
+  @@map("referral_settings")
+}
+
+model ReferralUsage {
+  id                 String    @id @default(uuid())
+  referrerId         String    @map("referrer_id")
+  referredUserId     String    @unique @map("referred_user_id")
+  referrerBonusMinor BigInt    @map("referrer_bonus_minor")
+  refereeBonusMinor  BigInt    @map("referee_bonus_minor")
+  status             String    @default("pending")
+  creditedAt         DateTime? @map("credited_at")
+  firstTripId        String?   @map("first_trip_id")
+  createdAt          DateTime  @default(now()) @map("created_at")
+  updatedAt          DateTime  @updatedAt @map("updated_at")
+
+  @@index([referrerId, status, createdAt])
+  @@index([firstTripId])
+  @@map("referral_usages")
+}
+
+model ReferralAuditLog {
+  id             String   @id @default(uuid())
+  eventType      String   @map("event_type")
+  actorId        String   @map("actor_id")
+  targetUserId   String   @map("target_user_id")
+  actorSnapshot  Json     @map("actor_snapshot")
+  targetSnapshot Json     @map("target_snapshot")
+  createdAt      DateTime @default(now()) @map("created_at")
+
+  @@index([eventType, createdAt(sort: Desc)])
+  @@index([targetUserId])
+  @@map("referral_audit_logs")
+}
+
+model AdminReferralCampaign {
+  id                String   @id @default(uuid())
+  role              UserRole @unique
+  token             String   @unique
+  rewardAmountMinor BigInt   @map("reward_amount_minor")
+  maxUses           Int?     @map("max_uses")
+  usedCount         Int      @default(0) @map("used_count")
+  isActive          Boolean  @default(false) @map("is_active")
+  createdById       String   @map("created_by_id")
+  createdAt         DateTime @default(now()) @map("created_at")
+  updatedAt         DateTime @updatedAt @map("updated_at")
+
+  usages    AdminReferralUsage[]
+  auditLogs AdminReferralAuditLog[]
+
+  @@map("admin_referral_campaigns")
+}
+
+model AdminReferralUsage {
+  id                String   @id @default(uuid())
+  campaignId        String   @map("campaign_id")
+  recipientUserId   String   @unique @map("recipient_user_id")
+  rewardAmountMinor BigInt   @map("reward_amount_minor")
+  status            String   @default("credited")
+  creditedAt        DateTime @default(now()) @map("credited_at")
+  createdAt         DateTime @default(now()) @map("created_at")
+  updatedAt         DateTime @updatedAt @map("updated_at")
+
+  campaign AdminReferralCampaign @relation(fields: [campaignId], references: [id], onDelete: Restrict)
+
+  @@index([campaignId, createdAt(sort: Desc)])
+  @@map("admin_referral_usages")
+}
+
+model AdminReferralAuditLog {
+  id                String   @id @default(uuid())
+  campaignId        String   @map("campaign_id")
+  eventType         String   @map("event_type")
+  actorId           String   @map("actor_id")
+  recipientUserId   String?  @map("recipient_user_id")
+  actorSnapshot     Json     @map("actor_snapshot")
+  recipientSnapshot Json?    @map("recipient_snapshot")
+  metadata          Json?
+  createdAt         DateTime @default(now()) @map("created_at")
+
+  campaign AdminReferralCampaign @relation(fields: [campaignId], references: [id], onDelete: Cascade)
+
+  @@index([campaignId, createdAt(sort: Desc)])
+  @@map("admin_referral_audit_logs")
+}
+
+// ---------------------------------------------------------------------------
+// 5. Geo, Stations, Vehicles, Regions & System Settings
+// ---------------------------------------------------------------------------
+
+model Station {
+  id               String                                 @id @default(uuid())
+  objectId         Int                                    @map("object_id")
+  name             String                                 @default("")
+  direction        String                                 @default("")
+  zones            String                                 @default("")
+  description      String                                 @default("")
+  landmark         String                                 @default("")
+  stationType      String                                 @default("") @map("station_type")
+  lat              Float
+  lng              Float
+  geom             Unsupported("extensions.geography(Point, 4326)")?
+  active           Boolean                                @default(true)
+  regionCode       RegionCode?                            @map("region_code")
+  cityCode         String                                 @map("city_code")
+  datasetVersionId String?                                @map("dataset_version_id")
+  sourceObjectId   Int?                                   @map("source_object_id")
+  sourceKind       String                                 @default("dataset") @map("source_kind")
+  createdAt        DateTime                               @default(now()) @map("created_at")
+  updatedAt        DateTime                               @updatedAt @map("updated_at")
+
+  @@unique([regionCode, cityCode, objectId])
+  @@index([regionCode, cityCode, active])
+  @@map("stations")
+}
+
+model StationDataset {
+  id                 String     @id @default(uuid())
+  regionCode         RegionCode @map("region_code")
+  cityCode           String     @map("city_code")
+  version            Int
+  status             String     @default("UPLOADED")
+  fileOriginalName   String     @map("file_original_name")
+  fileContentType    String     @map("file_content_type")
+  fileSize           Int        @map("file_size")
+  fileChecksumSha256 String     @map("file_checksum_sha256")
+  fileStorageKey     String     @map("file_storage_key")
+  uploadedById       String     @map("uploaded_by_id")
+  uploadedAt         DateTime   @default(now()) @map("uploaded_at")
+  validatedAt        DateTime?  @map("validated_at")
+  publishedAt        DateTime?  @map("published_at")
+  publishedById      String?    @map("published_by_id")
+  stationCount       Int        @default(0) @map("station_count")
+  validCount         Int        @default(0) @map("valid_count")
+  invalidCount       Int        @default(0) @map("invalid_count")
+  newCount           Int        @default(0) @map("new_count")
+  updatedCount       Int        @default(0) @map("updated_count")
+  removedCount       Int        @default(0) @map("removed_count")
+  unchangedCount     Int        @default(0) @map("unchanged_count")
+  errors             Json       @default("[]")
+  warnings           Json       @default("[]")
+  normalizedStations Json       @default("[]") @map("normalized_stations")
+  createdAt          DateTime   @default(now()) @map("created_at")
+  updatedAt          DateTime   @updatedAt @map("updated_at")
+
+  @@unique([regionCode, cityCode, version])
+  @@index([regionCode, cityCode, createdAt(sort: Desc)])
+  @@map("station_datasets")
+}
+
+model StationOverride {
+  id            String     @id @default(uuid())
+  regionCode    RegionCode @map("region_code")
+  cityCode      String     @map("city_code")
+  stationId     String     @map("station_id")
+  objectId      Int        @map("object_id")
+  fields        Json       @default("{}")
+  actorId       String     @map("actor_id")
+  reason        String     @default("")
+  sourceRemoved Boolean    @default(false) @map("source_removed")
+  createdAt     DateTime   @default(now()) @map("created_at")
+  updatedAt     DateTime   @updatedAt @map("updated_at")
+
+  @@unique([regionCode, cityCode, objectId])
+  @@unique([regionCode, cityCode, stationId])
+  @@map("station_overrides")
+}
+
+model StationRegionState {
+  id                         String     @id @default(uuid())
+  regionCode                 RegionCode @map("region_code")
+  cityCode                   String     @map("city_code")
+  activeDatasetVersionId     String?    @map("active_dataset_version_id")
+  publishingDatasetVersionId String?    @map("publishing_dataset_version_id")
+  lockAcquiredAt             DateTime?  @map("lock_acquired_at")
+  createdAt                  DateTime   @default(now()) @map("created_at")
+  updatedAt                  DateTime   @updatedAt @map("updated_at")
+
+  @@unique([regionCode, cityCode])
+  @@map("station_region_states")
+}
+
+model StationSuggestion {
+  id                 String     @id @default(uuid())
+  requestNumber      Int        @unique @map("request_number")
+  requesterId        String     @map("requester_id")
+  requesterSnapshot  Json       @map("requester_snapshot")
+  regionCode         RegionCode @map("region_code")
+  cityCode           String?    @map("city_code")
+  locationType       String     @map("location_type")
+  targetLocation     Json       @map("target_location")
+  suggestedPoint     Json       @map("suggested_point")
+  zoneName           String     @map("zone_name")
+  description        String
+  status             String     @default("pending")
+  reviewedById       String?    @map("reviewed_by_id")
+  reviewedAt         DateTime?  @map("reviewed_at")
+  rejectionReason    String     @default("") @map("rejection_reason")
+  stationId          String?    @map("station_id")
+  createdAt          DateTime   @default(now()) @map("created_at")
+  updatedAt          DateTime   @updatedAt @map("updated_at")
+
+  @@index([status, createdAt(sort: Desc)])
+  @@index([regionCode, cityCode, createdAt(sort: Desc)])
+  @@map("station_suggestions")
+}
+
+model StationAuditLog {
+  id               String     @id @default(uuid())
+  action           String
+  regionCode       RegionCode @map("region_code")
+  cityCode         String?    @map("city_code")
+  datasetVersionId String?    @map("dataset_version_id")
+  stationId        String?    @map("station_id")
+  actorId          String     @map("actor_id")
+  metadata         Json       @default("{}")
+  createdAt        DateTime   @default(now()) @map("created_at")
+
+  @@index([regionCode, cityCode, createdAt(sort: Desc)])
+  @@index([actorId])
+  @@map("station_audit_logs")
+}
+
+model Vehicle {
+  id             String       @id @default(uuid())
+  key            String       @unique
+  label          String
+  rate           Float
+  additionalRate Float        @default(0) @map("additional_rate")
+  ride           RideType
+  buffer         Int
+  window         Int
+  capacity       Int
+  occupancy      Int          @default(0)
+  minOccupancy   Int          @map("min_occupancy")
+  minimumCharge  Float        @default(0) @map("minimum_charge")
+  vehicleTypeNum Int          @default(0) @map("vehicle_type_num")
+  tripTypeNum    Int          @default(0) @map("trip_type_num")
+  regionCodes    RegionCode[] @default([]) @map("region_codes")
+  sortOrder      Int          @default(0) @map("sort_order")
+  active         Boolean      @default(true)
+  createdAt      DateTime     @default(now()) @map("created_at")
+  updatedAt      DateTime     @updatedAt @map("updated_at")
+
+  regionConfigs VehicleRegionConfig[]
+
+  @@map("vehicles")
+}
+
+model VehicleRegionConfig {
+  id                String       @id @default(uuid())
+  vehicleId         String       @map("vehicle_id")
+  regionCode        RegionCode   @map("region_code")
+  cityCode          String       @default("") @map("city_code") // "" = region-level fallback
+  currencyCode      CurrencyCode @map("currency_code")
+  pricingConfigured Boolean      @default(false) @map("pricing_configured")
+  active            Boolean      @default(true)
+  rate              Float
+  additionalRate    Float        @default(0) @map("additional_rate")
+  buffer            Int
+  window            Int
+  capacity          Int
+  occupancy         Int
+  minOccupancy      Int          @map("min_occupancy")
+  minimumCharge     Float        @default(0) @map("minimum_charge")
+  vehicleTypeNum    Int          @default(0) @map("vehicle_type_num")
+  tripTypeNum       Int          @default(0) @map("trip_type_num")
+  sortOrder         Int          @default(0) @map("sort_order")
+
+  vehicle Vehicle @relation(fields: [vehicleId], references: [id], onDelete: Cascade)
+
+  @@unique([vehicleId, regionCode, cityCode])
+  @@index([regionCode, cityCode, active])
+  @@map("vehicle_region_configs")
+}
+
+model VehicleCatalogState {
+  id        String   @id @default(uuid())
+  key       String   @unique
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  @@map("vehicle_catalog_states")
+}
+
+model OperatingCity {
+  id             String     @id @default(uuid())
+  cityCode       String     @map("city_code")
+  regionCode     RegionCode @map("region_code")
+  name           String
+  nameAr         String     @map("name_ar")
+  isCapital      Boolean    @default(false) @map("is_capital")
+  active         Boolean    @default(true)
+  timezone       String
+  mapCenterLat   Float      @map("map_center_lat")
+  mapCenterLng   Float      @map("map_center_lng")
+  mapZoom        Int        @default(11) @map("map_zoom")
+  boundsMinLat   Float?     @map("bounds_min_lat")
+  boundsMaxLat   Float?     @map("bounds_max_lat")
+  boundsMinLng   Float?     @map("bounds_min_lng")
+  boundsMaxLng   Float?     @map("bounds_max_lng")
+  zoneFeatures   Json       @default("[]") @map("zone_features")
+  zoneSourceName String     @default("") @map("zone_source_name")
+  createdAt      DateTime   @default(now()) @map("created_at")
+  updatedAt      DateTime   @updatedAt @map("updated_at")
+
+  @@unique([regionCode, cityCode])
+  @@index([regionCode, active, isCapital(sort: Desc), name])
+  @@map("operating_cities")
+}
+
+model MapSettings {
+  id                    String     @id @default(uuid())
+  regionCode            RegionCode @map("region_code")
+  cityCode              String     @map("city_code")
+  provider              String
+  canvasStyle           String     @default("roadmap") @map("canvas_style")
+  osmTheme              String     @default("app") @map("osm_theme")
+  showStations          Boolean    @default(true) @map("show_stations")
+  stationAssignmentMode String     @default("shared-vehicles") @map("station_assignment_mode")
+  directPointZoneIds    String[]   @default([]) @map("direct_point_zone_ids")
+  stationZoneIds        String[]   @default([]) @map("station_zone_ids")
+  showZones             Boolean    @default(false) @map("show_zones")
+  showZoneLabels        Boolean    @default(false) @map("show_zone_labels")
+  maskOutsideZones      Boolean    @default(false) @map("mask_outside_zones")
+  createdAt             DateTime   @default(now()) @map("created_at")
+  updatedAt             DateTime   @updatedAt @map("updated_at")
+
+  @@unique([regionCode, cityCode])
+  @@map("map_settings")
+}
+
+model ZoneDataset {
+  id           String     @id @default(uuid())
+  regionCode   RegionCode @unique @map("region_code")
+  sourceName   String     @map("source_name")
+  features     Json       @default("[]")
+  featureCount Int        @map("feature_count")
+  updatedById  String     @map("updated_by_id")
+  createdAt    DateTime   @default(now()) @map("created_at")
+  updatedAt    DateTime   @updatedAt @map("updated_at")
+
+  @@map("zone_datasets")
+}
+
+model AdminSettings {
+  id                                    String    @id @default(uuid())
+  walletReserveMinor                    BigInt    @default(20000) @map("wallet_reserve_minor")
+  defaultWithdrawalLimitMinor           BigInt?   @map("default_withdrawal_limit_minor")
+  availabilityLockTime                  String    @default("17:00") @map("availability_lock_time")
+  nomatchCutoffTime                     String    @default("23:00") @map("nomatch_cutoff_time")
+  sharedRideWaitingListEnabled          Boolean   @default(true) @map("shared_ride_waiting_list_enabled")
+  sharedRideWaitingListEnabledUpdatedBy String?   @map("shared_ride_waiting_list_updated_by")
+  sharedRideWaitingListEnabledUpdatedAt DateTime? @map("shared_ride_waiting_list_updated_at")
+  verificationMethod                    String    @default("sms_otp") @map("verification_method")
+  cancellationTiers                     Json      @default("[]") @map("cancellation_tiers")
+  passengerCancellationTiers            Json      @default("[]") @map("passenger_cancellation_tiers")
+  broadcastOriginFilter                 Json      @default("{\"enabled\":true,\"radiusKm\":7}") @map("broadcast_origin_filter")
+  broadcastDestinationFilter            Json      @default("{\"enabled\":true,\"radiusKm\":7}") @map("broadcast_destination_filter")
+  createdAt                             DateTime  @default(now()) @map("created_at")
+  updatedAt                             DateTime  @updatedAt @map("updated_at")
+
+  @@map("admin_settings")
+}
+
+// ---------------------------------------------------------------------------
+// 6. Safety, Ratings, Support, Chat, Notifications, Media & Audit Logs
+// ---------------------------------------------------------------------------
+
+model Rating {
+  id           String   @id @default(uuid())
+  tripId       String   @unique @map("trip_id")
+  userId       String   @map("user_id")
+  driverRating Int      @map("driver_rating")
+  carRating    Int      @map("car_rating")
+  feedback     String   @default("")
+  createdAt    DateTime @default(now()) @map("created_at")
+  updatedAt    DateTime @updatedAt @map("updated_at")
+
+  trip Trip @relation(fields: [tripId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@map("ratings")
+}
+
+model RideIncident {
+  id                 String    @id @default(uuid())
+  rideId             String    @map("ride_id")
+  driverId           String    @map("driver_id")
+  type               String
+  note               String?
+  rideStatusAtReport String    @map("ride_status_at_report")
+  status             String    @default("open")
+  resolution         String?
+  adminNote          String?   @map("admin_note")
+  resolvedById       String?   @map("resolved_by_id")
+  resolvedAt         DateTime? @map("resolved_at")
+  createdAt          DateTime  @default(now()) @map("created_at")
+  updatedAt          DateTime  @updatedAt @map("updated_at")
+
+  ride  Ride               @relation(fields: [rideId], references: [id], onDelete: Cascade)
+  trips RideIncidentTrip[]
+
+  @@index([status, createdAt(sort: Desc)])
+  @@index([driverId])
+  @@map("ride_incidents")
+}
+
+model RideIncidentTrip {
+  incidentId    String  @map("incident_id")
+  tripId        String  @map("trip_id")
+  needsFollowUp Boolean @default(false) @map("needs_follow_up")
+
+  incident RideIncident @relation(fields: [incidentId], references: [id], onDelete: Cascade)
+
+  @@id([incidentId, tripId])
+  @@index([tripId])
+  @@map("ride_incident_trips")
+}
+
+model TripReport {
+  id           String    @id @default(uuid())
+  tripId       String    @map("trip_id")
+  userId       String    @map("user_id")
+  driverId     String?   @map("driver_id")
+  category     String
+  description  String
+  status       String    @default("open")
+  adminNote    String?   @map("admin_note")
+  reviewedById String?   @map("reviewed_by_id")
+  reviewedAt   DateTime? @map("reviewed_at")
+  createdAt    DateTime  @default(now()) @map("created_at")
+  updatedAt    DateTime  @updatedAt @map("updated_at")
+
+  @@index([tripId, userId])
+  @@index([status, createdAt(sort: Desc)])
+  @@map("trip_reports")
+}
+
+model TripMessage {
+  id         String   @id @default(uuid())
+  tripId     String   @map("trip_id")
+  senderId   String   @map("sender_id")
+  senderRole String   @default("user") @map("sender_role")
+  kind       String   @default("text")
+  presetKey  String?  @map("preset_key")
+  text       String?
+  createdAt  DateTime @default(now()) @map("created_at")
+  updatedAt  DateTime @updatedAt @map("updated_at")
+
+  trip Trip @relation(fields: [tripId], references: [id], onDelete: Cascade)
+
+  @@index([tripId, createdAt])
+  @@map("trip_messages")
+}
+
+model ChatReadState {
+  id         String   @id @default(uuid())
+  tripId     String   @map("trip_id")
+  userId     String   @map("user_id")
+  lastReadAt DateTime @map("last_read_at")
+  createdAt  DateTime @default(now()) @map("created_at")
+  updatedAt  DateTime @updatedAt @map("updated_at")
+
+  @@unique([tripId, userId])
+  @@index([updatedAt])
+  @@map("chat_read_states")
+}
+
+model ChatReport {
+  id           String    @id @default(uuid())
+  tripId       String    @map("trip_id")
+  rideId       String    @map("ride_id")
+  reporterId   String    @map("reporter_id")
+  reporterRole String    @map("reporter_role")
+  reason       String
+  note         String?
+  status       String    @default("open")
+  adminNote    String?   @map("admin_note")
+  reviewedById String?   @map("reviewed_by_id")
+  reviewedAt   DateTime? @map("reviewed_at")
+  snapshot     Json
+  createdAt    DateTime  @default(now()) @map("created_at")
+  updatedAt    DateTime  @updatedAt @map("updated_at")
+
+  @@index([status, createdAt(sort: Desc)])
+  @@index([tripId])
+  @@map("chat_reports")
+}
+
+model SupportConversation {
+  id                   String           @id @default(uuid())
+  userId               String?          @map("user_id")
+  contactName          String           @map("contact_name")
+  contactEmail         String           @default("") @map("contact_email")
+  category             String
+  status               String           @default("open")
+  lastMessage          String           @map("last_message")
+  lastMessageAt        DateTime         @default(now()) @map("last_message_at")
+  customerLastReadAt   DateTime?        @map("customer_last_read_at")
+  adminLastReadAt      DateTime?        @map("admin_last_read_at")
+  guestAccessTokenHash String?          @map("guest_access_token_hash")
+  createdAt            DateTime         @default(now()) @map("created_at")
+  updatedAt            DateTime         @updatedAt @map("updated_at")
+
+  messages SupportMessage[]
+
+  @@index([status, lastMessageAt(sort: Desc)])
+  @@index([userId, lastMessageAt(sort: Desc)])
+  @@map("support_conversations")
+}
+
+model SupportMessage {
+  id             String   @id @default(uuid())
+  conversationId String   @map("conversation_id")
+  senderId       String?  @map("sender_id")
+  senderRole     String   @map("sender_role")
+  text           String
+  eventType      String?  @map("event_type")
+  status         String?
+  createdAt      DateTime @default(now()) @map("created_at")
+  updatedAt      DateTime @updatedAt @map("updated_at")
+
+  conversation SupportConversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+
+  @@index([conversationId, createdAt])
+  @@index([conversationId, senderRole, createdAt])
+  @@map("support_messages")
+}
+
+model Notification {
+  id             String    @id @default(uuid())
+  userId         String    @map("user_id")
+  type           String
+  title          String
+  body           String
+  titleAr        String    @default("") @map("title_ar")
+  bodyAr         String    @default("") @map("body_ar")
+  data           Json      @default("{}")
+  sentAt         DateTime  @default(now()) @map("sent_at")
+  deliveryStatus String    @default("pending") @map("delivery_status")
+  deliveredAt    DateTime? @map("delivered_at")
+  seenAt         DateTime? @map("seen_at")
+  isRead         Boolean   @default(false) @map("is_read")
+  readAt         DateTime? @map("read_at")
+  createdAt      DateTime  @default(now()) @map("created_at")
+  updatedAt      DateTime  @updatedAt @map("updated_at")
+
+  @@index([userId, createdAt(sort: Desc), id(sort: Desc)])
+  @@index([userId, isRead, createdAt(sort: Desc)])
+  @@map("notifications")
+}
+
+model NotificationTemplate {
+  id          String   @id @default(uuid())
+  name        String
+  title       String
+  message     String
+  titleAr     String   @default("") @map("title_ar")
+  messageAr   String   @default("") @map("message_ar")
+  icon        String   @default("bell")
+  style       String   @default("info")
+  linkUrl     String   @default("") @map("link_url")
+  linkLabel   String   @default("") @map("link_label")
+  linkLabelAr String   @default("") @map("link_label_ar")
+  createdById String   @map("created_by_id")
+  createdAt   DateTime @default(now()) @map("created_at")
+  updatedAt   DateTime @updatedAt @map("updated_at")
+
+  @@unique([createdById, name])
+  @@map("notification_templates")
+}
+
+model PushSubscription {
+  id             String   @id @default(uuid())
+  userId         String   @map("user_id")
+  endpoint       String   @unique
+  expirationTime Float?   @map("expiration_time")
+  keyP256dh      String   @map("key_p256dh")
+  keyAuth        String   @map("key_auth")
+  userAgent      String   @default("") @map("user_agent")
+  createdAt      DateTime @default(now()) @map("created_at")
+  updatedAt      DateTime @updatedAt @map("updated_at")
+
+  @@index([userId, updatedAt(sort: Desc)])
+  @@map("push_subscriptions")
+}
+
+model AdminActivityNotification {
+  id        String    @id @default(uuid())
+  adminId   String    @map("admin_id")
+  eventType String    @map("event_type")
+  dedupeKey String    @map("dedupe_key")
+  title     String
+  body      String
+  data      Json      @default("{}")
+  isRead    Boolean   @default(false) @map("is_read")
+  readAt    DateTime? @map("read_at")
+  createdAt DateTime  @default(now()) @map("created_at")
+  updatedAt DateTime  @updatedAt @map("updated_at")
+
+  @@unique([adminId, dedupeKey])
+  @@index([adminId, createdAt(sort: Desc)])
+  @@map("admin_activity_notifications")
+}
+
+model AuditLog {
+  id              String   @id @default(uuid())
+  tripId          String?  @map("trip_id")
+  rideId          String?  @map("ride_id")
+  userId          String   @map("user_id")
+  driverId        String?  @map("driver_id")
+  status          String
+  previousStatus  String?  @map("previous_status")
+  action          String
+  description     String
+  stationIndex    Int?     @map("station_index")
+  stationName     String?  @map("station_name")
+  boardingCount   Int?     @map("boarding_count")
+  alightingCount  Int?     @map("alighting_count")
+  actionTimestamp DateTime @default(now()) @map("action_timestamp")
+  metadata        Json     @default("{}")
+  actorType       String   @default("system") @map("actor_type")
+  actorId         String?  @map("actor_id")
+  createdAt       DateTime @default(now()) @map("created_at")
+  updatedAt       DateTime @updatedAt @map("updated_at")
+
+  @@index([tripId, createdAt(sort: Desc)])
+  @@index([userId, createdAt(sort: Desc)])
+  @@index([driverId, createdAt(sort: Desc)])
+  @@index([action, createdAt(sort: Desc)])
+  @@index([createdAt(sort: Desc)])
+  @@map("audit_logs")
+}
+
+model MediaFile {
+  id             String   @id @default(uuid())
+  filename       String   @unique
+  originalName   String?  @map("original_name")
+  contentType    String   @map("content_type")
+  sizeBytes      Int      @map("size_bytes")
+  checksumSha256 String   @map("checksum_sha256")
+  bucket         String   @default("uploads")
+  storagePath    String   @map("storage_path")
+  uploadedById   String?  @map("uploaded_by_id")
+  createdAt      DateTime @default(now()) @map("created_at")
+
+  @@index([createdAt(sort: Desc)])
+  @@map("media_files")
+}

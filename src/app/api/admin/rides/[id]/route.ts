@@ -1,40 +1,75 @@
 import { NextRequest, NextResponse } from "next/server";
-import { isValidObjectId } from "mongoose";
+import type { Prisma } from "@prisma/client";
 import { adminAuth } from "@/lib/middleware/adminAuth";
-import { connectDB } from "@/lib/db/mongoose";
+import { prisma, withTx } from "@/lib/db/prisma";
+import { isValidEntityId, newEntityId } from "@/lib/db/ids";
+import { toMinor } from "@/lib/db/money";
+import {
+  appendRideLog,
+  findRideRow,
+  mapAvailabilityToDto,
+  mapRideToDto,
+  rideInclude,
+} from "@/lib/repositories/ride.repo";
 import { deleteRideAndRestoreTrips } from "@/lib/services/rideService";
 import { normalizeSharedRidePassengers } from "@/lib/services/sharedRideManifest";
-import "@/models/Availability";
-import { Ride } from "@/models/Ride";
-import { Trip } from "@/models/Trip";
-import { User } from "@/models/User";
 
-function toObjectIdString(value: unknown) {
+function toEntityIdString(value: unknown) {
   const id = String(value ?? "");
-  return isValidObjectId(id) ? id : null;
+  return isValidEntityId(id) ? id : null;
 }
 
 export async function GET(
-  req: NextRequest,
+  _req: NextRequest,
   { params }: { params: Promise<{ id: string }> },
 ) {
   const auth = await adminAuth();
   if (!auth.authorized) return auth.response;
 
   const { id } = await params;
-  await connectDB();
-
-  const ride = await Ride.findById(id)
-    .populate("driverId", "name phone email userNumber")
-    .populate(
-      "availabilityId",
-      "availabilityNumber date startLocation endLocation startTime endTime status",
-    )
-    .lean();
-
-  if (!ride) {
+  if (!isValidEntityId(id)) {
     return NextResponse.json({ error: "Ride not found" }, { status: 404 });
   }
+
+  const rideRow = await prisma.ride.findUnique({
+    where: { id },
+    include: {
+      ...rideInclude,
+      driver: {
+        select: {
+          id: true,
+          name: true,
+          phone: true,
+          email: true,
+          userNumber: true,
+        },
+      },
+      availability: true,
+    },
+  });
+
+  if (!rideRow) {
+    return NextResponse.json({ error: "Ride not found" }, { status: 404 });
+  }
+
+  const rideDto = mapRideToDto(rideRow);
+  const availabilityDto = rideRow.availability
+    ? mapAvailabilityToDto(rideRow.availability)
+    : null;
+  const ride = {
+    ...rideDto,
+    driverId: rideRow.driver
+      ? {
+          _id: rideRow.driver.id,
+          id: rideRow.driver.id,
+          name: rideRow.driver.name,
+          phone: rideRow.driver.phone,
+          email: rideRow.driver.email,
+          userNumber: rideRow.driver.userNumber,
+        }
+      : null,
+    availabilityId: availabilityDto,
+  };
 
   // Derives station-relative order (not raw import order) and preserves live status.
   const manifestPassengers = normalizeSharedRidePassengers(
@@ -42,18 +77,17 @@ export async function GET(
   );
   if (manifestPassengers.length === 0) {
     const routePassengersByTripId = new Map<string, Record<string, unknown>>();
-    for (const stop of ride.route ?? []) {
-      for (const passenger of [
-        ...(stop.boarding ?? []),
-        ...(stop.alighting ?? []),
-      ]) {
+    for (const stop of rideDto.route ?? []) {
+      const boardingList = Array.isArray(stop.boarding) ? stop.boarding : [];
+      const alightingList = Array.isArray(stop.alighting) ? stop.alighting : [];
+      for (const passenger of [...boardingList, ...alightingList]) {
         if (
           passenger &&
           typeof passenger === "object" &&
-          passenger.tripId
+          (passenger as { tripId?: unknown }).tripId
         ) {
           routePassengersByTripId.set(
-            String(passenger.tripId),
+            String((passenger as { tripId?: unknown }).tripId),
             passenger as Record<string, unknown>,
           );
         }
@@ -75,9 +109,9 @@ export async function GET(
     }
   >();
   for (const passenger of manifestPassengers) {
-    const userId = toObjectIdString(passenger.userId);
+    const userId = toEntityIdString(passenger.userId);
     if (!userId) continue;
-    const tripId = toObjectIdString(passenger.tripId) ?? undefined;
+    const tripId = toEntityIdString(passenger.tripId) ?? undefined;
     passengerByTripId.set(tripId ?? userId, {
       userId,
       tripId,
@@ -104,34 +138,48 @@ export async function GET(
       [...passengerByTripId.values()].map((passenger) => passenger.userId),
     ),
   ];
-  const users = passengerIds.length
-    ? await User.find({ _id: { $in: passengerIds } })
-        .select("userNumber name phone profilePic")
-        .lean<
-          {
-            _id: unknown;
-            userNumber?: number;
-            name?: string;
-            phone?: string;
-            profilePic?: string | null;
-          }[]
-        >()
+  const userRows = passengerIds.length
+    ? await prisma.user.findMany({
+        where: { id: { in: passengerIds } },
+        select: {
+          id: true,
+          userNumber: true,
+          name: true,
+          phone: true,
+          profilePic: true,
+        },
+      })
     : [];
-  const tripIds = [...new Set(
-    [...passengerByTripId.values()]
-      .filter((passenger) => passenger.tripNumber == null)
-      .map((passenger) => passenger.tripId)
-      .filter((tripId): tripId is string => Boolean(tripId)),
-  )];
+  const tripIds = [
+    ...new Set(
+      [...passengerByTripId.values()]
+        .filter((passenger) => passenger.tripNumber == null)
+        .map((passenger) => passenger.tripId)
+        .filter((tripId): tripId is string => Boolean(tripId)),
+    ),
+  ];
   const trips = tripIds.length
-    ? await Trip.find({ _id: { $in: tripIds } })
-        .select("_id tripNumber")
-        .lean<{ _id: unknown; tripNumber?: number }[]>()
+    ? await prisma.trip.findMany({
+        where: { id: { in: tripIds } },
+        select: { id: true, tripNumber: true },
+      })
     : [];
   const tripNumbersById = new Map(
-    trips.map((trip) => [String(trip._id), trip.tripNumber]),
+    trips.map((trip) => [trip.id, trip.tripNumber]),
   );
-  const usersById = new Map(users.map((user) => [String(user._id), user]));
+  const usersById = new Map(
+    userRows.map((user) => [
+      user.id,
+      {
+        _id: user.id,
+        id: user.id,
+        userNumber: user.userNumber,
+        name: user.name,
+        phone: user.phone,
+        profilePic: user.profilePic,
+      },
+    ]),
+  );
   const passengerDetails = [...passengerByTripId.values()]
     .map((passenger) => ({
       ...passenger,
@@ -145,13 +193,16 @@ export async function GET(
         (second.pickupOrder ?? Number.MAX_SAFE_INTEGER),
     );
 
-  return NextResponse.json({
-    ride: {
-      ...ride,
-      availability: ride.availabilityId ?? null,
-      passengerDetails,
+  return NextResponse.json(
+    {
+      ride: {
+        ...ride,
+        availability: availabilityDto,
+        passengerDetails,
+      },
     },
-  }, { headers: { "Cache-Control": "private, no-store" } });
+    { headers: { "Cache-Control": "private, no-store" } },
+  );
 }
 
 /**
@@ -168,7 +219,6 @@ export async function PATCH(
   if (!auth.authorized) return auth.response;
 
   const { id } = await params;
-  await connectDB();
 
   const body = (await req.json().catch(() => null)) as {
     tripId?: string;
@@ -187,52 +237,171 @@ export async function PATCH(
     );
   }
 
-  const rideDoc = await Ride.findById(id);
-  if (!rideDoc) {
+  if (!isValidEntityId(id)) {
     return NextResponse.json({ error: "Ride not found" }, { status: 404 });
   }
 
-  if (rideDoc.rideType === "shared") {
-    rideDoc.set(
-      "passengers",
-      normalizeSharedRidePassengers(
-        rideDoc.toObject() as Record<string, unknown>,
-      ),
-    );
-  }
+  const outcome = await withTx(async (tx) => {
+    const rideRow = await findRideRow(id, tx);
+    if (!rideRow) {
+      return { kind: "ride_not_found" as const };
+    }
 
-  const passenger = (rideDoc.passengers ?? []).find(
-    (p: { tripId?: unknown }) => String(p.tripId) === String(tripId),
-  );
-  if (!passenger) {
+    const rideDto = mapRideToDto(rideRow);
+    const normalizedPassengers =
+      rideDto.rideType === "shared"
+        ? normalizeSharedRidePassengers(
+            rideDto as unknown as Record<string, unknown>,
+          )
+        : (rideDto.passengers as unknown as Record<string, unknown>[]);
+
+    const target = normalizedPassengers.find(
+      (p) => String(p.tripId) === String(tripId),
+    );
+    if (!target) {
+      return { kind: "passenger_not_found" as const };
+    }
+
+    const existingTripIds = new Set(rideRow.passengers.map((p) => p.tripId));
+
+    if (rideDto.rideType === "shared") {
+      for (const norm of normalizedPassengers) {
+        const normTripId = String(norm.tripId ?? "");
+        if (!normTripId || normTripId === String(tripId)) continue;
+        if (!existingTripIds.has(normTripId)) continue;
+        const orderPatch: Prisma.RidePassengerUpdateInput = {};
+        if (typeof norm.pickupOrder === "number") {
+          orderPatch.pickupOrder = norm.pickupOrder;
+        }
+        if (typeof norm.dropoffOrder === "number") {
+          orderPatch.dropoffOrder = norm.dropoffOrder;
+        }
+        if (Object.keys(orderPatch).length > 0) {
+          await tx.ridePassenger.update({
+            where: { rideId_tripId: { rideId: id, tripId: normTripId } },
+            data: orderPatch,
+          });
+        }
+      }
+    }
+
+    const targetTripId = String(target.tripId);
+    const previousStatus =
+      typeof target.status === "string" ? target.status : "waiting";
+
+    if (existingTripIds.has(targetTripId)) {
+      await tx.ridePassenger.update({
+        where: { rideId_tripId: { rideId: id, tripId: targetTripId } },
+        data: {
+          status: nextStatus!,
+          ...(nextStatus === "no_show" ? { seatNumbers: [] } : {}),
+          ...(typeof target.pickupOrder === "number"
+            ? { pickupOrder: target.pickupOrder }
+            : {}),
+          ...(typeof target.dropoffOrder === "number"
+            ? { dropoffOrder: target.dropoffOrder }
+            : {}),
+        },
+      });
+    } else if (isValidEntityId(targetTripId)) {
+      const tripRow = await tx.trip.findUnique({
+        where: { id: targetTripId },
+      });
+      if (!tripRow) {
+        return { kind: "passenger_not_found" as const };
+      }
+      const pickupObj =
+        target.pickup && typeof target.pickup === "object"
+          ? (target.pickup as { address?: string; lat?: number; lng?: number })
+          : null;
+      const dropoffObj =
+        target.dropoff && typeof target.dropoff === "object"
+          ? (target.dropoff as { address?: string; lat?: number; lng?: number })
+          : null;
+      await tx.ridePassenger.create({
+        data: {
+          id: newEntityId(),
+          rideId: id,
+          tripId: targetTripId,
+          tripNumber:
+            typeof target.tripNumber === "number"
+              ? target.tripNumber
+              : tripRow.tripNumber,
+          userId: target.userId ? String(target.userId) : tripRow.userId,
+          passengerNumber:
+            typeof target.passengerNumber === "number"
+              ? target.passengerNumber
+              : null,
+          pickupAddress: pickupObj?.address ?? tripRow.pickupAddress,
+          pickupLat:
+            typeof pickupObj?.lat === "number"
+              ? pickupObj.lat
+              : tripRow.pickupLat,
+          pickupLng:
+            typeof pickupObj?.lng === "number"
+              ? pickupObj.lng
+              : tripRow.pickupLng,
+          dropoffAddress: dropoffObj?.address ?? tripRow.dropoffAddress,
+          dropoffLat:
+            typeof dropoffObj?.lat === "number"
+              ? dropoffObj.lat
+              : tripRow.dropoffLat,
+          dropoffLng:
+            typeof dropoffObj?.lng === "number"
+              ? dropoffObj.lng
+              : tripRow.dropoffLng,
+          pickupOrder:
+            typeof target.pickupOrder === "number" ? target.pickupOrder : 1,
+          dropoffOrder:
+            typeof target.dropoffOrder === "number" ? target.dropoffOrder : 2,
+          numberOfPassengers:
+            typeof target.numberOfPassengers === "number"
+              ? target.numberOfPassengers
+              : tripRow.numberOfPassengers,
+          tripCostMinor:
+            typeof target.tripCost === "number"
+              ? toMinor(target.tripCost)
+              : tripRow.priceMinor,
+          seatNumbers:
+            nextStatus === "no_show"
+              ? []
+              : Array.isArray(target.seatNumbers)
+                ? (target.seatNumbers as number[])
+                : tripRow.seatNumbers,
+          status: nextStatus!,
+        },
+      });
+    } else {
+      return { kind: "passenger_not_found" as const };
+    }
+
+    await appendRideLog(tx, id, {
+      action: nextStatus === "no_show" ? "no_show" : "restored",
+      tripId: targetTripId,
+      userId: target.userId ? String(target.userId) : null,
+      previousStatus,
+      newStatus: nextStatus!,
+      metadata: { source: "admin" },
+    });
+
+    return { kind: "ok" as const, status: nextStatus! };
+  });
+
+  if (outcome.kind === "ride_not_found") {
+    return NextResponse.json({ error: "Ride not found" }, { status: 404 });
+  }
+  if (outcome.kind === "passenger_not_found") {
     return NextResponse.json(
       { error: "Passenger not found on this ride" },
       { status: 404 },
     );
   }
 
-  const previousStatus = passenger.status;
-  passenger.status = nextStatus as string;
-  if (nextStatus === "no_show") {
-    passenger.seatNumbers = [];
-  }
-  rideDoc.logs?.push({
-    action: nextStatus === "no_show" ? "no_show" : "restored",
-    tripId: passenger.tripId,
-    userId: passenger.userId,
-    previousStatus,
-    newStatus: nextStatus,
-    metadata: { source: "admin" },
-    createdAt: new Date(),
-  });
-
-  await rideDoc.save();
-
-  return NextResponse.json({ ok: true, status: passenger.status });
+  return NextResponse.json({ ok: true, status: outcome.status });
 }
 
 export async function DELETE(
-  req: NextRequest,
+  _req: NextRequest,
   { params }: { params: Promise<{ id: string }> },
 ) {
   const auth = await adminAuth();
@@ -245,9 +414,11 @@ export async function DELETE(
       return NextResponse.json({ error: "Ride not found" }, { status: 404 });
     }
     return NextResponse.json({ ok: true });
-  } catch (err: any) {
+  } catch (err: unknown) {
     return NextResponse.json(
-      { error: err.message || "Failed to delete ride" },
+      {
+        error: err instanceof Error ? err.message : "Failed to delete ride",
+      },
       { status: 500 },
     );
   }

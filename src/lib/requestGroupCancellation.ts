@@ -1,8 +1,7 @@
-import mongoose, { Types, type ClientSession } from "mongoose";
-import { connectDB } from "@/lib/db/mongoose";
-import { Payment } from "@/models/Payment";
-import { Request } from "@/models/Request";
-import { Trip } from "@/models/Trip";
+import type { PaymentOverallStatus } from "@prisma/client";
+import { prisma, withTx, type TxClient } from "@/lib/db/prisma";
+import { isValidEntityId } from "@/lib/db/ids";
+import { fromMinor, toMinor } from "@/lib/db/money";
 import { releasePromoForRequest } from "@/lib/promoCode";
 import { verifyAndSettleBooking } from "@/lib/payments/kashier";
 import { verifyExpiredRequestPayments as verifyExpiredRequestPaymentList } from "@/lib/payments/sessionTiming";
@@ -19,198 +18,195 @@ export {
   RequestGroupCancellationError,
 } from "./requestGroupCancellationCore.ts";
 
-const ACTIVE_PAYMENT_STATUSES = [
+const ACTIVE_PAYMENT_STATUSES: PaymentOverallStatus[] = [
   "created",
   "wallet_reserved",
   "kashier_pending",
 ];
 
+function resolveTxClient(candidate: unknown): TxClient | null {
+  if (
+    candidate &&
+    typeof candidate === "object" &&
+    "$queryRaw" in candidate &&
+    "request" in candidate
+  ) {
+    return candidate as TxClient;
+  }
+  return null;
+}
+
 async function verifyExpiredPayments(requestId: string, userId: string) {
-  const activePayments = await Payment.find({
-    bookingId: new Types.ObjectId(requestId),
-    overallStatus: { $in: ACTIVE_PAYMENT_STATUSES },
-  })
-    .select("_id createdAt")
-    .lean<{ _id: Types.ObjectId; createdAt: Date }[]>();
+  const activePayments = await prisma.payment.findMany({
+    where: {
+      bookingId: requestId,
+      overallStatus: { in: ACTIVE_PAYMENT_STATUSES },
+    },
+    select: { id: true, createdAt: true },
+  });
 
   await verifyExpiredRequestPaymentList(
     activePayments.map((payment) => ({
-      id: String(payment._id),
+      id: payment.id,
       createdAt: payment.createdAt,
     })),
     new Date(),
-    (paymentId) =>
-      verifyAndSettleBooking(requestId, userId, paymentId),
+    (paymentId) => verifyAndSettleBooking(requestId, userId, paymentId),
   );
 }
 
-function createMongooseStore(): RequestGroupCancellationStore<ClientSession> {
+function createPrismaStore(
+  externalTx?: TxClient | null,
+): RequestGroupCancellationStore<TxClient> {
   return {
     async withTransaction<TResult>(
-      work: (session: ClientSession) => Promise<TResult>,
+      work: (tx: TxClient) => Promise<TResult>,
     ): Promise<TResult> {
-      const session = await mongoose.startSession();
-      try {
-        let result!: TResult;
-        await session.withTransaction(async () => {
-          result = await work(session);
-        });
-        return result;
-      } finally {
-        await session.endSession();
-      }
+      return externalTx ? work(externalTx) : withTx(work);
     },
-    async getRequest(session, requestId, userId) {
-      const record = await Request.findOne({
-        _id: new Types.ObjectId(requestId),
-        userId: new Types.ObjectId(userId),
-      })
-        .select("_id userId status paymentStatus amountEgp kashierSessionId tripIds")
-        .session(session)
-        .lean<{
-          _id: Types.ObjectId;
-          userId: Types.ObjectId;
-          status: string;
-          paymentStatus: string;
-          amountEgp: number;
-          kashierSessionId?: string;
-          tripIds: Types.ObjectId[];
-        } | null>();
+    async getRequest(tx, requestId, userId) {
+      const record = await tx.request.findFirst({
+        where: { id: requestId, userId },
+        select: {
+          id: true,
+          userId: true,
+          status: true,
+          paymentStatus: true,
+          amountMinor: true,
+          kashierSessionId: true,
+          trips: { select: { id: true } },
+        },
+      });
       if (!record) return null;
       return {
-        id: String(record._id),
-        userId: String(record.userId),
+        id: record.id,
+        userId: record.userId,
         status: record.status,
         paymentStatus: record.paymentStatus,
-        amountEgp: record.amountEgp,
+        amountEgp: fromMinor(record.amountMinor),
         kashierSessionId: record.kashierSessionId ?? null,
-        tripIds: record.tripIds.map(String),
+        tripIds: record.trips.map((trip) => trip.id),
       };
     },
-    async findTrips(session, requestId) {
-      const records = await Trip.find({
-        requestId: new Types.ObjectId(requestId),
-      })
-        .select("_id status paymentStatus priceEgp date")
-        .session(session)
-        .lean<
-          {
-            _id: Types.ObjectId;
-            status: string;
-            paymentStatus: string;
-            priceEgp: number;
-            date: string;
-          }[]
-        >();
+    async findTrips(tx, requestId) {
+      const records = await tx.trip.findMany({
+        where: { requestId },
+        select: {
+          id: true,
+          status: true,
+          paymentStatus: true,
+          priceMinor: true,
+          date: true,
+        },
+      });
       return records.map((trip) => ({
-        id: String(trip._id),
+        id: trip.id,
         status: trip.status,
         paymentStatus: trip.paymentStatus,
-        priceEgp: trip.priceEgp,
+        priceEgp: fromMinor(trip.priceMinor),
         date: trip.date,
       }));
     },
-    async hasActivePayment(session, requestId) {
-      return Boolean(
-        await Payment.exists({
-          bookingId: new Types.ObjectId(requestId),
-          overallStatus: { $in: ACTIVE_PAYMENT_STATUSES },
-        }).session(session),
-      );
-    },
-    async cancelTrip(session, requestId, tripId, reason, now) {
-      const result = await Trip.updateOne(
-        {
-          _id: new Types.ObjectId(tripId),
-          requestId: new Types.ObjectId(requestId),
-          status: { $nin: ["cancelled", "no_show"] },
-          paymentStatus: { $ne: "paid" },
+    async hasActivePayment(tx, requestId) {
+      const found = await tx.payment.findFirst({
+        where: {
+          bookingId: requestId,
+          overallStatus: { in: ACTIVE_PAYMENT_STATUSES },
         },
-        {
-          $set: {
-            status: "cancelled",
-            cancelledBy: "passenger",
-            cancelReason: reason,
-            cancellation: {
-              cancelledAt: now,
-              tierLabel: "pre_payment",
-              refundPercent: 0,
-              penaltyPercent: 0,
-              refundAmount: 0,
-              retainedAmount: 0,
-              refundStatus: "none",
-              reason,
-            },
-            updatedAt: now,
+        select: { id: true },
+      });
+      return Boolean(found);
+    },
+    async cancelTrip(tx, requestId, tripId, reason, now) {
+      if (!isValidEntityId(tripId)) return false;
+      const result = await tx.trip.updateMany({
+        where: {
+          id: tripId,
+          requestId,
+          status: { notIn: ["cancelled", "no_show"] },
+          paymentStatus: { not: "paid" },
+        },
+        data: {
+          status: "cancelled",
+          cancelledBy: "passenger",
+          cancelReason: reason,
+          cancellation: {
+            cancelledAt: now.toISOString(),
+            tierLabel: "pre_payment",
+            refundPercent: 0,
+            penaltyPercent: 0,
+            refundAmount: 0,
+            retainedAmount: 0,
+            refundStatus: "none",
+            reason,
           },
+          updatedAt: now,
         },
-        { session },
-      );
-      return result.modifiedCount === 1;
+      });
+      return result.count === 1;
     },
-    async cancelRemainingTrips(session, requestId, reason, now) {
-      const result = await Trip.updateMany(
-        {
-          requestId: new Types.ObjectId(requestId),
-          status: { $nin: ["cancelled", "no_show"] },
-          paymentStatus: { $ne: "paid" },
+    async cancelRemainingTrips(tx, requestId, reason, now) {
+      const result = await tx.trip.updateMany({
+        where: {
+          requestId,
+          status: { notIn: ["cancelled", "no_show"] },
+          paymentStatus: { not: "paid" },
         },
-        {
-          $set: {
-            status: "cancelled",
-            cancelledBy: "passenger",
-            cancelReason: reason,
-            cancellation: {
-              cancelledAt: now,
-              tierLabel: "pre_payment",
-              refundPercent: 0,
-              penaltyPercent: 0,
-              refundAmount: 0,
-              retainedAmount: 0,
-              refundStatus: "none",
-              reason,
-            },
-            updatedAt: now,
+        data: {
+          status: "cancelled",
+          cancelledBy: "passenger",
+          cancelReason: reason,
+          cancellation: {
+            cancelledAt: now.toISOString(),
+            tierLabel: "pre_payment",
+            refundPercent: 0,
+            penaltyPercent: 0,
+            refundAmount: 0,
+            retainedAmount: 0,
+            refundStatus: "none",
+            reason,
           },
+          updatedAt: now,
         },
-        { session },
-      );
-      return result.modifiedCount;
+      });
+      return result.count;
     },
-    async updateRequest(session, requestId, userId, expected, update) {
-      const result = await Request.updateOne(
-        {
-          _id: new Types.ObjectId(requestId),
-          userId: new Types.ObjectId(userId),
+    async updateRequest(tx, requestId, userId, expected, update) {
+      const result = await tx.request.updateMany({
+        where: {
+          id: requestId,
+          userId,
           status: expected.status,
           paymentStatus: expected.paymentStatus,
-          amountEgp: expected.amountEgp,
+          amountMinor: toMinor(expected.amountEgp),
         },
-        { $set: { ...update, updatedAt: new Date() } },
-        { session },
-      );
-      return result.modifiedCount === 1;
+        data: {
+          status: update.status,
+          paymentStatus: update.paymentStatus,
+          amountMinor: toMinor(update.amountEgp),
+          kashierSessionId: update.kashierSessionId,
+          updatedAt: new Date(),
+        },
+      });
+      return result.count === 1;
     },
-    releasePromos: (session, requestId) =>
-      releasePromoForRequest(requestId, { session }),
+    releasePromos: (tx, requestId) => releasePromoForRequest(requestId, { tx }),
   };
 }
 
-async function getMongooseStore(input: {
+function getPrismaStore(input: {
   requestId: string;
   userId: string;
+  tx?: TxClient;
+  session?: unknown;
 }) {
-  if (
-    !Types.ObjectId.isValid(input.requestId) ||
-    !Types.ObjectId.isValid(input.userId)
-  ) {
+  if (!isValidEntityId(input.requestId) || !isValidEntityId(input.userId)) {
     throw new RequestGroupCancellationError(
       "REQUEST_NOT_FOUND",
       "Request not found.",
     );
   }
-  await connectDB();
-  return createMongooseStore();
+  return createPrismaStore(input.tx ?? resolveTxClient(input.session));
 }
 
 export async function cancelRequestDay(input: {
@@ -218,9 +214,13 @@ export async function cancelRequestDay(input: {
   tripId: string;
   userId: string;
   reason?: string;
+  tx?: TxClient;
+  session?: unknown;
 }) {
-  const store = await getMongooseStore(input);
-  await verifyExpiredPayments(input.requestId, input.userId);
+  const store = getPrismaStore(input);
+  if (!input.tx && !resolveTxClient(input.session)) {
+    await verifyExpiredPayments(input.requestId, input.userId);
+  }
   return cancelRequestDayWith(store, input);
 }
 
@@ -228,8 +228,12 @@ export async function cancelWholeRequest(input: {
   requestId: string;
   userId: string;
   reason?: string;
+  tx?: TxClient;
+  session?: unknown;
 }) {
-  const store = await getMongooseStore(input);
-  await verifyExpiredPayments(input.requestId, input.userId);
+  const store = getPrismaStore(input);
+  if (!input.tx && !resolveTxClient(input.session)) {
+    await verifyExpiredPayments(input.requestId, input.userId);
+  }
   return cancelWholeRequestWith(store, input);
 }

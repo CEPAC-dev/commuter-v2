@@ -1,23 +1,11 @@
-import { Types } from "mongoose";
-import { AdminActivityNotification } from "@/models/AdminActivityNotification";
-import { Payment } from "@/models/Payment";
-import { Trip } from "@/models/Trip";
-import { Request } from "@/models/Request";
-import { User } from "@/models/User";
-import { AdminReferralUsage } from "@/models/AdminReferralUsage";
+import { prisma } from "@/lib/db/prisma";
+import { isValidEntityId, newEntityId } from "@/lib/db/ids";
+import { fromMinor } from "@/lib/db/money";
 import { sendPushPayloadToUser } from "@/lib/notifications/webPush";
 import { latePaymentDedupeKey } from "@/lib/phase8bGuards";
 import { waitingListTripBatchDedupeKey } from "@/lib/admin/waitingList";
 import { sanitizePickupPinFields } from "@/lib/pickupPinSafety";
-
-function isDuplicateKeyError(error: unknown) {
-  return Boolean(
-    error &&
-    typeof error === "object" &&
-    "code" in error &&
-    (error as { code?: unknown }).code === 11000,
-  );
-}
+import { Prisma } from "@prisma/client";
 
 export async function notifyAdmins(input: {
   eventType:
@@ -36,34 +24,41 @@ export async function notifyAdmins(input: {
   data: Record<string, unknown>;
 }) {
   const safeInput = sanitizePickupPinFields(input) as typeof input;
-  const admins = await User.find({ role: "admin" }).select("_id").lean();
+  const admins = await prisma.user.findMany({
+    where: { role: "admin" },
+    select: { id: true },
+  });
+
   await Promise.all(
     admins.map(async (admin) => {
       try {
-        const result = await AdminActivityNotification.updateOne(
-          { adminId: admin._id, dedupeKey: safeInput.dedupeKey },
-          {
-            $setOnInsert: {
-              adminId: admin._id,
-              ...safeInput,
-            },
-          },
-          { upsert: true },
-        );
-        if (result.upsertedCount > 0) {
-          await sendPushPayloadToUser(String(admin._id), {
-            id: safeInput.dedupeKey,
+        await prisma.adminActivityNotification.create({
+          data: {
+            id: newEntityId(),
+            adminId: admin.id,
+            eventType: safeInput.eventType,
+            dedupeKey: safeInput.dedupeKey,
             title: safeInput.title,
             body: safeInput.body,
-            data: safeInput.data,
-            url:
-              typeof safeInput.data.href === "string"
-                ? safeInput.data.href
-                : "/admin/alerts",
-          });
-        }
+            data: safeInput.data as Prisma.InputJsonValue,
+          },
+        });
+        await sendPushPayloadToUser(admin.id, {
+          id: safeInput.dedupeKey,
+          title: safeInput.title,
+          body: safeInput.body,
+          data: safeInput.data,
+          url:
+            typeof safeInput.data.href === "string"
+              ? safeInput.data.href
+              : "/admin/alerts",
+        });
       } catch (error) {
-        if (!isDuplicateKeyError(error)) throw error;
+        if (
+          !(error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2002")
+        ) {
+          throw error;
+        }
       }
     }),
   );
@@ -117,38 +112,46 @@ export async function notifyAdminsOfRideIncidentWithdrawn(input: {
 
 export async function notifyAdminsOfCompletedPaidTrip(tripId: string) {
   try {
-    if (!Types.ObjectId.isValid(tripId)) return;
-    const trip = await Trip.findOne({
-      _id: tripId,
-      status: "completed",
-      paymentStatus: "paid",
-    })
-      .select("_id tripNumber userId date pickup dropoff priceEgp vehicleType")
-      .lean();
+    if (!isValidEntityId(tripId)) return;
+    const trip = await prisma.trip.findFirst({
+      where: { id: tripId, status: "completed", paymentStatus: "paid" },
+      select: {
+        id: true,
+        tripNumber: true,
+        userId: true,
+        date: true,
+        pickupAddress: true,
+        dropoffAddress: true,
+        priceMinor: true,
+        vehicleType: true,
+      },
+    });
     if (!trip) return;
 
-    const user = await User.findById(trip.userId)
-      .select("name userNumber phone email")
-      .lean();
+    const user = await prisma.user.findUnique({
+      where: { id: trip.userId },
+      select: { name: true, userNumber: true, phone: true, email: true },
+    });
     const userName = user?.name ?? "Unknown user";
+    const priceEgp = fromMinor(trip.priceMinor);
     await notifyAdmins({
       eventType: "completed_paid_trip",
-      dedupeKey: `trip:${String(trip._id)}:completed_paid`,
+      dedupeKey: `trip:${trip.id}:completed_paid`,
       title: `Completed paid trip #${trip.tripNumber}`,
-      body: `${userName} completed a paid trip (${trip.priceEgp} EGP).`,
+      body: `${userName} completed a paid trip (${priceEgp} EGP).`,
       data: {
-        tripId: String(trip._id),
+        tripId: trip.id,
         tripNumber: trip.tripNumber,
-        userId: String(trip.userId),
+        userId: trip.userId,
         userName,
         userNumber: user?.userNumber ?? null,
         phone: user?.phone ?? "",
         email: user?.email ?? "",
         date: trip.date,
-        priceEgp: trip.priceEgp,
+        priceEgp,
         vehicleType: trip.vehicleType,
-        pickup: trip.pickup?.address ?? "",
-        dropoff: trip.dropoff?.address ?? "",
+        pickup: trip.pickupAddress ?? "",
+        dropoff: trip.dropoffAddress ?? "",
         href: "/admin/trips",
       },
     });
@@ -159,37 +162,48 @@ export async function notifyAdminsOfCompletedPaidTrip(tripId: string) {
 
 export async function notifyAdminsOfPaidTrip(tripId: string) {
   try {
-    if (!Types.ObjectId.isValid(tripId)) return;
-    const trip = await Trip.findOne({ _id: tripId, paymentStatus: "paid" })
-      .select(
-        "_id tripNumber userId date pickup dropoff priceEgp vehicleType status",
-      )
-      .lean();
+    if (!isValidEntityId(tripId)) return;
+    const trip = await prisma.trip.findFirst({
+      where: { id: tripId, paymentStatus: "paid" },
+      select: {
+        id: true,
+        tripNumber: true,
+        userId: true,
+        date: true,
+        pickupAddress: true,
+        dropoffAddress: true,
+        priceMinor: true,
+        vehicleType: true,
+        status: true,
+      },
+    });
     if (!trip) return;
 
-    const user = await User.findById(trip.userId)
-      .select("name userNumber phone email")
-      .lean();
+    const user = await prisma.user.findUnique({
+      where: { id: trip.userId },
+      select: { name: true, userNumber: true, phone: true, email: true },
+    });
     const userName = user?.name ?? "Unknown user";
+    const priceEgp = fromMinor(trip.priceMinor);
     await notifyAdmins({
       eventType: "paid_trip_created",
-      dedupeKey: `trip:${String(trip._id)}:paid`,
+      dedupeKey: `trip:${trip.id}:paid`,
       title: `New paid trip #${trip.tripNumber}`,
-      body: `${userName} paid ${trip.priceEgp} EGP for a trip.`,
+      body: `${userName} paid ${priceEgp} EGP for a trip.`,
       data: {
-        tripId: String(trip._id),
+        tripId: trip.id,
         tripNumber: trip.tripNumber,
         tripStatus: trip.status,
-        userId: String(trip.userId),
+        userId: trip.userId,
         userName,
         userNumber: user?.userNumber ?? null,
         phone: user?.phone ?? "",
         email: user?.email ?? "",
         date: trip.date,
-        priceEgp: trip.priceEgp,
+        priceEgp,
         vehicleType: trip.vehicleType,
-        pickup: trip.pickup?.address ?? "",
-        dropoff: trip.dropoff?.address ?? "",
+        pickup: trip.pickupAddress ?? "",
+        dropoff: trip.dropoffAddress ?? "",
         href: "/admin/trips",
       },
     });
@@ -203,26 +217,28 @@ export async function notifyAdminsOfLateTripPayment(
   tripId: string,
 ) {
   try {
-    if (!Types.ObjectId.isValid(paymentId) || !Types.ObjectId.isValid(tripId))
-      return;
+    if (!isValidEntityId(paymentId) || !isValidEntityId(tripId)) return;
     const [payment, trip] = await Promise.all([
-      Payment.findById(paymentId)
-        .select("userId gatewayAmountEgp kashierOrderId")
-        .lean(),
-      Trip.findOne({
-        _id: tripId,
-        status: { $in: ["cancelled", "time_out", "rejected"] },
-      })
-        .select("_id tripNumber userId status")
-        .lean(),
+      prisma.payment.findUnique({
+        where: { id: paymentId },
+        select: { userId: true, gatewayAmountMinor: true, kashierOrderId: true },
+      }),
+      prisma.trip.findFirst({
+        where: {
+          id: tripId,
+          status: { in: ["cancelled", "time_out", "rejected"] },
+        },
+        select: { id: true, tripNumber: true, userId: true, status: true },
+      }),
     ]);
     if (!payment || !trip) return;
 
-    const user = await User.findById(trip.userId)
-      .select("name userNumber phone email")
-      .lean();
+    const user = await prisma.user.findUnique({
+      where: { id: trip.userId },
+      select: { name: true, userNumber: true, phone: true, email: true },
+    });
     const userName = user?.name ?? "Unknown user";
-    const gatewayAmountEgp = Number(payment.gatewayAmountEgp ?? 0);
+    const gatewayAmountEgp = fromMinor(payment.gatewayAmountMinor);
     await notifyAdmins({
       eventType: "late_gateway_payment",
       dedupeKey: latePaymentDedupeKey(paymentId),
@@ -233,7 +249,7 @@ export async function notifyAdminsOfLateTripPayment(
         tripId,
         tripNumber: trip.tripNumber,
         tripStatus: trip.status,
-        userId: String(trip.userId),
+        userId: trip.userId,
         userName,
         userNumber: user?.userNumber ?? null,
         email: user?.email ?? "",
@@ -255,10 +271,7 @@ export async function notifyAdminsOfRequestPaymentIssue(input: {
   reason: string;
 }) {
   try {
-    if (
-      !Types.ObjectId.isValid(input.paymentId) ||
-      !Types.ObjectId.isValid(input.requestId)
-    ) {
+    if (!isValidEntityId(input.paymentId) || !isValidEntityId(input.requestId)) {
       return;
     }
     await notifyAdmins({
@@ -282,55 +295,65 @@ export async function notifyAdminsOfRequestPaymentIssue(input: {
 
 export async function notifyAdminsOfWaitingListTrip(tripId: string) {
   try {
-    if (!Types.ObjectId.isValid(tripId)) return;
-    const trip = await Trip.findOne({
-      _id: tripId,
-      status: { $in: ["pending_payment", "waiting_list"] },
-      paymentStatus: "pending",
-    })
-      .select(
-        "_id tripNumber requestId userId date pickup dropoff priceEgp vehicleType",
-      )
-      .lean();
+    if (!isValidEntityId(tripId)) return;
+    const trip = await prisma.trip.findFirst({
+      where: {
+        id: tripId,
+        status: { in: ["pending_payment", "waiting_list"] },
+        paymentStatus: "pending",
+      },
+      select: {
+        id: true,
+        tripNumber: true,
+        requestId: true,
+        userId: true,
+        date: true,
+        pickupAddress: true,
+        dropoffAddress: true,
+        priceMinor: true,
+        vehicleType: true,
+        status: true,
+      },
+    });
     if (!trip) return;
 
     let requestId: string | null = null;
     if (trip.requestId) {
-      const request = await Request.findOne({
-        _id: trip.requestId,
-        status: "waiting_list",
-      })
-        .select("_id")
-        .lean();
+      const request = await prisma.request.findFirst({
+        where: { id: trip.requestId, status: "waiting_list" },
+        select: { id: true },
+      });
       if (!request) return;
-      requestId = String(request._id);
+      requestId = request.id;
     } else if (trip.status !== "waiting_list") {
       return;
     }
 
-    const user = await User.findById(trip.userId)
-      .select("name userNumber phone email")
-      .lean();
+    const user = await prisma.user.findUnique({
+      where: { id: trip.userId },
+      select: { name: true, userNumber: true, phone: true, email: true },
+    });
     const userName = user?.name ?? "Unknown user";
+    const priceEgp = fromMinor(trip.priceMinor);
     await notifyAdmins({
       eventType: "waiting_list_trip_created",
-      dedupeKey: `trip:${String(trip._id)}:waiting_list_created`,
+      dedupeKey: `trip:${trip.id}:waiting_list_created`,
       title: `New waiting-list trip #${trip.tripNumber}`,
       body: `${userName} submitted a trip that needs waiting-list review.`,
       data: {
-        tripId: String(trip._id),
+        tripId: trip.id,
         tripNumber: trip.tripNumber,
-        ...(requestId ? { requestId } : { bookingId: String(trip._id) }),
-        userId: String(trip.userId),
+        ...(requestId ? { requestId } : { bookingId: trip.id }),
+        userId: trip.userId,
         userName,
         userNumber: user?.userNumber ?? null,
         phone: user?.phone ?? "",
         email: user?.email ?? "",
         date: trip.date,
-        priceEgp: trip.priceEgp,
+        priceEgp,
         vehicleType: trip.vehicleType,
-        pickup: trip.pickup?.address ?? "",
-        dropoff: trip.dropoff?.address ?? "",
+        pickup: trip.pickupAddress ?? "",
+        dropoff: trip.dropoffAddress ?? "",
         href: "/admin/waiting-list",
       },
     });
@@ -347,10 +370,11 @@ export async function notifyAdminsOfWaitingListTripBatch(input: {
   routeSummary: string;
 }) {
   try {
-    if (!Types.ObjectId.isValid(input.userId)) return;
-    const user = await User.findById(input.userId)
-      .select("name userNumber phone email")
-      .lean();
+    if (!isValidEntityId(input.userId)) return;
+    const user = await prisma.user.findUnique({
+      where: { id: input.userId },
+      select: { name: true, userNumber: true, phone: true, email: true },
+    });
     const userName = user?.name ?? "Unknown user";
     await notifyAdmins({
       eventType: "waiting_list_trip_created",
@@ -383,15 +407,13 @@ export async function notifyAdminsOfWaitingListRequest(input: {
   routeSummary: string;
 }) {
   try {
-    if (
-      !Types.ObjectId.isValid(input.requestId) ||
-      !Types.ObjectId.isValid(input.userId)
-    ) {
+    if (!isValidEntityId(input.requestId) || !isValidEntityId(input.userId)) {
       return;
     }
-    const user = await User.findById(input.userId)
-      .select("name userNumber phone email")
-      .lean();
+    const user = await prisma.user.findUnique({
+      where: { id: input.userId },
+      select: { name: true, userNumber: true, phone: true, email: true },
+    });
     await notifyAdmins({
       eventType: "waiting_list_trip_created",
       dedupeKey: `request:${input.requestId}:waiting_list_created`,
@@ -416,31 +438,30 @@ export async function notifyAdminsOfWaitingListRequest(input: {
 }
 
 export async function syncPaidTripsForRequest(requestId: string) {
-  await Trip.updateMany({ requestId }, { $set: { paymentStatus: "paid" } });
-  await Trip.updateMany(
-    { requestId, status: "pending_payment" },
-    { $set: { status: "submitted" } },
-  );
+  await prisma.trip.updateMany({
+    where: { requestId },
+    data: { paymentStatus: "paid" },
+  });
+  await prisma.trip.updateMany({
+    where: { requestId, status: "pending_payment" },
+    data: { status: "submitted" },
+  });
 
   try {
-    const paidTrips = await Trip.find({ requestId, paymentStatus: "paid" })
-      .select("_id")
-      .lean();
+    const paidTrips = await prisma.trip.findMany({
+      where: { requestId, paymentStatus: "paid" },
+      select: { id: true },
+    });
     await Promise.all(
-      paidTrips.map((trip) => notifyAdminsOfPaidTrip(String(trip._id))),
+      paidTrips.map((trip) => notifyAdminsOfPaidTrip(trip.id)),
     );
 
-    const completedTrips = await Trip.find({
-      requestId,
-      status: "completed",
-      paymentStatus: "paid",
-    })
-      .select("_id")
-      .lean();
+    const completedTrips = await prisma.trip.findMany({
+      where: { requestId, status: "completed", paymentStatus: "paid" },
+      select: { id: true },
+    });
     await Promise.all(
-      completedTrips.map((trip) =>
-        notifyAdminsOfCompletedPaidTrip(String(trip._id)),
-      ),
+      completedTrips.map((trip) => notifyAdminsOfCompletedPaidTrip(trip.id)),
     );
   } catch (error) {
     console.error("Admin paid-trip alert lookup failed:", error);
@@ -448,33 +469,40 @@ export async function syncPaidTripsForRequest(requestId: string) {
 }
 
 export async function notifyAdminsOfAdminCampaignClaim(userId: string) {
-  if (!Types.ObjectId.isValid(userId)) return;
-  const user = await User.findOne({
-    _id: userId,
-    referralClaimType: "admin_campaign",
-  })
-    .select("_id name userNumber phone email referralClaimedAt")
-    .lean();
+  if (!isValidEntityId(userId)) return;
+  const user = await prisma.user.findFirst({
+    where: { id: userId, referralClaimType: "admin_campaign" },
+    select: {
+      id: true,
+      name: true,
+      userNumber: true,
+      phone: true,
+      email: true,
+      referralClaimedAt: true,
+    },
+  });
   if (!user) return;
 
-  const usage = await AdminReferralUsage.findOne({ recipientUserId: user._id })
-    .select("campaignId rewardAmount")
-    .lean();
+  const usage = await prisma.adminReferralUsage.findUnique({
+    where: { recipientUserId: user.id },
+    select: { campaignId: true, rewardAmountMinor: true },
+  });
+  const rewardAmount = usage ? fromMinor(usage.rewardAmountMinor) : null;
 
   await notifyAdmins({
     eventType: "admin_campaign_claim",
-    dedupeKey: `campaign-claim:user:${String(user._id)}`,
+    dedupeKey: `campaign-claim:user:${user.id}`,
     title: `Campaign reward claimed by ${user.name}`,
-    body: `User #${user.userNumber ?? "—"} claimed an admin campaign reward${usage ? ` (${usage.rewardAmount} EGP)` : ""}.`,
+    body: `User #${user.userNumber ?? "—"} claimed an admin campaign reward${rewardAmount !== null ? ` (${rewardAmount} EGP)` : ""}.`,
     data: {
-      userId: String(user._id),
+      userId: user.id,
       userName: user.name,
       userNumber: user.userNumber ?? null,
       phone: user.phone,
       email: user.email ?? "",
-      claimedAt: user.referralClaimedAt?.toISOString?.() ?? null,
-      rewardAmount: usage?.rewardAmount ?? null,
-      campaignId: usage ? String(usage.campaignId) : null,
+      claimedAt: user.referralClaimedAt?.toISOString() ?? null,
+      rewardAmount,
+      campaignId: usage ? usage.campaignId : null,
       href: "/admin/users",
     },
   });

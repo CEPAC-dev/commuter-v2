@@ -1,7 +1,10 @@
 import { NextRequest, NextResponse } from "next/server";
-import { connectDB } from "@/lib/db/mongoose";
-import { User } from "@/models/User";
-import { Driver } from "@/models/Driver";
+import bcrypt from "bcryptjs";
+import {
+  findDriverByUserId,
+  findUserByEmailAndRole,
+  findUserByPhoneAndRole,
+} from "@/lib/repositories/user.repo";
 import { createSession } from "@/lib/auth/session";
 import { normalizeEgyptPhone } from "@/lib/auth/validation";
 import {
@@ -9,7 +12,6 @@ import {
   normalizeEmail,
   validateMutationRequest,
 } from "@/lib/security/request";
-import bcrypt from "bcryptjs";
 
 export async function POST(req: NextRequest) {
   const invalidRequest = validateMutationRequest(req);
@@ -30,8 +32,6 @@ export async function POST(req: NextRequest) {
         { status: 400 },
       );
 
-    await connectDB();
-
     const rawIdentifier = phone.normalize("NFKC").trim();
     const isEmail = rawIdentifier.includes("@");
     const identifier = isEmail
@@ -44,12 +44,9 @@ export async function POST(req: NextRequest) {
         { status: 401 },
       );
 
-    // First try exact match with phone/email AND specified role
-    const user = await User.findOne(
-      isEmail
-        ? { email: identifier.toLowerCase(), role }
-        : { phone: identifier, role },
-    ).select("+passwordHash");
+    const user = isEmail
+      ? await findUserByEmailAndRole(identifier, role)
+      : await findUserByPhoneAndRole(identifier, role);
 
     if (!user) {
       return NextResponse.json(
@@ -66,7 +63,7 @@ export async function POST(req: NextRequest) {
       );
 
     await createSession({
-      userId: String(user._id),
+      userId: user.id,
       email: user.email ?? "",
       role,
     });
@@ -77,9 +74,7 @@ export async function POST(req: NextRequest) {
 
     if (role !== "driver") return NextResponse.json({ ok: true, role });
 
-    const driver = await Driver.findOne({ userId: user._id })
-      .select("verificationStatus")
-      .lean<{ verificationStatus?: string }>();
+    const driver = await findDriverByUserId(user.id);
     return NextResponse.json({
       ok: true,
       role,

@@ -49,8 +49,7 @@ import {
 } from "@/lib/i18n";
 import { getServerLocale } from "@/lib/i18n/server";
 import { canShare } from "@/lib/liveShare/eligibility";
-import { TripShare } from "@/models/TripShare";
-import { TripReport } from "@/models/TripReport";
+import { prisma } from "@/lib/db/prisma";
 export const metadata = { title: "Trip detail — Commuter" };
 export const dynamic = "force-dynamic";
 
@@ -361,25 +360,31 @@ export default async function TripDetailPage({
       session.userId,
       trip.rideDetails,
     );
-  const hasActiveLiveShare =
-    !isDriver &&
-    Boolean(
-      await TripShare.exists({
-        tripId: trip.id,
-        userId: session.userId,
-        active: true,
-        revokedAt: null,
-        expiresAt: { $gt: new Date() },
-      }),
-    );
-  const hasReport =
-    !isDriver &&
-    Boolean(
-      await TripReport.exists({
-        tripId: trip.id,
-        userId: session.userId,
-      }),
-    );
+  const now = new Date();
+  const [activeLiveShare, existingReport] = !isDriver
+    ? await Promise.all([
+        prisma.tripShare.findFirst({
+          where: {
+            tripId: trip.id,
+            userId: session.userId,
+            active: true,
+            revokedAt: null,
+            expiresAt: { gt: now },
+            deleteAt: { gt: now },
+          },
+          select: { id: true },
+        }),
+        prisma.tripReport.findFirst({
+          where: {
+            tripId: trip.id,
+            userId: session.userId,
+          },
+          select: { id: true },
+        }),
+      ])
+    : [null, null];
+  const hasActiveLiveShare = Boolean(activeLiveShare);
+  const hasReport = Boolean(existingReport);
   const showRefundBadge =
     !rejectionDisplay.showReasonCard &&
     displayStatus.key !== "status.expired" &&

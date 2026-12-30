@@ -1,17 +1,14 @@
 import { NextRequest, NextResponse } from "next/server";
 import { adminAuth } from "@/lib/middleware/adminAuth";
 import { PERMISSIONS } from "@/lib/auth/permissions";
-import { connectDB } from "@/lib/db/mongoose";
-import { StationSuggestion } from "@/models/StationSuggestion";
+import { prisma } from "@/lib/db/prisma";
+import { mapStationSuggestionToDto } from "@/lib/repositories/catalog.repo";
 import { findZoneAtPoint, getZoneName } from "@/lib/geo/zones";
 import { loadServiceZones } from "@/lib/geo/zones.server";
+import type { Prisma } from "@prisma/client";
 
 const PAGE_SIZE = 20;
 const STATUSES = new Set(["pending", "processing", "approved", "rejected"]);
-
-function escapeRegex(value: string) {
-  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-}
 
 export async function GET(req: NextRequest) {
   const auth = await adminAuth(
@@ -21,19 +18,19 @@ export async function GET(req: NextRequest) {
   );
   if (!auth.authorized) return auth.response;
 
-  await connectDB();
-  await StationSuggestion.updateMany(
-    {
+  await prisma.stationSuggestion.updateMany({
+    where: {
       status: "processing",
       regionCode: auth.region.code,
       cityCode: auth.region.cityCode,
-      updatedAt: { $lt: new Date(Date.now() - 15 * 60 * 1000) },
+      updatedAt: { lt: new Date(Date.now() - 15 * 60 * 1000) },
     },
-    {
-      $set: { status: "pending" },
-      $unset: { reviewedBy: 1, reviewedAt: 1 },
+    data: {
+      status: "pending",
+      reviewedById: null,
+      reviewedAt: null,
     },
-  );
+  });
 
   const requestedPage = Number(req.nextUrl.searchParams.get("page") ?? "1");
   const page =
@@ -49,43 +46,54 @@ export async function GET(req: NextRequest) {
   const search = (req.nextUrl.searchParams.get("search") ?? "")
     .trim()
     .slice(0, 100);
-  const filter: Record<string, unknown> = {
-    regionCode: auth.region.code,
-    cityCode: auth.region.cityCode,
-    ...(status !== "all" && { status }),
-  };
+
+  let matchingIds: string[] | null = null;
   if (search) {
-    const safeSearch = new RegExp(escapeRegex(search), "i");
-    const requestNumber = Number(search);
-    filter.$or = [
-      { "requester.name": safeSearch },
-      { "requester.email": safeSearch },
-      { "requester.phone": safeSearch },
-      {
-        "requester.userNumber": Number.isFinite(requestNumber)
-          ? requestNumber
-          : -1,
-      },
-      { description: safeSearch },
-      { "targetLocation.address": safeSearch },
-      ...(Number.isSafeInteger(requestNumber) ? [{ requestNumber }] : []),
-    ];
+    const likePattern = `%${search.replace(/[%_\\]/g, "\\$&")}%`;
+    const parsedNum = Number(search);
+    const numFilter = Number.isSafeInteger(parsedNum) ? parsedNum : -1;
+    const rows = await prisma.$queryRaw<Array<{ id: string }>>`
+      SELECT id
+        FROM public.station_suggestions
+       WHERE region_code = ${auth.region.code}::"RegionCode"
+         AND city_code = ${auth.region.cityCode}
+         AND (
+           description ILIKE ${likePattern}
+           OR COALESCE(requester_snapshot->>'name', '') ILIKE ${likePattern}
+           OR COALESCE(requester_snapshot->>'email', '') ILIKE ${likePattern}
+           OR COALESCE(requester_snapshot->>'phone', '') ILIKE ${likePattern}
+           OR COALESCE(target_location->>'address', '') ILIKE ${likePattern}
+           OR request_number = ${numFilter}
+           OR COALESCE((requester_snapshot->>'userNumber')::int, -2) = ${numFilter}
+         )
+    `;
+    matchingIds = rows.map((r) => r.id);
   }
 
-  const [requests, total] = await Promise.all([
-    StationSuggestion.find(filter)
-      .sort({ createdAt: -1 })
-      .skip((page - 1) * PAGE_SIZE)
-      .limit(PAGE_SIZE)
-      .lean(),
-    StationSuggestion.countDocuments(filter),
+  const where: Prisma.StationSuggestionWhereInput = {
+    regionCode: auth.region.code,
+    cityCode: auth.region.cityCode,
+    ...(status !== "all" ? { status } : {}),
+    ...(matchingIds !== null ? { id: { in: matchingIds } } : {}),
+  };
+
+  const [rows, total] = await Promise.all([
+    prisma.stationSuggestion.findMany({
+      where,
+      orderBy: { createdAt: "desc" },
+      skip: (page - 1) * PAGE_SIZE,
+      take: PAGE_SIZE,
+    }),
+    prisma.stationSuggestion.count({ where }),
   ]);
-  const zones = requests.some((request) => !request.zoneName)
+
+  const dtos = rows.map(mapStationSuggestionToDto);
+  const zones = dtos.some((r) => !r.zoneName)
     ? await loadServiceZones(auth.region.code, auth.region.cityCode)
     : [];
 
   return NextResponse.json({
-    requests: requests.map((request) => ({
+    requests: dtos.map((request) => ({
       ...request,
       zoneName:
         request.zoneName ||

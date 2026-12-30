@@ -1,11 +1,12 @@
 import "server-only";
-import { connectDB } from "@/lib/db/mongoose";
+import { prisma } from "@/lib/db/prisma";
+import { newEntityId } from "@/lib/db/ids";
+import { mapOperatingCityToDto } from "@/lib/mappers/dto";
 import {
   CAPITAL_CITY_CODES,
   REGIONS,
   type RegionCode,
 } from "@/lib/config/regions";
-import { OperatingCity } from "@/models/OperatingCity";
 
 export const CAPITAL_CITIES: Record<
   RegionCode,
@@ -29,26 +30,36 @@ export function capitalCityCode(regionCode: RegionCode) {
 }
 
 export async function ensureOperatingCitySeed() {
-  await connectDB();
   await Promise.all(
     Object.values(REGIONS).map((region) => {
       const capital = CAPITAL_CITIES[region.code];
-      return OperatingCity.updateOne(
-        { regionCode: region.code, cityCode: capital.cityCode },
-        {
-          $setOnInsert: {
+      const bounds = region.map.bounds;
+      return prisma.operatingCity.upsert({
+        where: {
+          regionCode_cityCode: {
             regionCode: region.code,
-            ...capital,
-            isCapital: true,
-            active: true,
-            timezone: region.timezone,
-            mapCenter: region.map.defaultCenter,
-            mapZoom: region.map.defaultZoom,
-            bounds: region.map.bounds,
+            cityCode: capital.cityCode,
           },
         },
-        { upsert: true },
-      );
+        create: {
+          id: newEntityId(),
+          regionCode: region.code,
+          cityCode: capital.cityCode,
+          name: capital.name,
+          nameAr: capital.nameAr,
+          isCapital: true,
+          active: true,
+          timezone: region.timezone,
+          mapCenterLat: region.map.defaultCenter.lat,
+          mapCenterLng: region.map.defaultCenter.lng,
+          mapZoom: region.map.defaultZoom,
+          boundsMinLat: bounds?.minLat ?? null,
+          boundsMaxLat: bounds?.maxLat ?? null,
+          boundsMinLng: bounds?.minLng ?? null,
+          boundsMaxLng: bounds?.maxLng ?? null,
+        },
+        update: {},
+      });
     }),
   );
 }
@@ -58,12 +69,14 @@ export async function getOperatingCities(
   includeInactive = false,
 ) {
   await ensureOperatingCitySeed();
-  return OperatingCity.find({
-    ...(includeInactive ? {} : { active: true }),
-    ...(regionCode ? { regionCode } : {}),
-  })
-    .sort({ regionCode: 1, isCapital: -1, name: 1 })
-    .lean();
+  const rows = await prisma.operatingCity.findMany({
+    where: {
+      ...(includeInactive ? {} : { active: true }),
+      ...(regionCode ? { regionCode } : {}),
+    },
+    orderBy: [{ regionCode: "asc" }, { isCapital: "desc" }, { name: "asc" }],
+  });
+  return rows.map(mapOperatingCityToDto);
 }
 
 export async function isOperatingCityInRegion(
@@ -72,11 +85,13 @@ export async function isOperatingCityInRegion(
 ) {
   if (typeof cityCode !== "string" || !cityCode.trim()) return false;
   await ensureOperatingCitySeed();
-  return Boolean(
-    await OperatingCity.exists({
+  const found = await prisma.operatingCity.findFirst({
+    where: {
       regionCode,
       cityCode: cityCode.trim().toLowerCase(),
       active: true,
-    }),
-  );
+    },
+    select: { id: true },
+  });
+  return Boolean(found);
 }

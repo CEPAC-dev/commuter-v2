@@ -1,11 +1,9 @@
 import { createHash } from "crypto";
 import { NextRequest, NextResponse } from "next/server";
-import { Types } from "mongoose";
 import { adminAuth } from "@/lib/middleware/adminAuth";
-import { connectDB } from "@/lib/db/mongoose";
-import { nextSequence } from "@/models/Counter";
-import { StationDataset } from "@/models/StationDataset";
-import { StationAuditLog } from "@/models/StationAuditLog";
+import { prisma } from "@/lib/db/prisma";
+import { newEntityId } from "@/lib/db/ids";
+import { nextStationDatasetVersion } from "@/lib/repositories/catalog.repo";
 import {
   deleteStationDatasetSource,
   putStationDatasetSource,
@@ -58,59 +56,69 @@ export async function POST(req: NextRequest) {
 
   const bytes = new Uint8Array(await file.arrayBuffer());
   const checksumSha256 = createHash("sha256").update(bytes).digest("hex");
-  const datasetId = new Types.ObjectId();
+  const datasetId = newEntityId();
   const storageKey = `station-datasets/${auth.region.code}/${auth.region.cityCode}/${datasetId}/source.geojson`;
 
-  await connectDB();
-  const version = await nextSequence(`station-dataset:${auth.region.code}:${auth.region.cityCode}`);
+  const version = await nextStationDatasetVersion(
+    auth.region.code,
+    auth.region.cityCode,
+  );
   try {
     await putStationDatasetSource({
       storageKey,
       body: bytes,
     });
-    const dataset = await StationDataset.create({
-      _id: datasetId,
-      regionCode: auth.region.code,
-      cityCode: auth.region.cityCode,
-      version,
-      status: "UPLOADED",
-      file: {
-        originalName: file.name,
-        contentType: file.type || "application/geo+json",
-        size: file.size,
-        checksumSha256,
-        storageKey,
+    const dataset = await prisma.stationDataset.create({
+      data: {
+        id: datasetId,
+        regionCode: auth.region.code,
+        cityCode: auth.region.cityCode,
+        version,
+        status: "UPLOADED",
+        fileOriginalName: file.name,
+        fileContentType: file.type || "application/geo+json",
+        fileSize: file.size,
+        fileChecksumSha256: checksumSha256,
+        fileStorageKey: storageKey,
+        uploadedById: auth.userId,
       },
-      uploadedBy: auth.userId,
     });
-    await StationAuditLog.create({
-      action: "upload",
-      regionCode: auth.region.code,
-      cityCode: auth.region.cityCode,
-      datasetVersionId: dataset._id,
-      actorId: auth.userId,
-      metadata: { version, checksumSha256, size: file.size },
+    await prisma.stationAuditLog.create({
+      data: {
+        id: newEntityId(),
+        action: "upload",
+        regionCode: auth.region.code,
+        cityCode: auth.region.cityCode,
+        datasetVersionId: dataset.id,
+        actorId: auth.userId,
+        metadata: { version, checksumSha256, size: file.size },
+      },
     });
     return NextResponse.json(
-      { datasetId: String(dataset._id), version, status: dataset.status },
+      { datasetId: dataset.id, version, status: dataset.status },
       { status: 201 },
     );
   } catch (error) {
     await deleteStationDatasetSource(storageKey).catch(() => undefined);
-    await StationAuditLog.create({
-      action: "failed",
-      regionCode: auth.region.code,
-      cityCode: auth.region.cityCode,
-      actorId: auth.userId,
-      metadata: {
-        operation: "upload",
-        message: error instanceof Error ? error.message : "Upload failed.",
-      },
-    }).catch(() => undefined);
+    await prisma.stationAuditLog
+      .create({
+        data: {
+          id: newEntityId(),
+          action: "failed",
+          regionCode: auth.region.code,
+          cityCode: auth.region.cityCode,
+          actorId: auth.userId,
+          metadata: {
+            operation: "upload",
+            message:
+              error instanceof Error ? error.message : "Upload failed.",
+          },
+        },
+      })
+      .catch(() => undefined);
     const message = error instanceof Error ? error.message : "Upload failed.";
     const readOnlyDeployment =
-      process.env.VERCEL === "1" ||
-      /ENOENT|EROFS|EPERM/.test(message);
+      process.env.VERCEL === "1" || /ENOENT|EROFS|EPERM/.test(message);
     return NextResponse.json(
       {
         error: readOnlyDeployment
