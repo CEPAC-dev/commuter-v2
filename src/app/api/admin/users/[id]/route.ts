@@ -1,34 +1,46 @@
 import { NextRequest, NextResponse } from "next/server";
 import { adminAuth } from "@/lib/middleware/adminAuth";
-import { connectDB } from "@/lib/db/mongoose";
-import { User } from "@/models/User";
-import { Driver } from "@/models/Driver";
-import { Availability } from "@/models/Availability";
-import { Ride } from "@/models/Ride";
-import { Wallet } from "@/models/Wallet";
-import { Types } from "mongoose";
+import { prisma, withTx } from "@/lib/db/prisma";
+import { isValidEntityId } from "@/lib/db/ids";
+import { mapUserToDto } from "@/lib/mappers/dto";
 import { validateMutationRequest } from "@/lib/security/request";
-import { isRegionCode } from "@/lib/config/regions";
+import { isRegionCode, type RegionCode } from "@/lib/config/regions";
+import type { Prisma } from "@prisma/client";
 
 export async function GET(
-  req: NextRequest,
+  _req: NextRequest,
   { params }: { params: Promise<{ id: string }> },
 ) {
   const auth = await adminAuth();
   if (!auth.authorized) return auth.response;
 
-  await connectDB();
   const { id } = await params;
-  if (!Types.ObjectId.isValid(id))
+  if (!isValidEntityId(id))
     return NextResponse.json({ error: "Invalid user id" }, { status: 400 });
-  const user = await User.findById(id)
-    .select("userNumber name phone profilePic")
-    .lean();
+
+  const user = await prisma.user.findUnique({
+    where: { id },
+    select: {
+      id: true,
+      userNumber: true,
+      name: true,
+      phone: true,
+      profilePic: true,
+    },
+  });
   if (!user) {
     return NextResponse.json({ error: "User not found" }, { status: 404 });
   }
 
-  return NextResponse.json({ data: user });
+  return NextResponse.json({
+    data: {
+      _id: user.id,
+      userNumber: user.userNumber,
+      name: user.name,
+      phone: user.phone,
+      profilePic: user.profilePic,
+    },
+  });
 }
 
 export async function PATCH(
@@ -42,9 +54,8 @@ export async function PATCH(
   if (!auth.authorized) return auth.response;
 
   try {
-    await connectDB();
     const { id } = await params;
-    if (!Types.ObjectId.isValid(id))
+    if (!isValidEntityId(id))
       return NextResponse.json({ error: "Invalid user id" }, { status: 400 });
     const body = await req.json();
 
@@ -55,8 +66,7 @@ export async function PATCH(
     ) {
       return NextResponse.json(
         {
-          error:
-            "Driver verification must be changed from /admin/drivers.",
+          error: "Driver verification must be changed from /admin/drivers.",
           errorAr:
             "يجب تغيير حالة التحقق من السائق من خلال صفحة /admin/drivers.",
         },
@@ -78,7 +88,15 @@ export async function PATCH(
       );
     }
 
-    const updates: Record<string, unknown> = {};
+    const currentUser = await prisma.user.findUnique({
+      where: { id },
+      select: { id: true, defaultRegionCode: true },
+    });
+    if (!currentUser) {
+      return NextResponse.json({ error: "User not found" }, { status: 404 });
+    }
+
+    const updates: Prisma.UserUpdateInput = {};
 
     if (body.defaultRegionCode !== undefined) {
       if (!isRegionCode(body.defaultRegionCode)) {
@@ -100,13 +118,9 @@ export async function PATCH(
           { status: 400 },
         );
       }
-      const allowedRegionCodes = Array.from(new Set(body.allowedRegionCodes));
-      const currentUser = await User.findById(id)
-        .select("defaultRegionCode")
-        .lean();
-      if (!currentUser) {
-        return NextResponse.json({ error: "User not found" }, { status: 404 });
-      }
+      const allowedRegionCodes = Array.from(
+        new Set<RegionCode>(body.allowedRegionCodes),
+      );
       const requestedDefault =
         body.defaultRegionCode ?? currentUser.defaultRegionCode ?? "EGY";
       if (
@@ -121,16 +135,13 @@ export async function PATCH(
       updates.allowedRegionCodes = allowedRegionCodes;
     }
 
-    const user = await User.findByIdAndUpdate(id, updates, {
-      returnDocument: "after",
-    })
-      .select("-passwordHash")
-      .lean();
-    if (!user) {
-      return NextResponse.json({ error: "User not found" }, { status: 404 });
-    }
+    const updated = await prisma.user.update({
+      where: { id },
+      data: updates,
+      include: { savedAddresses: { orderBy: { sortOrder: "asc" } } },
+    });
 
-    return NextResponse.json({ data: user });
+    return NextResponse.json({ data: mapUserToDto(updated) });
   } catch (error: unknown) {
     return NextResponse.json(
       {
@@ -166,15 +177,15 @@ export async function DELETE(
   }
 
   const { id } = await params;
-  if (!Types.ObjectId.isValid(id)) {
+  if (!isValidEntityId(id)) {
     return NextResponse.json({ error: "Invalid user id" }, { status: 400 });
   }
 
   try {
-    await connectDB();
-    const user = await User.findById(id)
-      .select("role")
-      .lean<{ role: string }>();
+    const user = await prisma.user.findUnique({
+      where: { id },
+      select: { id: true, role: true },
+    });
     if (!user)
       return NextResponse.json({ error: "User not found" }, { status: 404 });
 
@@ -186,10 +197,11 @@ export async function DELETE(
     }
 
     if (user.role === "driver") {
-      const wallet = await Wallet.findOne({ userId: id })
-        .select("balanceEgp")
-        .lean();
-      if ((wallet?.balanceEgp ?? 0) > 0) {
+      const wallet = await prisma.wallet.findUnique({
+        where: { userId: id },
+        select: { balanceMinor: true },
+      });
+      if ((wallet?.balanceMinor ?? BigInt(0)) > BigInt(0)) {
         return NextResponse.json(
           {
             error:
@@ -199,7 +211,10 @@ export async function DELETE(
         );
       }
 
-      const attachedRide = await Ride.exists({ driverId: id });
+      const attachedRide = await prisma.ride.findFirst({
+        where: { driverId: id },
+        select: { id: true },
+      });
       if (attachedRide) {
         return NextResponse.json(
           {
@@ -209,17 +224,15 @@ export async function DELETE(
           { status: 409 },
         );
       }
-
-      await Promise.all([
-        Availability.deleteMany({ driverId: id }),
-        Driver.deleteOne({ userId: id }),
-        Wallet.deleteOne({ userId: id }),
-      ]);
     }
 
-    const deleted = await User.findByIdAndDelete(id);
-    if (!deleted)
-      return NextResponse.json({ error: "User not found" }, { status: 404 });
+    await withTx(async (tx) => {
+      await tx.availability.deleteMany({ where: { driverId: id } });
+      await tx.driver.deleteMany({ where: { userId: id } });
+      await tx.wallet.deleteMany({ where: { userId: id } });
+      await tx.user.delete({ where: { id } });
+    });
+
     return NextResponse.json({ ok: true });
   } catch (error: unknown) {
     return NextResponse.json(

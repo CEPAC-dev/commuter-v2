@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { getSession } from "@/lib/auth/session";
-import { connectDB } from "@/lib/db/mongoose";
-import { PushSubscription } from "@/models/PushSubscription";
+import { prisma } from "@/lib/db/prisma";
+import { newEntityId } from "@/lib/db/ids";
 import { validateMutationRequest } from "@/lib/security/request";
 
 interface SubscriptionPayload {
@@ -30,9 +30,8 @@ export async function GET() {
   const session = await getSession();
   if (!session)
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
-  await connectDB();
-  const count = await PushSubscription.countDocuments({
-    userId: session.userId,
+  const count = await prisma.pushSubscription.count({
+    where: { userId: session.userId },
   });
   return NextResponse.json({ enabled: count > 0, devices: count });
 }
@@ -58,26 +57,34 @@ export async function POST(req: NextRequest) {
     );
   }
 
-  await connectDB();
-  await PushSubscription.findOneAndUpdate(
-    { endpoint: subscription.endpoint },
-    {
-      $set: {
-        userId: session.userId,
-        endpoint: subscription.endpoint,
-        expirationTime:
-          typeof subscription.expirationTime === "number"
-            ? subscription.expirationTime
-            : null,
-        keys: {
-          p256dh: subscription.keys!.p256dh,
-          auth: subscription.keys!.auth,
-        },
-        userAgent: req.headers.get("user-agent")?.slice(0, 500) ?? "",
-      },
+  const endpoint = subscription.endpoint as string;
+  const expirationTime =
+    typeof subscription.expirationTime === "number"
+      ? subscription.expirationTime
+      : null;
+  const keyP256dh = subscription.keys!.p256dh as string;
+  const keyAuth = subscription.keys!.auth as string;
+  const userAgent = req.headers.get("user-agent")?.slice(0, 500) ?? "";
+
+  await prisma.pushSubscription.upsert({
+    where: { endpoint },
+    create: {
+      id: newEntityId(),
+      userId: session.userId,
+      endpoint,
+      expirationTime,
+      keyP256dh,
+      keyAuth,
+      userAgent,
     },
-    { upsert: true, returnDocument: "after", runValidators: true },
-  );
+    update: {
+      userId: session.userId,
+      expirationTime,
+      keyP256dh,
+      keyAuth,
+      userAgent,
+    },
+  });
   return NextResponse.json({ success: true });
 }
 
@@ -98,10 +105,11 @@ export async function DELETE(req: NextRequest) {
     return NextResponse.json({ error: "Invalid endpoint" }, { status: 400 });
   }
 
-  await connectDB();
-  await PushSubscription.deleteOne({
-    userId: session.userId,
-    endpoint: body.endpoint,
+  await prisma.pushSubscription.deleteMany({
+    where: {
+      userId: session.userId,
+      endpoint: body.endpoint,
+    },
   });
   return NextResponse.json({ success: true });
 }

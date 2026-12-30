@@ -7,7 +7,7 @@ function isDuplicateKeyError(error: unknown): boolean {
     typeof error === "object" &&
     error !== null &&
     "code" in error &&
-    error.code === 11000
+    (error.code === 11000 || error.code === "P2002")
   );
 }
 

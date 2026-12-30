@@ -1,8 +1,8 @@
 import "server-only";
-import { connectDB } from "@/lib/db/mongoose";
+import { prisma } from "@/lib/db/prisma";
+import { isValidEntityId } from "@/lib/db/ids";
+import { mapDriverToDto } from "@/lib/mappers/dto";
 import type { UserRole } from "@/lib/auth/session";
-import { Driver } from "@/models/Driver";
-import { User } from "@/models/User";
 import type { SavedAddress } from "@/types/shared";
 import { normalizeCarType, type CarType } from "@/lib/config/driver";
 import {
@@ -50,35 +50,18 @@ export interface DriverProfile extends ProfileUser {
   profileSince: string;
 }
 
-function serializeAddresses(addresses: SavedAddress[] = []): SavedAddress[] {
-  return addresses.map((address) => ({ ...address, _id: String(address._id) }));
-}
-
 export async function getProfile(
   userId: string,
   role: UserRole,
 ): Promise<PassengerProfile | DriverProfile | null> {
-  await connectDB();
+  if (!isValidEntityId(userId)) return null;
 
-  const user = await User.findById(userId)
-    .select(
-      "userNumber name email phone phoneVerifiedAt securityQuestionId +securityAnswerHash profilePic region defaultRegionCode defaultCityCode gender savedAddresses",
-    )
-    .lean<{
-      userNumber: number;
-      name: string;
-      email: string;
-      phone?: string;
-      phoneVerifiedAt?: Date | string | null;
-      securityQuestionId?: string | null;
-      securityAnswerHash?: string | null;
-      profilePic?: string | null;
-      region?: string;
-      defaultRegionCode?: string | null;
-      defaultCityCode?: string | null;
-      savedAddresses?: SavedAddress[];
-      gender?: "male" | "female" | null;
-    }>();
+  const user = await prisma.user.findUnique({
+    where: { id: userId },
+    include: {
+      savedAddresses: { orderBy: { sortOrder: "asc" } },
+    },
+  });
   if (!user) return null;
 
   const region = isRegionKey(user.defaultRegionCode)
@@ -86,56 +69,48 @@ export async function getProfile(
     : isRegionKey(user.region)
       ? normalizeRegion(user.region)
       : null;
+
   const profileUser: ProfileUser = {
     userNumber: user.userNumber,
     name: user.name,
-    email: user.email,
+    email: user.email ?? "",
     phone: user.phone ?? "",
     phoneVerifiedAt: user.phoneVerifiedAt
-      ? new Date(user.phoneVerifiedAt).toISOString()
+      ? user.phoneVerifiedAt.toISOString()
       : null,
     hasSecurityQuestion: Boolean(
       user.securityQuestionId && user.securityAnswerHash,
     ),
     region,
-    cityCode: region
-      ? user.defaultCityCode ?? capitalCityCode(region)
-      : null,
-    savedAddresses: serializeAddresses(user.savedAddresses),
+    cityCode: region ? user.defaultCityCode ?? capitalCityCode(region) : null,
+    savedAddresses: user.savedAddresses.map((addr) => ({
+      _id: addr.id,
+      label: addr.label,
+      address: addr.address,
+      lat: addr.lat,
+      lng: addr.lng,
+    })),
     gender: user.gender ?? null,
   };
-  if (role !== "driver")
+
+  if (role !== "driver") {
     return {
       ...profileUser,
       role,
       profilePic: user.profilePic ?? null,
     };
+  }
 
-  const driver = await Driver.findOne({ userId }).lean<{
-    gender: "male" | "female";
-    carType?: string;
-    carBrand?: string;
-    carModel?: string;
-    modelYear?: number;
-    vehicleColor?: string;
-    plateChar1?: string;
-    plateChar2?: string;
-    plateChar3?: string;
-    plateDigits?: string;
-    licenseExpiry?: string;
-    carCapacity?: number;
-    verificationStatus: "incomplete" | "pending" | "verified";
-    documents: Record<string, string | null>;
-    createdAt: Date | string;
-  }>();
+  const driver = await prisma.driver.findUnique({ where: { userId } });
   if (!driver) return null;
+  const driverDto = mapDriverToDto(driver);
 
   return {
     ...profileUser,
     role: "driver",
     profilePic: user.profilePic ?? null,
     gender: driver.gender,
-    carType: normalizeCarType(driver.carType),
+    carType: normalizeCarType(driver.carType ?? undefined),
     carBrand: driver.carBrand ?? "",
     carModel: driver.carModel ?? "",
     modelYear: driver.modelYear ?? null,
@@ -145,12 +120,9 @@ export async function getProfile(
     plateChar3: driver.plateChar3 ?? "",
     plateDigits: driver.plateDigits ?? "",
     licenseExpiry: driver.licenseExpiry ?? "",
-    carCapacity: driver.carCapacity,
+    carCapacity: driver.carCapacity ?? undefined,
     verificationStatus: driver.verificationStatus,
-    documents: driver.documents ?? {},
-    profileSince:
-      driver.createdAt instanceof Date
-        ? driver.createdAt.toISOString()
-        : String(driver.createdAt),
+    documents: driverDto.documents,
+    profileSince: driver.createdAt.toISOString(),
   };
 }

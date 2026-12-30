@@ -221,12 +221,12 @@ test("Request settlement leaves a cancelled child untouched", async () => {
   );
   assert.match(
     source,
-    /Trip\.updateMany\(\s*\{\s*requestId:\s*requestObjectId,\s*status:\s*\{\s*\$ne:\s*"cancelled"\s*\}/s,
+    /tx\.trip\.updateMany\(\{\s*where:\s*\{[\s\S]*?status:\s*\{\s*not:\s*"cancelled"\s*\}/,
     "settlement must exclude cancelled children when setting paymentStatus",
   );
   assert.match(
     source,
-    /Trip\.updateMany\(\s*\{\s*requestId:\s*requestObjectId,\s*status:\s*"pending_payment"\s*\}/s,
+    /tx\.trip\.updateMany\(\{\s*where:\s*\{[\s\S]*?status:\s*"pending_payment"/,
     "settlement should advance only pending children to submitted",
   );
 });

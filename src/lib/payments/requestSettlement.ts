@@ -1,12 +1,15 @@
 import "server-only";
-import mongoose, { Types } from "mongoose";
-import { connectDB } from "@/lib/db/mongoose";
-import { Payment, type PaymentDoc } from "@/models/Payment";
-import { Request } from "@/models/Request";
-import { Trip } from "@/models/Trip";
-import { WalletTransaction } from "@/models/WalletTransaction";
+import type { Payment, PaymentOverallStatus } from "@prisma/client";
+import { withTx, type TxClient } from "@/lib/db/prisma";
+import { isValidEntityId, newEntityId } from "@/lib/db/ids";
+import { fromMinor } from "@/lib/db/money";
+import {
+  addUniqueString,
+  appendPaymentTimeline,
+  isPrismaUniqueViolation,
+} from "@/lib/repositories/ledger.repo";
 import { captureReservation } from "@/lib/wallet/wallet";
-import { buildSettlementRequestFilter } from "@/lib/pendingRequestHardening";
+import { SETTLEMENT_BLOCKED_STATUSES } from "@/lib/pendingRequestHardening";
 import { ACTIVE_PAYMENT_STATUSES } from "@/lib/payments/settlementAttempt";
 import { runRequestSettlementWith } from "@/lib/payments/requestSettlementFlow";
 
@@ -26,272 +29,326 @@ export async function settleRequestPayment(
   } = {},
 ): Promise<RequestSettlementResult> {
   if (
-    !Types.ObjectId.isValid(requestId) ||
-    (options.paymentId && !Types.ObjectId.isValid(options.paymentId))
+    !isValidEntityId(requestId) ||
+    (options.paymentId && !isValidEntityId(options.paymentId))
   ) {
     return "not_settled";
   }
 
-  await connectDB();
-  const requestObjectId = new Types.ObjectId(requestId);
-  const paymentObjectId = options.paymentId
-    ? new Types.ObjectId(options.paymentId)
-    : null;
-  const paymentStatuses = options.allowClosedPayment
-    ? [...ACTIVE_PAYMENT_STATUSES, "failed", "cancelled"]
-    : ACTIVE_PAYMENT_STATUSES;
-  const session = await mongoose.startSession();
-  let payment: PaymentDoc | null = null;
-  let requestUserId: Types.ObjectId | null = null;
+  const paymentStatuses = (
+    options.allowClosedPayment
+      ? [...ACTIVE_PAYMENT_STATUSES, "failed", "cancelled"]
+      : ACTIVE_PAYMENT_STATUSES
+  ) as PaymentOverallStatus[];
+
+  let payment: Payment | null = null;
+  let requestUserId: string | null = null;
   let paidAmountEgp: number | null = null;
+  let activeTx: TxClient | null = null;
   const settlementAmountMismatch: {
     value: { paid: number; expected: number } | null;
   } = { value: null };
 
-  try {
-    const result = await runRequestSettlementWith(
-      {
-        withTransaction: (work) => session.withTransaction(work),
-        async isAlreadySettled() {
-          const request = await Request.findById(requestObjectId)
-            .session(session)
-            .select("paymentStatus userId");
-          requestUserId = request?.userId ?? null;
-          if (!request || request.paymentStatus !== "paid") return false;
-          if (!options.paymentId) return true;
-          const currentPayment = await Payment.findById(options.paymentId)
-            .session(session)
-            .select("overallStatus");
-          return currentPayment?.overallStatus === "paid";
-        },
-        async claimRequest() {
-          settlementAmountMismatch.value = null;
-          if (options.paymentId) {
-            if (!paymentObjectId) return false;
-            payment = await Payment.findOne({
-              _id: paymentObjectId,
-              bookingId: requestObjectId,
-              overallStatus: { $in: paymentStatuses },
-            }).session(session);
-            if (!payment) return false;
-            requestUserId = payment.userId;
-            paidAmountEgp = payment.totalEgp;
-            if (options.requireAmountMatch) {
-              const remainingTrips = await Trip.find({
-                requestId: requestObjectId,
-                status: { $ne: "cancelled" },
-              })
-                .select("priceEgp")
-                .session(session)
-                .lean<{ priceEgp: number }[]>();
-              const expectedAmountEgp = remainingTrips.reduce(
-                (total, trip) => total + trip.priceEgp,
-                0,
-              );
-              if (paidAmountEgp !== expectedAmountEgp) return false;
-            }
+  const result = await runRequestSettlementWith(
+    {
+      withTransaction: (work) =>
+        withTx(async (tx) => {
+          activeTx = tx;
+          try {
+            return await work();
+          } finally {
+            activeTx = null;
           }
-
-          const update = await Request.findOneAndUpdate(
-            {
-              ...buildSettlementRequestFilter(requestObjectId),
-              status: {
-                $nin: ["waiting_list", "rejected", "cancelled", "time_out"],
-              },
-            },
-            {
-              $set: {
-                paymentStatus: "paid",
-                status: "submitted",
-                paidAt: new Date(),
-              },
-            },
-            { returnDocument: "after", session },
-          ).select("_id userId amountEgp");
-          if (!update) return false;
-          requestUserId = update.userId;
-          if (paidAmountEgp === null) paidAmountEgp = update.amountEgp;
-          return true;
-        },
-        async updateChildren() {
-          const remainingTrips = await Trip.find({
-            requestId: requestObjectId,
-            status: { $ne: "cancelled" },
-          })
-            .select("priceEgp")
-            .session(session)
-            .lean<{ priceEgp: number }[]>();
-          const expectedAmountEgp = remainingTrips.reduce(
-            (total, trip) => total + trip.priceEgp,
-            0,
-          );
-          if (
-            paidAmountEgp !== null &&
-            paidAmountEgp !== expectedAmountEgp
-          ) {
-            settlementAmountMismatch.value = {
-              paid: paidAmountEgp,
-              expected: expectedAmountEgp,
-            };
-          }
-          await Trip.updateMany(
-            {
-              requestId: requestObjectId,
-              status: { $ne: "cancelled" },
-            },
-            { $set: { paymentStatus: "paid" } },
-            { session },
-          );
-          await Trip.updateMany(
-            {
-              requestId: requestObjectId,
-              status: "pending_payment"
-            },
-            { $set: { status: "submitted" } },
-            { session },
-          );
-        },
-        ...(options.paymentId
-          ? {
-              async captureWallet() {
-                if (!payment || !paymentObjectId) {
-                  throw new Error("Request Payment was not loaded.");
-                }
-                if (payment.walletAmountEgp <= 0) return 0;
-                if (!payment.walletReservationTxId) return null;
-                return captureReservation(
-                  String(payment.walletReservationTxId),
-                  {
-                    description: `Payment for booking ${requestId}`,
-                    paymentId: String(paymentObjectId),
-                    bookingId: requestId,
-                    session,
-                  },
-                );
-              },
-              async finalizePayment() {
-                if (!payment || !paymentObjectId) {
-                  throw new Error("Request Payment was not loaded.");
-                }
-                const paymentUpdate = await Payment.updateOne(
-                  {
-                    _id: paymentObjectId,
-                    overallStatus: { $in: paymentStatuses },
-                  },
-                  {
-                    $set: {
-                      gatewayStatus:
-                        payment.gatewayAmountEgp > 0
-                          ? "success"
-                          : payment.gatewayStatus,
-                      walletStatus:
-                        payment.walletAmountEgp > 0
-                          ? "captured"
-                          : payment.walletStatus,
-                      overallStatus: "paid",
-                      paidAt: new Date(),
-                    },
-                    $push: {
-                      timeline: {
-                        event: "request_paid",
-                        ...(options.transactionId
-                          ? { detail: options.transactionId }
-                          : {}),
-                      },
-                    },
-                  },
-                  { session },
-                );
-                if (paymentUpdate.matchedCount !== 1) {
-                  throw new Error(
-                    "Payment attempt changed during Request settlement.",
-                  );
-                }
-
-                if (payment.gatewayAmountEgp > 0) {
-                  await WalletTransaction.updateOne(
-                    { paymentId: paymentObjectId, type: "kashier_payment" },
-                    {
-                      $setOnInsert: {
-                        userId: payment.userId,
-                        type: "kashier_payment",
-                        amountEgp: payment.gatewayAmountEgp,
-                        status: "completed",
-                        description: `Card payment via Kashier for booking ${requestId}`,
-                        paymentId: paymentObjectId,
-                        bookingId: requestObjectId,
-                        kashierSessionId: payment.kashierSessionId ?? undefined,
-                        kashierOrderId: payment.kashierOrderId ?? undefined,
-                      },
-                      ...(options.transactionId
-                        ? { $addToSet: { kashierTransactionIds: options.transactionId } }
-                        : {}),
-                    },
-                    { upsert: true, session },
-                  );
-                }
-              },
-            }
-          : {}),
-        ...(options.transactionId
-          ? {
-              async recordWebhookEvent() {
-                await Request.updateOne(
-                  { _id: requestObjectId },
-                  { $addToSet: { kashierTransactionIds: options.transactionId } },
-                  { session },
-                );
-                if (options.paymentId) {
-                  await Payment.updateOne(
-                    { _id: paymentObjectId },
-                    { $addToSet: { kashierTransactionIds: options.transactionId } },
-                    { session },
-                  );
-                }
-              },
-            }
-          : {}),
-      },
-      options.transactionId,
-    );
-
-    const amountMismatch = settlementAmountMismatch.value;
-    if (result === "settled" && amountMismatch) {
-      console.info(
-        JSON.stringify({
-          tag: "[multiday]",
-          event: "settlement_amount_mismatch",
-          requestId,
-          paid: amountMismatch.paid,
-          expected: amountMismatch.expected,
         }),
-      );
-    }
+      async isAlreadySettled() {
+        const tx = activeTx!;
+        const request = await tx.request.findUnique({
+          where: { id: requestId },
+          select: { paymentStatus: true, userId: true },
+        });
+        requestUserId = request?.userId ?? null;
+        if (!request || request.paymentStatus !== "paid") return false;
+        if (!options.paymentId) return true;
+        const currentPayment = await tx.payment.findUnique({
+          where: { id: options.paymentId },
+          select: { overallStatus: true },
+        });
+        return currentPayment?.overallStatus === "paid";
+      },
+      async claimRequest() {
+        const tx = activeTx!;
+        settlementAmountMismatch.value = null;
+        if (options.paymentId) {
+          payment = await tx.payment.findFirst({
+            where: {
+              id: options.paymentId,
+              bookingId: requestId,
+              overallStatus: { in: paymentStatuses },
+            },
+          });
+          if (!payment) return false;
+          requestUserId = payment.userId;
+          paidAmountEgp = fromMinor(payment.totalMinor);
+          if (options.requireAmountMatch) {
+            const remainingTrips = await tx.trip.findMany({
+              where: {
+                requestId,
+                status: { not: "cancelled" },
+              },
+              select: { priceMinor: true },
+            });
+            const expectedAmountEgp = remainingTrips.reduce(
+              (total, trip) => total + fromMinor(trip.priceMinor),
+              0,
+            );
+            if (paidAmountEgp !== expectedAmountEgp) return false;
+          }
+        }
 
-    if (result === "settled" && requestUserId) {
-      const { createNotification } = await import(
-        "@/lib/notifications/createNotification"
-      );
-      try {
-        await createNotification({
-          userId: String(requestUserId),
-          type: "payment_paid",
-          title: "Payment completed",
-          body: "Your booking payment was successful.",
+        const blockedStatuses = Array.from(
+          new Set([
+            ...SETTLEMENT_BLOCKED_STATUSES,
+            "waiting_list",
+            "rejected",
+            "cancelled",
+            "time_out",
+          ]),
+        );
+
+        const claimed = await tx.request.updateMany({
+          where: {
+            id: requestId,
+            paymentStatus: { in: ["pending", "failed"] },
+            status: { notIn: blockedStatuses },
+          },
           data: {
-            bookingId: requestId,
-            ...(options.paymentId ? { paymentId: options.paymentId } : {}),
+            paymentStatus: "paid",
+            status: "submitted",
+            paidAt: new Date(),
           },
         });
-      } catch (error) {
-        console.error(
-          `[Payment] Request settlement notification failed for ${requestId}:`,
-          error,
+        if (claimed.count !== 1) return false;
+
+        const updatedReq = await tx.request.findUnique({
+          where: { id: requestId },
+          select: { id: true, userId: true, amountMinor: true },
+        });
+        if (!updatedReq) return false;
+        requestUserId = updatedReq.userId;
+        if (paidAmountEgp === null) {
+          paidAmountEgp = fromMinor(updatedReq.amountMinor);
+        }
+        return true;
+      },
+      async updateChildren() {
+        const tx = activeTx!;
+        const remainingTrips = await tx.trip.findMany({
+          where: {
+            requestId,
+            status: { not: "cancelled" },
+          },
+          select: { priceMinor: true },
+        });
+        const expectedAmountEgp = remainingTrips.reduce(
+          (total, trip) => total + fromMinor(trip.priceMinor),
+          0,
         );
-      }
-    }
-    return result;
-  } finally {
-    await session.endSession();
+        if (paidAmountEgp !== null && paidAmountEgp !== expectedAmountEgp) {
+          settlementAmountMismatch.value = {
+            paid: paidAmountEgp,
+            expected: expectedAmountEgp,
+          };
+        }
+        await tx.trip.updateMany({
+          where: {
+            requestId,
+            status: { not: "cancelled" },
+          },
+          data: { paymentStatus: "paid" },
+        });
+        await tx.trip.updateMany({
+          where: {
+            requestId,
+            status: "pending_payment",
+          },
+          data: { status: "submitted" },
+        });
+      },
+      ...(options.paymentId
+        ? {
+            async captureWallet() {
+              const tx = activeTx!;
+              if (!payment || !options.paymentId) {
+                throw new Error("Request Payment was not loaded.");
+              }
+              if (payment.walletAmountMinor <= BigInt(0)) return 0;
+              if (!payment.walletReservationTxId) return null;
+              return captureReservation(payment.walletReservationTxId, {
+                description: `Payment for booking ${requestId}`,
+                paymentId: options.paymentId,
+                bookingId: requestId,
+                tx,
+              });
+            },
+            async finalizePayment() {
+              const tx = activeTx!;
+              if (!payment || !options.paymentId) {
+                throw new Error("Request Payment was not loaded.");
+              }
+              const paymentUpdate = await tx.payment.updateMany({
+                where: {
+                  id: options.paymentId,
+                  overallStatus: { in: paymentStatuses },
+                },
+                data: {
+                  gatewayStatus:
+                    payment.gatewayAmountMinor > BigInt(0)
+                      ? "success"
+                      : payment.gatewayStatus,
+                  walletStatus:
+                    payment.walletAmountMinor > BigInt(0)
+                      ? "captured"
+                      : payment.walletStatus,
+                  overallStatus: "paid",
+                  paidAt: new Date(),
+                },
+              });
+              if (paymentUpdate.count !== 1) {
+                throw new Error(
+                  "Payment attempt changed during Request settlement.",
+                );
+              }
+              await appendPaymentTimeline(tx, options.paymentId, {
+                event: "request_paid",
+                ...(options.transactionId
+                  ? { detail: options.transactionId }
+                  : {}),
+              });
+
+              if (payment.gatewayAmountMinor > BigInt(0)) {
+                const existing = await tx.walletTransaction.findFirst({
+                  where: {
+                    paymentId: options.paymentId,
+                    type: "kashier_payment",
+                  },
+                });
+                if (existing) {
+                  if (options.transactionId) {
+                    await tx.walletTransaction.update({
+                      where: { id: existing.id },
+                      data: {
+                        kashierTransactionIds: addUniqueString(
+                          existing.kashierTransactionIds,
+                          options.transactionId,
+                        ),
+                      },
+                    });
+                  }
+                } else {
+                  try {
+                    await tx.walletTransaction.create({
+                      data: {
+                        id: newEntityId(),
+                        userId: payment.userId,
+                        type: "kashier_payment",
+                        amountMinor: payment.gatewayAmountMinor,
+                        status: "completed",
+                        description: `Card payment via Kashier for booking ${requestId}`,
+                        paymentId: options.paymentId,
+                        bookingId: requestId,
+                        kashierSessionId: payment.kashierSessionId,
+                        kashierOrderId: payment.kashierOrderId,
+                        kashierTransactionIds: options.transactionId
+                          ? [options.transactionId]
+                          : [],
+                      },
+                    });
+                  } catch (err) {
+                    if (!isPrismaUniqueViolation(err)) throw err;
+                  }
+                }
+              }
+            },
+          }
+        : {}),
+      ...(options.transactionId
+        ? {
+            async recordWebhookEvent() {
+              const tx = activeTx!;
+              const reqRow = await tx.request.findUnique({
+                where: { id: requestId },
+                select: { kashierTransactionIds: true },
+              });
+              if (reqRow) {
+                await tx.request.update({
+                  where: { id: requestId },
+                  data: {
+                    kashierTransactionIds: addUniqueString(
+                      reqRow.kashierTransactionIds,
+                      options.transactionId,
+                    ),
+                  },
+                });
+              }
+              if (options.paymentId) {
+                const payRow = await tx.payment.findUnique({
+                  where: { id: options.paymentId },
+                  select: { kashierTransactionIds: true },
+                });
+                if (payRow) {
+                  await tx.payment.update({
+                    where: { id: options.paymentId },
+                    data: {
+                      kashierTransactionIds: addUniqueString(
+                        payRow.kashierTransactionIds,
+                        options.transactionId,
+                      ),
+                    },
+                  });
+                }
+              }
+            },
+          }
+        : {}),
+    },
+    options.transactionId,
+  );
+
+  const amountMismatch = settlementAmountMismatch.value;
+  if (result === "settled" && amountMismatch) {
+    console.info(
+      JSON.stringify({
+        tag: "[multiday]",
+        event: "settlement_amount_mismatch",
+        requestId,
+        paid: amountMismatch.paid,
+        expected: amountMismatch.expected,
+      }),
+    );
   }
+
+  if (result === "settled" && requestUserId) {
+    const { createNotification } = await import(
+      "@/lib/notifications/createNotification"
+    );
+    try {
+      await createNotification({
+        userId: requestUserId,
+        type: "payment_paid",
+        title: "Payment completed",
+        body: "Your booking payment was successful.",
+        data: {
+          bookingId: requestId,
+          ...(options.paymentId ? { paymentId: options.paymentId } : {}),
+        },
+      });
+    } catch (error) {
+      console.error(
+        `[Payment] Request settlement notification failed for ${requestId}:`,
+        error,
+      );
+    }
+  }
+
+  return result;
 }

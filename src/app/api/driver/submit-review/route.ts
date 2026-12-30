@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
-import { connectDB } from "@/lib/db/mongoose";
-import { Driver } from "@/models/Driver";
+import { prisma } from "@/lib/db/prisma";
+import { isValidEntityId } from "@/lib/db/ids";
+import { mapDriverToDto } from "@/lib/mappers/dto";
 import { getSession } from "@/lib/auth/session";
 import { notifyAdminsDriverUpdate } from "@/lib/services/driverNotification";
 
@@ -39,58 +40,65 @@ const FIELD_LABELS: Record<string, { en: string; ar: string }> = {
   plateChar3: { en: "License plate (letter 3)", ar: "لوحة السيارة (حرف 3)" },
   plateDigits: { en: "License plate (numbers)", ar: "لوحة السيارة (أرقام)" },
   licenseExpiry: { en: "License expiry", ar: "تاريخ انتهاء الرخصة" },
-  nationalIdFront: { en: "National ID (Front)", ar: "البطاقة الشخصية (الأمامية)" },
+  nationalIdFront: {
+    en: "National ID (Front)",
+    ar: "البطاقة الشخصية (الأمامية)",
+  },
   nationalIdBack: { en: "National ID (Back)", ar: "البطاقة الشخصية (الخلفية)" },
   drivingLicense: { en: "Driving license", ar: "رخصة القيادة" },
-  carLicenseFront: { en: "Car license (Front)", ar: "رخصة السيارة (الأمامية)" },
+  carLicenseFront: {
+    en: "Car license (Front)",
+    ar: "رخصة السيارة (الأمامية)",
+  },
   carLicenseBack: { en: "Car license (Back)", ar: "رخصة السيارة (الخلفية)" },
-  criminalRecord: { en: "Criminal record certificate", ar: "شهادة السجل الجنائي" },
+  criminalRecord: {
+    en: "Criminal record certificate",
+    ar: "شهادة السجل الجنائي",
+  },
   profilePic: { en: "Profile picture", ar: "الصورة الشخصية" },
   carImage: { en: "Car image", ar: "صورة السيارة" },
 };
 
 export async function POST() {
   const session = await getSession();
-  if (!session || session.role !== "driver")
+  if (!session || session.role !== "driver" || !isValidEntityId(session.userId))
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
 
-  await connectDB();
-  const driver = await Driver.findOne({ userId: session.userId })
-    .populate("userId", "name")
-    .lean<{
-      _id: string;
-      userId: { _id: string; name: string };
-      verificationStatus: string;
-      documents?: Record<string, string | null>;
-      [key: string]: unknown;
-    }>();
-  if (!driver)
+  const driverRow = await prisma.driver.findUnique({
+    where: { userId: session.userId },
+    include: { user: { select: { name: true } } },
+  });
+  if (!driverRow)
     return NextResponse.json(
       { error: "Driver profile not found." },
       { status: 404 },
     );
 
-  if (driver.verificationStatus !== "incomplete")
+  if (driverRow.verificationStatus !== "incomplete")
     return NextResponse.json(
       {
         error: "Already submitted for review.",
-        verificationStatus: driver.verificationStatus,
+        verificationStatus: driverRow.verificationStatus,
       },
       { status: 400 },
     );
+
+  const driverDto = mapDriverToDto(driverRow) as Record<string, unknown> & {
+    documents: Record<string, string | null>;
+  };
 
   const missingKeys: string[] = [];
   const missing: string[] = [];
   const missingAr: string[] = [];
   for (const field of REQUIRED_VEHICLE_FIELDS) {
-    if (!driver[field]) {
+    if (!driverDto[field]) {
       missingKeys.push(field);
       missing.push(FIELD_LABELS[field].en);
       missingAr.push(FIELD_LABELS[field].ar);
     }
   }
   for (const field of REQUIRED_DOC_FIELDS) {
-    if (!driver.documents?.[field]) {
+    if (!driverDto.documents?.[field]) {
       missingKeys.push(field);
       missing.push(FIELD_LABELS[field].en);
       missingAr.push(FIELD_LABELS[field].ar);
@@ -109,17 +117,12 @@ export async function POST() {
       { status: 400 },
     );
 
-  await Driver.updateOne(
-    { userId: session.userId },
-    { verificationStatus: "pending" },
-  );
+  await prisma.driver.update({
+    where: { userId: session.userId },
+    data: { verificationStatus: "pending" },
+  });
 
-  // Notify admins
-  await notifyAdminsDriverUpdate(
-    String(driver._id),
-    driver.userId.name,
-    true // First submit
-  );
+  await notifyAdminsDriverUpdate(driverRow.id, driverRow.user.name, true);
 
   return NextResponse.json({ ok: true, verificationStatus: "pending" });
 }

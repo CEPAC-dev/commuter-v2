@@ -51,6 +51,8 @@ commuter.postman_collection.json
 
 # Backup files
 /backup
+/.local-uploads
+/.tmp-npm-cache
 
 /docs/*
 /Ai Patch
@@ -59,3 +61,7 @@ commuter.postman_collection.json
 !/scripts/migrate-driver-profile-pics.cjs
 !/scripts/migrate-region-codes.cjs
 !/scripts/backfill-ride-passenger-trip-numbers.cjs
+!/scripts/pg-migration/
+!/scripts/pg-migration/**
+
+docker-compose.postgres.yml

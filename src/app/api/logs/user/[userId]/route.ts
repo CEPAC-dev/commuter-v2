@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
-import { connectDB } from "@/lib/db/mongoose";
-import { Log } from "@/models/Log";
+import { prisma } from "@/lib/db/prisma";
+import { mapAuditLogToDto } from "@/lib/repositories/comms.repo";
 import { getSession } from "@/lib/auth/session";
 
 /**
@@ -23,8 +23,6 @@ export async function GET(
       );
     }
 
-    await connectDB();
-
     const { userId } = await params;
     if (session.role !== "admin" && session.userId !== userId) {
       return NextResponse.json(
@@ -36,19 +34,21 @@ export async function GET(
     const limit = parseInt(searchParams.get("limit") || "100");
     const skip = parseInt(searchParams.get("skip") || "0");
 
-    const logs = await Log.find({ userId })
-      .sort({ createdAt: -1 })
-      .limit(limit)
-      .skip(skip)
-      .lean();
-
-    const total = await Log.countDocuments({ userId });
+    const [logs, total] = await Promise.all([
+      prisma.auditLog.findMany({
+        where: { userId },
+        orderBy: { createdAt: "desc" },
+        take: limit,
+        skip,
+      }),
+      prisma.auditLog.count({ where: { userId } }),
+    ]);
 
     return NextResponse.json(
       {
         success: true,
         userId,
-        data: logs,
+        data: logs.map(mapAuditLogToDto),
         pagination: {
           total,
           limit,

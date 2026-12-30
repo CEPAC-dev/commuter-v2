@@ -1,12 +1,10 @@
 import { NextResponse } from "next/server";
-import { connectDB } from "@/lib/db/mongoose";
+import { prisma } from "@/lib/db/prisma";
+import { isValidEntityId } from "@/lib/db/ids";
 import { createTripLocationTokenRequest } from "@/lib/liveLocation/ably";
 import { canShare, isEnded } from "@/lib/liveShare/eligibility";
 import { logLiveShareFailure } from "@/lib/liveShare/errors";
 import { assertLiveShareSecret, verifyShareToken } from "@/lib/liveShare/token";
-import { Ride } from "@/models/Ride";
-import { Trip } from "@/models/Trip";
-import { TripShare } from "@/models/TripShare";
 
 const PRIVATE_HEADERS = {
   "Cache-Control": "no-store",
@@ -21,24 +19,29 @@ export async function GET(
   try {
     const { token } = await params;
     const shareId = verifyShareToken(token, assertLiveShareSecret());
-    if (!shareId) {
+    if (!shareId || !isValidEntityId(shareId)) {
       return NextResponse.json(
         { error: "Not found" },
         { status: 404, headers: PRIVATE_HEADERS },
       );
     }
 
-    await connectDB();
     const now = new Date();
-    const share = await TripShare.findOne({
-      _id: shareId,
-      active: true,
-      revokedAt: null,
-      endedAt: null,
-      expiresAt: { $gt: now },
-    })
-      .select("tripId")
-      .lean();
+    await prisma.tripShare
+      .deleteMany({ where: { deleteAt: { lt: now } } })
+      .catch(() => {});
+
+    const share = await prisma.tripShare.findFirst({
+      where: {
+        id: shareId,
+        active: true,
+        revokedAt: null,
+        endedAt: null,
+        expiresAt: { gt: now },
+        deleteAt: { gt: now },
+      },
+      select: { tripId: true },
+    });
     if (!share) {
       return NextResponse.json(
         { error: "Not found" },
@@ -46,9 +49,17 @@ export async function GET(
       );
     }
 
-    const trip = await Trip.findById(share.tripId)
-      .select("_id userId driverId status rideId")
-      .lean();
+    const trip = await prisma.trip.findUnique({
+      where: { id: share.tripId },
+      select: {
+        id: true,
+        userId: true,
+        driverId: true,
+        status: true,
+        rideId: true,
+        updatedAt: true,
+      },
+    });
     if (!trip) {
       return NextResponse.json(
         { error: "Not found" },
@@ -56,11 +67,14 @@ export async function GET(
       );
     }
     const ride = trip.rideId
-      ? await Ride.findById(trip.rideId).select("status driverId").lean()
+      ? await prisma.ride.findUnique({
+          where: { id: trip.rideId },
+          select: { status: true, driverId: true, updatedAt: true },
+        })
       : null;
     if (
       isEnded(trip, ride) ||
-      !canShare(trip, String(trip.userId), ride)
+      !canShare(trip, trip.userId, ride)
     ) {
       return NextResponse.json(
         { error: "Not found" },
@@ -69,7 +83,7 @@ export async function GET(
     }
 
     const tokenRequest = await createTripLocationTokenRequest(
-      String(trip._id),
+      trip.id,
       `share:${shareId}`,
     );
     return NextResponse.json(tokenRequest, { headers: PRIVATE_HEADERS });

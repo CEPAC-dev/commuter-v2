@@ -1,13 +1,9 @@
 import { NextRequest, NextResponse } from "next/server";
-import mongoose, { Types } from "mongoose";
 import { adminAuth } from "@/lib/middleware/adminAuth";
-import { connectDB } from "@/lib/db/mongoose";
-import { Log } from "@/models/Log";
-import { User } from "@/models/User";
-import { Wallet } from "@/models/Wallet";
-import { WalletTransaction } from "@/models/WalletTransaction";
+import { lockOrCreateWallet, prisma, withTx } from "@/lib/db/prisma";
+import { isValidEntityId, newEntityId } from "@/lib/db/ids";
+import { fromMinor, toMinor } from "@/lib/db/money";
 import {
-  buildAdminWalletAdjustmentUpdate,
   computeWalletAdjustment,
   isAdminWalletAdjustmentAuthorized,
   type WalletAdjustmentType,
@@ -24,11 +20,14 @@ export async function POST(
   const auth = await adminAuth();
   if (!auth.authorized) return auth.response;
   if (!isAdminWalletAdjustmentAuthorized("admin")) {
-    return NextResponse.json({ error: "Admin access required." }, { status: 403 });
+    return NextResponse.json(
+      { error: "Admin access required." },
+      { status: 403 },
+    );
   }
 
   const { driverId } = await params;
-  if (!Types.ObjectId.isValid(driverId)) {
+  if (!isValidEntityId(driverId)) {
     return NextResponse.json({ error: "Invalid driver ID." }, { status: 400 });
   }
 
@@ -39,7 +38,10 @@ export async function POST(
     return NextResponse.json({ error: "Invalid JSON body." }, { status: 400 });
   }
   if (!body || typeof body !== "object") {
-    return NextResponse.json({ error: "Invalid adjustment body." }, { status: 400 });
+    return NextResponse.json(
+      { error: "Invalid adjustment body." },
+      { status: 400 },
+    );
   }
 
   const input = body as Record<string, unknown>;
@@ -47,7 +49,10 @@ export async function POST(
   const amountEgp = input.amountEgp;
   const note = typeof input.note === "string" ? input.note.trim() : "";
   if (!isAdjustmentType(type)) {
-    return NextResponse.json({ error: "Invalid adjustment type." }, { status: 400 });
+    return NextResponse.json(
+      { error: "Invalid adjustment type." },
+      { status: 400 },
+    );
   }
   if (
     typeof amountEgp !== "number" ||
@@ -56,7 +61,10 @@ export async function POST(
     Math.abs(amountEgp * 100 - Math.round(amountEgp * 100)) > 1e-7
   ) {
     return NextResponse.json(
-      { error: "amountEgp must be a positive amount with at most two decimals." },
+      {
+        error:
+          "amountEgp must be a positive amount with at most two decimals.",
+      },
       { status: 400 },
     );
   }
@@ -67,123 +75,87 @@ export async function POST(
     );
   }
 
-  await connectDB();
-  const driverObjectId = new Types.ObjectId(driverId);
-  const driver = await User.findOne({ _id: driverObjectId, role: "driver" })
-    .select("_id")
-    .lean();
+  const driver = await prisma.user.findFirst({
+    where: { id: driverId, role: "driver" },
+    select: { id: true },
+  });
   if (!driver) {
     return NextResponse.json({ error: "Driver not found." }, { status: 404 });
   }
 
-  const dbSession = await mongoose.startSession();
-  let result:
-    | {
-        balanceEgp: number;
-        owedEgp: number;
-        appliedAmountEgp: number;
-        debtReductionEgp: number;
-        balanceCreditEgp: number;
-      }
-    | undefined;
   try {
-    await dbSession.withTransaction(async () => {
-      const walletBefore = await Wallet.findOne({
-        userId: driverObjectId,
-      }).session(dbSession);
+    const result = await withTx(async (tx) => {
+      const locked = await lockOrCreateWallet(tx, driverId);
       const adjustment = computeWalletAdjustment({
         type,
-        balanceEgp: walletBefore?.balanceEgp ?? 0,
-        owedEgp: walletBefore?.owedEgp ?? 0,
+        balanceEgp: fromMinor(locked.balance_minor),
+        owedEgp: fromMinor(locked.owed_minor),
         amountEgp,
       });
-      const filter: Record<string, unknown> = { userId: driverObjectId };
-      if (walletBefore) {
-        filter.balanceEgp =
-          walletBefore.balanceEgp == null
-            ? { $in: [0, null] }
-            : walletBefore.balanceEgp;
-        filter.owedEgp =
-          walletBefore.owedEgp == null
-            ? { $in: [0, null] }
-            : walletBefore.owedEgp;
-      }
+
       const appliedAt = new Date();
-      const wallet = await Wallet.findOneAndUpdate(
-        filter,
-        buildAdminWalletAdjustmentUpdate(
-          driverObjectId,
-          adjustment,
-          appliedAt,
-        ),
-        {
-          returnDocument: "after",
-          upsert: !walletBefore,
-          session: dbSession,
-        },
-      );
-      if (!wallet) throw new Error("Wallet adjustment failed.");
+      const newBalanceMinor = toMinor(adjustment.newBalanceEgp);
+      const newOwedMinor = toMinor(adjustment.newOwedEgp);
+      const balanceCreditMinor = toMinor(adjustment.balanceCreditEgp);
 
-      if (adjustment.balanceCreditEgp > 0) {
-        await WalletTransaction.create(
-          [
-            {
-              userId: driverObjectId,
-              type: "refund",
-              amountEgp: adjustment.balanceCreditEgp,
-              status: "completed",
-              description: "Admin refunded a driver cancellation penalty.",
-              balanceAfterEgp: adjustment.newBalanceEgp,
-            },
-          ],
-          { session: dbSession },
-        );
+      const wallet = await tx.wallet.update({
+        where: { userId: driverId },
+        data: {
+          balanceMinor: newBalanceMinor,
+          owedMinor: newOwedMinor,
+          totalCreditedMinor: locked.total_credited_minor + balanceCreditMinor,
+          lastTransactionAt: appliedAt,
+        },
+      });
+
+      if (balanceCreditMinor > BigInt(0)) {
+        await tx.walletTransaction.create({
+          data: {
+            id: newEntityId(),
+            userId: driverId,
+            type: "refund",
+            amountMinor: balanceCreditMinor,
+            status: "completed",
+            description: "Admin refunded a driver cancellation penalty.",
+            balanceAfterMinor: newBalanceMinor,
+          },
+        });
       }
 
-      await Log.create(
-        [
-          {
-            userId: auth.userId,
-            driverId: driverObjectId,
-            status: "completed",
-            action: "admin_wallet_adjusted",
-            description: note,
-            actorType: "admin",
-            actorId: new Types.ObjectId(auth.userId),
-            actionTimestamp: appliedAt,
-            metadata: {
-              type,
-              requestedAmountEgp: amountEgp,
-              appliedAmountEgp: adjustment.appliedAmountEgp,
-              debtReductionEgp: adjustment.debtReductionEgp,
-              balanceCreditEgp: adjustment.balanceCreditEgp,
-            },
+      await tx.auditLog.create({
+        data: {
+          id: newEntityId(),
+          userId: auth.userId,
+          driverId,
+          status: "completed",
+          action: "admin_wallet_adjusted",
+          description: note,
+          actorType: "admin",
+          actorId: auth.userId,
+          actionTimestamp: appliedAt,
+          metadata: {
+            type,
+            requestedAmountEgp: amountEgp,
+            appliedAmountEgp: adjustment.appliedAmountEgp,
+            debtReductionEgp: adjustment.debtReductionEgp,
+            balanceCreditEgp: adjustment.balanceCreditEgp,
           },
-        ],
-        { session: dbSession },
-      );
+        },
+      });
 
-      result = {
-        balanceEgp: wallet.balanceEgp,
-        owedEgp: wallet.owedEgp ?? 0,
+      return {
+        balanceEgp: fromMinor(wallet.balanceMinor),
+        owedEgp: fromMinor(wallet.owedMinor),
         appliedAmountEgp: adjustment.appliedAmountEgp,
         debtReductionEgp: adjustment.debtReductionEgp,
         balanceCreditEgp: adjustment.balanceCreditEgp,
       };
     });
+
+    return NextResponse.json({ ok: true, data: result });
   } catch (error) {
     const message =
       error instanceof Error ? error.message : "Wallet adjustment failed.";
     return NextResponse.json({ error: message }, { status: 500 });
-  } finally {
-    await dbSession.endSession();
   }
-
-  if (!result) {
-    return NextResponse.json(
-      { error: "Wallet adjustment did not complete." },
-      { status: 500 },
-    );
-  }
-  return NextResponse.json({ ok: true, data: result });
 }

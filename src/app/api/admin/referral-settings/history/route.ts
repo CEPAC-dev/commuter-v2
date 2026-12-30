@@ -1,17 +1,16 @@
 import { NextResponse } from "next/server";
+import type { Prisma } from "@prisma/client";
 import { adminAuth } from "@/lib/middleware/adminAuth";
-import { connectDB } from "@/lib/db/mongoose";
-import { ReferralAuditLog } from "@/models/ReferralAuditLog";
+import { prisma } from "@/lib/db/prisma";
 
 export async function GET() {
   const auth = await adminAuth();
   if (!auth.authorized) return auth.response;
 
-  await connectDB();
-  const logs = await ReferralAuditLog.find({})
-    .sort({ createdAt: -1 })
-    .limit(200)
-    .lean();
+  const logs = await prisma.referralAuditLog.findMany({
+    orderBy: { createdAt: "desc" },
+    take: 200,
+  });
 
   const referralGroups = new Map<
     string,
@@ -20,10 +19,11 @@ export async function GET() {
       eventType: "referral_added";
       createdAt: Date;
       actorUserId: string;
-      actor: (typeof logs)[number]["actorSnapshot"];
-      targets: (typeof logs)[number]["targetSnapshot"][];
+      actor: Prisma.JsonValue;
+      targets: Prisma.JsonValue[];
     }
   >();
+
   const unlimited = logs.filter(
     (log) =>
       log.eventType === "unlimited_activated" ||
@@ -32,20 +32,20 @@ export async function GET() {
 
   for (const log of logs.filter((item) => item.eventType === "referral_added")) {
     const createdAt = new Date(log.createdAt);
-    const key = String(log.actorId);
+    const key = log.actorId;
     const existing = referralGroups.get(key);
     if (existing) {
       existing.targets.push(log.targetSnapshot);
       if (createdAt.getTime() > new Date(existing.createdAt).getTime()) {
         existing.createdAt = log.createdAt;
-        existing.id = String(log._id);
+        existing.id = log.id;
       }
     } else {
       referralGroups.set(key, {
-        id: String(log._id),
+        id: log.id,
         eventType: "referral_added",
         createdAt: log.createdAt,
-        actorUserId: String(log.actorId),
+        actorUserId: log.actorId,
         actor: log.actorSnapshot,
         targets: [log.targetSnapshot],
       });
@@ -55,10 +55,10 @@ export async function GET() {
   return NextResponse.json({
     referralAdded: Array.from(referralGroups.values()),
     unlimitedActivated: unlimited.map((log) => ({
-      id: String(log._id),
+      id: log.id,
       eventType: log.eventType,
       createdAt: log.createdAt,
-      targetUserId: String(log.targetUserId),
+      targetUserId: log.targetUserId,
       actor: log.actorSnapshot,
       target: log.targetSnapshot,
     })),

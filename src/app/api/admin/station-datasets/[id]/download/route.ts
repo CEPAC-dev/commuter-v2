@@ -1,10 +1,8 @@
 import { NextRequest, NextResponse } from "next/server";
-import { Types } from "mongoose";
 import { adminAuth } from "@/lib/middleware/adminAuth";
-import { connectDB } from "@/lib/db/mongoose";
-import { StationDataset } from "@/models/StationDataset";
+import { prisma } from "@/lib/db/prisma";
+import { isValidEntityId, newEntityId } from "@/lib/db/ids";
 import { getStationDatasetSource } from "@/lib/storage/stationDatasetStorage";
-import { StationAuditLog } from "@/models/StationAuditLog";
 
 export const runtime = "nodejs";
 
@@ -25,26 +23,31 @@ export async function GET(
     );
   const region = auth.region;
   const { id } = await params;
-  if (!Types.ObjectId.isValid(id))
+  if (!isValidEntityId(id))
     return NextResponse.json({ error: "Invalid dataset id." }, { status: 400 });
-  await connectDB();
-  const dataset = await StationDataset.findOne({
-    _id: id,
-    regionCode: region.code,
-    cityCode: region.cityCode,
-  }).lean();
 
-  if (!dataset)
-    return NextResponse.json({ error: "Dataset not found." }, { status: 404 });
-  try {
-    const source = await getStationDatasetSource(dataset.file.storageKey);
-    const safeName = dataset.file.originalName.replace(/[^A-Za-z0-9._-]/g, "_");
-    await StationAuditLog.create({
-      action: "download",
+  const dataset = await prisma.stationDataset.findFirst({
+    where: {
+      id,
       regionCode: region.code,
       cityCode: region.cityCode,
-      datasetVersionId: dataset._id,
-      actorId: auth.userId,
+    },
+  });
+  if (!dataset)
+    return NextResponse.json({ error: "Dataset not found." }, { status: 404 });
+
+  try {
+    const source = await getStationDatasetSource(dataset.fileStorageKey);
+    const safeName = dataset.fileOriginalName.replace(/[^A-Za-z0-9._-]/g, "_");
+    await prisma.stationAuditLog.create({
+      data: {
+        id: newEntityId(),
+        action: "download",
+        regionCode: region.code,
+        cityCode: region.cityCode,
+        datasetVersionId: dataset.id,
+        actorId: auth.userId,
+      },
     });
     return new NextResponse(Buffer.from(source.bytes), {
       headers: {

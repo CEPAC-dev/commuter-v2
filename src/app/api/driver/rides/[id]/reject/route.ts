@@ -1,7 +1,8 @@
 import { NextResponse } from "next/server";
-import { connectDB } from "@/lib/db/mongoose";
+import { withTx } from "@/lib/db/prisma";
+import { isValidEntityId } from "@/lib/db/ids";
 import { getSession } from "@/lib/auth/session";
-import { Ride } from "@/models/Ride";
+import { findRideDto } from "@/lib/repositories/booking.repo";
 import { logDriverRejected } from "@/lib/services/logActionHelpers";
 
 export async function POST(
@@ -9,37 +10,72 @@ export async function POST(
   { params }: { params: Promise<{ id: string }> },
 ) {
   const session = await getSession();
-  if (!session || session.role !== "driver") return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+  if (!session || session.role !== "driver")
+    return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+
   const { id } = await params;
-  await connectDB();
-
-  const ride = await Ride.findOneAndUpdate(
-    { _id: id, status: "matched", driverId: null, offeredToDriverIds: session.userId },
-    { $pull: { offeredToDriverIds: session.userId }, $addToSet: { rejectedByDriverIds: session.userId } },
-    { returnDocument: "after" },
-  );
-  if (!ride) return NextResponse.json({ error: "This ride offer is no longer available." }, { status: 409 });
-
-  if (ride.offeredToDriverIds.length === 0) {
-    await Ride.updateOne(
-      {
-        _id: ride._id,
-        status: "matched",
-        driverId: null,
-        offeredToDriverIds: { $size: 0 },
-      },
-      { $set: { needsManualAssignment: true } },
+  if (!isValidEntityId(id)) {
+    return NextResponse.json(
+      { error: "This ride offer is no longer available." },
+      { status: 409 },
     );
   }
-  const passengers = ride.passengers as unknown as Array<{
-    tripId: string;
-    userId?: string;
-  }>;
+
+  const outcome = await withTx(async (tx) => {
+    const ride = await tx.ride.findFirst({
+      where: {
+        id,
+        status: "matched",
+        driverId: null,
+        driverOffers: {
+          some: { driverId: session.userId, state: "offered" },
+        },
+      },
+      include: { passengers: true },
+    });
+    if (!ride) return null;
+
+    await tx.rideDriverOffer.update({
+      where: { rideId_driverId: { rideId: id, driverId: session.userId } },
+      data: { state: "rejected", updatedAt: new Date() },
+    });
+
+    const remainingOffered = await tx.rideDriverOffer.count({
+      where: { rideId: id, state: "offered" },
+    });
+    if (remainingOffered === 0) {
+      await tx.ride.updateMany({
+        where: { id, status: "matched", driverId: null },
+        data: { needsManualAssignment: true },
+      });
+    }
+
+    const dto = await findRideDto(id, tx);
+    return {
+      ride: dto,
+      passengers: ride.passengers.map((p) => ({
+        tripId: p.tripId,
+        userId: p.userId,
+      })),
+    };
+  });
+
+  if (!outcome) {
+    return NextResponse.json(
+      { error: "This ride offer is no longer available." },
+      { status: 409 },
+    );
+  }
+
   await Promise.all(
-    passengers
+    outcome.passengers
       .filter((passenger) => passenger.userId)
-      .map((passenger) => logDriverRejected(passenger.tripId, passenger.userId!, session.userId, undefined, { rideId: String(ride._id) })),
+      .map((passenger) =>
+        logDriverRejected(passenger.tripId, passenger.userId, session.userId, undefined, {
+          rideId: id,
+        }),
+      ),
   );
 
-  return NextResponse.json({ ok: true, ride });
+  return NextResponse.json({ ok: true, ride: outcome.ride });
 }

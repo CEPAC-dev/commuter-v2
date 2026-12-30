@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
-import { connectDB } from "@/lib/db/mongoose";
+import { prisma } from "@/lib/db/prisma";
 import { getSession } from "@/lib/auth/session";
 import {
   createRide,
@@ -9,8 +9,6 @@ import {
 } from "@/lib/services/rideService";
 import { adminAuth } from "@/lib/middleware/adminAuth";
 import { TripClaimConflictError } from "@/lib/matchingEndpointGuards";
-import { Ride } from "@/models/Ride";
-import { Trip } from "@/models/Trip";
 import { getRideReadAccess, projectPassengerRide } from "@/lib/rideReadAccess";
 
 function getResponse(
@@ -29,7 +27,6 @@ export async function POST(req: NextRequest) {
   if (!auth.authorized) return auth.response;
 
   try {
-    await connectDB();
     const body = await req.json();
     const ride = await createRide(body);
     return NextResponse.json({ data: ride }, { status: 201 });
@@ -50,7 +47,6 @@ export async function GET(req: NextRequest) {
     const session = await getSession();
     if (!session) return getResponse("Unauthorized", 401, true);
 
-    await connectDB();
     const { searchParams } = new URL(req.url);
     const driverId = searchParams.get("driverId");
     const passengerId = searchParams.get("passengerId");
@@ -77,30 +73,33 @@ export async function GET(req: NextRequest) {
       return getResponse("Forbidden", 403, true);
     }
 
-    const passengerTrips = await Trip.find({
-      userId: session.userId,
-      status: { $ne: "cancelled" },
-      rideId: { $ne: null },
-      ...(date ? { date } : {}),
-    })
-      .select("_id rideId")
-      .lean<{ _id: unknown; rideId: unknown }[]>();
+    const passengerTrips = await prisma.trip.findMany({
+      where: {
+        userId: session.userId,
+        status: { not: "cancelled" },
+        rideId: { not: null },
+        ...(date ? { date } : {}),
+      },
+      select: { id: true, rideId: true },
+    });
+
     const tripIdsByRide = new Map<string, string[]>();
     for (const trip of passengerTrips) {
       const rideId = String(trip.rideId);
       const tripIds = tripIdsByRide.get(rideId) ?? [];
-      tripIds.push(String(trip._id));
+      tripIds.push(trip.id);
       tripIdsByRide.set(rideId, tripIds);
     }
 
     const rideIds = [...tripIdsByRide.keys()];
     if (rideIds.length === 0) return getResponse({ data: [] });
-    const rides = await Ride.find({ _id: { $in: rideIds } })
-      .select("_id")
-      .lean<{ _id: unknown }[]>();
+    const rides = await prisma.ride.findMany({
+      where: { id: { in: rideIds } },
+      select: { id: true },
+    });
     const results = [];
     for (const rideRecord of rides) {
-      const rideId = String(rideRecord._id);
+      const rideId = rideRecord.id;
       const tripIds = tripIdsByRide.get(rideId) ?? [];
       const access = getRideReadAccess({
         session,
@@ -111,10 +110,7 @@ export async function GET(req: NextRequest) {
 
       const ride = await getRideById(rideId);
       if (!ride) continue;
-      const safeRide = projectPassengerRide(
-        ride,
-        tripIds,
-      );
+      const safeRide = projectPassengerRide(ride, tripIds);
       if (safeRide) results.push(safeRide);
     }
     return getResponse({ data: results });

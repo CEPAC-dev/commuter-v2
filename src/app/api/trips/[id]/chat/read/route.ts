@@ -1,12 +1,10 @@
-import { Types } from "mongoose";
 import { NextResponse } from "next/server";
 import { getSession } from "@/lib/auth/session";
-import { connectDB } from "@/lib/db/mongoose";
+import { prisma } from "@/lib/db/prisma";
+import { isValidEntityId, newEntityId } from "@/lib/db/ids";
+import { findRideDto, findTripDto } from "@/lib/repositories/booking.repo";
 import { getTripChatAccess } from "@/lib/tripChatAccess";
 import { enforceRateLimitByIdentity } from "@/lib/security/rateLimit";
-import { ChatReadState } from "@/models/ChatReadState";
-import { Ride } from "@/models/Ride";
-import { Trip } from "@/models/Trip";
 
 interface RouteContext {
   params: Promise<{ id: string }>;
@@ -22,26 +20,21 @@ export async function POST(_req: Request, { params }: RouteContext) {
   }
 
   const { id } = await params;
-  if (!Types.ObjectId.isValid(id)) {
+  if (!isValidEntityId(id)) {
     return NextResponse.json(
       { errorCode: "TRIP_NOT_FOUND", error: "Trip not found." },
       { status: 404 },
     );
   }
 
-  await connectDB();
-  const trip = await Trip.findById(id).lean();
+  const trip = await findTripDto(id);
   if (!trip) {
     return NextResponse.json(
       { errorCode: "TRIP_NOT_FOUND", error: "Trip not found." },
       { status: 404 },
     );
   }
-  const ride = trip.rideId
-    ? await Ride.findById(trip.rideId)
-        .select("_id driverId status completedAt passengers.tripId passengers.status")
-        .lean()
-    : null;
+  const ride = trip.rideId ? await findRideDto(trip.rideId) : null;
   const access = getTripChatAccess({ session, trip, ride });
   if (access.role === "admin" || !access.allowed) {
     const closed = access.reason === "chat_closed";
@@ -65,21 +58,20 @@ export async function POST(_req: Request, { params }: RouteContext) {
   if (limited) return limited;
 
   const now = new Date();
-  const state = await ChatReadState.findOneAndUpdate(
-    { tripId: id, userId: session.userId },
-    { $set: { lastReadAt: now } },
-    {
-      upsert: true,
-      returnDocument: "after",
-      runValidators: true,
-      setDefaultsOnInsert: true,
+  const state = await prisma.chatReadState.upsert({
+    where: { tripId_userId: { tripId: id, userId: session.userId } },
+    create: {
+      id: newEntityId(),
+      tripId: id,
+      userId: session.userId,
+      lastReadAt: now,
     },
-  )
-    .select("lastReadAt")
-    .lean();
+    update: { lastReadAt: now },
+    select: { lastReadAt: true },
+  });
 
   return NextResponse.json(
-    { lastReadAt: state?.lastReadAt?.toISOString?.() ?? now.toISOString() },
+    { lastReadAt: state.lastReadAt.toISOString() },
     { headers: { "Cache-Control": "private, no-store" } },
   );
 }

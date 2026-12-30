@@ -1,30 +1,23 @@
 import { NextRequest, NextResponse } from "next/server";
-import mongoose, { Types } from "mongoose";
 import { getSession } from "@/lib/auth/session";
-import { connectDB } from "@/lib/db/mongoose";
+import { withTx } from "@/lib/db/prisma";
+import { isValidEntityId, newEntityId } from "@/lib/db/ids";
+import { toMinor } from "@/lib/db/money";
+import { mergeJsonRecord } from "@/lib/repositories/booking.repo";
 import { releasePromoCodeUsageForTrip } from "@/lib/promoCode";
 import { privateRideOfferExpiresAt } from "@/lib/privateRideOffer";
 import { expirePrivateRideOffer } from "@/lib/services/privateRideOfferExpiry";
-import { Request } from "@/models/Request";
-import { Trip } from "@/models/Trip";
 
 const PRIVATE_RIDE_OFFER_CONFLICT = "PRIVATE_RIDE_OFFER_CONFLICT";
 const PRIVATE_RIDE_RESPONSE_EXPIRED = "PRIVATE_RIDE_RESPONSE_EXPIRED";
 
-type OfferTrip = {
-  _id: Types.ObjectId;
-  userId: Types.ObjectId;
-  requestId?: Types.ObjectId | null;
-  date: string;
+type PrivateRideOfferJson = {
+  vehicleType: "private_car" | "taxi_private";
   priceEgp: number;
-  status: string;
-  privateRideOffer?: {
-    vehicleType: "private_car" | "taxi_private";
-    priceEgp: number;
-    offeredBy: Types.ObjectId;
-    offeredAt: Date | string;
-    expiresAt?: Date | string | null;
-  } | null;
+  offeredBy?: string | null;
+  offeredAt: Date | string;
+  expiresAt?: Date | string | null;
+  [key: string]: unknown;
 };
 
 export async function PATCH(
@@ -40,7 +33,7 @@ export async function PATCH(
   }
 
   const { id } = await params;
-  if (!Types.ObjectId.isValid(id)) {
+  if (!isValidEntityId(id)) {
     return NextResponse.json({ error: "Invalid trip id." }, { status: 400 });
   }
 
@@ -56,11 +49,9 @@ export async function PATCH(
     );
   }
 
-  await connectDB();
-  const tripId = new Types.ObjectId(id);
-  const userId = new Types.ObjectId(session.userId);
+  const userId = session.userId;
   const receivedAt = new Date();
-  if (await expirePrivateRideOffer(tripId, receivedAt, userId)) {
+  if (await expirePrivateRideOffer(id, receivedAt, userId)) {
     return NextResponse.json(
       {
         errorCode: PRIVATE_RIDE_RESPONSE_EXPIRED,
@@ -70,48 +61,68 @@ export async function PATCH(
     );
   }
 
-  const dbSession = await mongoose.startSession();
   let result: { status: string; requestId: string | null } | null = null;
 
   try {
-    await dbSession.withTransaction(async () => {
-      const trip = await Trip.findOne({
-        _id: tripId,
-        userId,
-        status: "private_ride_offered",
-      })
-        .session(dbSession)
-        .lean<OfferTrip | null>();
+    await withTx(async (tx) => {
+      const trip = await tx.trip.findFirst({
+        where: {
+          id,
+          userId,
+          status: "private_ride_offered",
+        },
+        select: {
+          id: true,
+          userId: true,
+          requestId: true,
+          date: true,
+          priceMinor: true,
+          status: true,
+          privateRideOffer: true,
+        },
+      });
 
-      if (!trip?.privateRideOffer) {
+      const offer =
+        trip?.privateRideOffer &&
+        typeof trip.privateRideOffer === "object" &&
+        !Array.isArray(trip.privateRideOffer)
+          ? (trip.privateRideOffer as PrivateRideOfferJson)
+          : null;
+
+      if (!trip || !offer) {
         throw new Error(PRIVATE_RIDE_OFFER_CONFLICT);
       }
 
       const now = new Date();
-      const expiresAt = trip.privateRideOffer.expiresAt
-        ? new Date(trip.privateRideOffer.expiresAt)
-        : privateRideOfferExpiresAt(trip.privateRideOffer.offeredAt);
+      const expiresAt = offer.expiresAt
+        ? new Date(offer.expiresAt)
+        : privateRideOfferExpiresAt(offer.offeredAt);
       if (now >= expiresAt) {
         throw new Error(PRIVATE_RIDE_RESPONSE_EXPIRED);
       }
 
       const requestId = trip.requestId ?? null;
       const parentRequest = requestId
-        ? await Request.findOne({
-            _id: requestId,
-            userId,
-            status: "waiting_list",
-            paymentStatus: { $in: ["pending", "failed"] },
+        ? await tx.request.findFirst({
+            where: {
+              id: requestId,
+              userId,
+              status: "waiting_list",
+              paymentStatus: { in: ["pending", "failed"] },
+            },
+            select: {
+              id: true,
+              status: true,
+              paymentStatus: true,
+              regionCode: true,
+              cityCode: true,
+              currencyCode: true,
+              note: true,
+              organizationId: true,
+              employeeProfileId: true,
+              billingSource: true,
+            },
           })
-            .session(dbSession)
-            .lean<{
-              _id: Types.ObjectId;
-              status: string;
-              paymentStatus: string;
-              regionCode?: string | null;
-              currencyCode?: string;
-              note?: string;
-            } | null>()
         : null;
 
       if (requestId && !parentRequest) {
@@ -119,161 +130,164 @@ export async function PATCH(
       }
 
       const remainingTrips = requestId
-        ? await Trip.find({
-            requestId,
-            userId,
-            _id: { $ne: tripId },
-            status: { $ne: "cancelled" },
+        ? await tx.trip.findMany({
+            where: {
+              requestId,
+              userId,
+              id: { not: id },
+              status: { not: "cancelled" },
+            },
+            select: { id: true, date: true, priceMinor: true },
           })
-            .select("_id date priceEgp")
-            .session(dbSession)
-            .lean<{ _id: Types.ObjectId; date: string; priceEgp: number }[]>()
         : [];
+
       if (action === "accept") {
-        await releasePromoCodeUsageForTrip(tripId, dbSession);
+        await releasePromoCodeUsageForTrip(id, tx);
 
         let resolvedRequestId = requestId;
         let tripStatus = "approved";
+        const offerPriceMinor = toMinor(Number(offer.priceEgp));
+        const offeredById =
+          typeof offer.offeredBy === "string" && isValidEntityId(offer.offeredBy)
+            ? offer.offeredBy
+            : null;
 
         if (requestId && parentRequest && remainingTrips.length > 0) {
-          const remainingAmount = remainingTrips.reduce(
-            (sum, sibling) => sum + sibling.priceEgp,
-            0,
+          const remainingAmountMinor = remainingTrips.reduce(
+            (sum, sibling) => sum + sibling.priceMinor,
+            BigInt(0),
           );
-          const updatedParent = await Request.findOneAndUpdate(
-            { _id: requestId, userId, status: "waiting_list" },
-            {
-              $set: {
-                amountEgp: remainingAmount,
-                dates: Array.from(new Set(remainingTrips.map((item) => item.date))),
-                tripIds: remainingTrips.map((item) => item._id),
-              },
+          const updatedParent = await tx.request.updateMany({
+            where: { id: requestId, userId, status: "waiting_list" },
+            data: {
+              amountMinor: remainingAmountMinor,
+              dates: Array.from(new Set(remainingTrips.map((item) => item.date))),
             },
-            { returnDocument: "after", session: dbSession },
-          ).lean();
-          if (!updatedParent) throw new Error(PRIVATE_RIDE_OFFER_CONFLICT);
-
-          const newRequest = new Request({
-            userId,
-            regionCode: parentRequest.regionCode ?? null,
-            currencyCode: parentRequest.currencyCode ?? "EGP",
-            tripIds: [tripId],
-            dates: [trip.date],
-            amountEgp: trip.privateRideOffer.priceEgp,
-            note: parentRequest.note ?? "",
-            reviewedBy: trip.privateRideOffer.offeredBy,
-            reviewedAt: now,
-            paymentStatus: "pending",
-            status: "approved",
           });
-          newRequest.$locals.groupCreationApproved = true;
-          newRequest.$session(dbSession);
-          await newRequest.save({ session: dbSession });
-          resolvedRequestId = newRequest._id;
+          if (updatedParent.count !== 1) {
+            throw new Error(PRIVATE_RIDE_OFFER_CONFLICT);
+          }
+
+          const newRequest = await tx.request.create({
+            data: {
+              id: newEntityId(),
+              userId,
+              organizationId: parentRequest.organizationId,
+              employeeProfileId: parentRequest.employeeProfileId,
+              billingSource: parentRequest.billingSource,
+              regionCode: parentRequest.regionCode,
+              cityCode: parentRequest.cityCode,
+              currencyCode: parentRequest.currencyCode,
+              dates: [trip.date],
+              amountMinor: offerPriceMinor,
+              note: parentRequest.note ?? "",
+              reviewedById: offeredById,
+              reviewedAt: now,
+              paymentStatus: "pending",
+              status: "approved",
+            },
+          });
+          resolvedRequestId = newRequest.id;
           tripStatus = "pending_payment";
         } else if (requestId) {
-          const approvedParent = await Request.findOneAndUpdate(
-            { _id: requestId, userId, status: "waiting_list" },
-            {
-              $set: {
-                amountEgp: trip.privateRideOffer.priceEgp,
-                dates: [trip.date],
-                tripIds: [tripId],
-                status: "approved",
-                reviewedBy: trip.privateRideOffer.offeredBy,
-                reviewedAt: now,
-              },
+          const approvedParent = await tx.request.updateMany({
+            where: { id: requestId, userId, status: "waiting_list" },
+            data: {
+              amountMinor: offerPriceMinor,
+              dates: [trip.date],
+              status: "approved",
+              reviewedById: offeredById,
+              reviewedAt: now,
             },
-            { returnDocument: "after", session: dbSession },
-          ).lean();
-          if (!approvedParent) throw new Error(PRIVATE_RIDE_OFFER_CONFLICT);
+          });
+          if (approvedParent.count !== 1) {
+            throw new Error(PRIVATE_RIDE_OFFER_CONFLICT);
+          }
           tripStatus = "pending_payment";
         }
 
-        const updatedTrip = await Trip.findOneAndUpdate(
-          { _id: tripId, userId, status: "private_ride_offered" },
-          {
-            $set: {
-              ...(resolvedRequestId ? { requestId: resolvedRequestId } : {}),
-              vehicleType: trip.privateRideOffer.vehicleType,
-              rideType: "private",
-              priceEgp: trip.privateRideOffer.priceEgp,
-              basePriceEgp: trip.privateRideOffer.priceEgp,
-              status: tripStatus,
-              "privateRideOffer.decision": "accepted",
-              "privateRideOffer.respondedAt": now,
-            },
-            $unset: {
-              appliedPromoCode: 1,
-              promoDiscountType: 1,
-              promoDiscountValue: 1,
-              promoDiscountAmountEgp: 1,
-            },
+        const updatedTrip = await tx.trip.updateMany({
+          where: { id, userId, status: "private_ride_offered" },
+          data: {
+            ...(resolvedRequestId ? { requestId: resolvedRequestId } : {}),
+            vehicleType: offer.vehicleType,
+            rideType: "private",
+            priceMinor: offerPriceMinor,
+            basePriceMinor: offerPriceMinor,
+            status: tripStatus,
+            privateRideOffer: mergeJsonRecord(trip.privateRideOffer, {
+              decision: "accepted",
+              respondedAt: now.toISOString(),
+            }),
+            appliedPromoCodeId: null,
+            promoDiscountType: null,
+            promoDiscountValue: null,
+            promoDiscountMinor: null,
           },
-          { returnDocument: "after", session: dbSession },
-        ).lean();
+        });
 
-        if (!updatedTrip) throw new Error(PRIVATE_RIDE_OFFER_CONFLICT);
+        if (updatedTrip.count !== 1) {
+          throw new Error(PRIVATE_RIDE_OFFER_CONFLICT);
+        }
         result = {
           status: tripStatus,
-          requestId: resolvedRequestId ? String(resolvedRequestId) : null,
+          requestId: resolvedRequestId,
         };
         return;
       }
 
-      await releasePromoCodeUsageForTrip(tripId, dbSession);
+      await releasePromoCodeUsageForTrip(id, tx);
       const cancellationReason =
         "Passenger declined the private-ride offer and cancelled this trip.";
-      const cancelledTrip = await Trip.findOneAndUpdate(
-        { _id: tripId, userId, status: "private_ride_offered" },
-        {
-          $set: {
-            status: "cancelled",
-            cancelledBy: "passenger",
-            cancelReason: cancellationReason,
-            cancellation: {
-              cancelledAt: now,
-              tierLabel: "passenger_cancellation",
-              refundPercent: 0,
-              penaltyPercent: 0,
-              refundAmount: 0,
-              retainedAmount: 0,
-              refundStatus: "none",
-              reason: cancellationReason,
-            },
-            "privateRideOffer.decision": "cancelled",
-            "privateRideOffer.respondedAt": now,
+      const cancelledTrip = await tx.trip.updateMany({
+        where: { id, userId, status: "private_ride_offered" },
+        data: {
+          status: "cancelled",
+          cancelledBy: "passenger",
+          cancelReason: cancellationReason,
+          cancellation: {
+            cancelledAt: now.toISOString(),
+            tierLabel: "passenger_cancellation",
+            refundPercent: 0,
+            penaltyPercent: 0,
+            refundAmount: 0,
+            retainedAmount: 0,
+            refundStatus: "none",
+            reason: cancellationReason,
           },
+          privateRideOffer: mergeJsonRecord(trip.privateRideOffer, {
+            decision: "cancelled",
+            respondedAt: now.toISOString(),
+          }),
         },
-        { returnDocument: "after", session: dbSession },
-      ).lean();
-      if (!cancelledTrip) throw new Error(PRIVATE_RIDE_OFFER_CONFLICT);
+      });
+      if (cancelledTrip.count !== 1) {
+        throw new Error(PRIVATE_RIDE_OFFER_CONFLICT);
+      }
 
       if (requestId && parentRequest) {
-        const remainingAmount = remainingTrips.reduce(
-          (sum, sibling) => sum + sibling.priceEgp,
-          0,
+        const remainingAmountMinor = remainingTrips.reduce(
+          (sum, sibling) => sum + sibling.priceMinor,
+          BigInt(0),
         );
-        const updatedParent = await Request.findOneAndUpdate(
-          { _id: requestId, userId, status: "waiting_list" },
-          {
-            $set: {
-              amountEgp: remainingAmount,
-              dates: remainingTrips.length
-                ? Array.from(new Set(remainingTrips.map((item) => item.date)))
-                : [trip.date],
-              tripIds: remainingTrips.map((item) => item._id),
-              ...(remainingTrips.length === 0 ? { status: "cancelled" } : {}),
-            },
+        const updatedParent = await tx.request.updateMany({
+          where: { id: requestId, userId, status: "waiting_list" },
+          data: {
+            amountMinor: remainingAmountMinor,
+            dates: remainingTrips.length
+              ? Array.from(new Set(remainingTrips.map((item) => item.date)))
+              : [trip.date],
+            ...(remainingTrips.length === 0 ? { status: "cancelled" } : {}),
           },
-          { returnDocument: "after", session: dbSession },
-        ).lean();
-        if (!updatedParent) throw new Error(PRIVATE_RIDE_OFFER_CONFLICT);
+        });
+        if (updatedParent.count !== 1) {
+          throw new Error(PRIVATE_RIDE_OFFER_CONFLICT);
+        }
       }
 
       result = {
         status: "cancelled",
-        requestId: requestId ? String(requestId) : null,
+        requestId,
       };
     });
   } catch (error) {
@@ -281,7 +295,7 @@ export async function PATCH(
       error instanceof Error &&
       error.message === PRIVATE_RIDE_RESPONSE_EXPIRED
     ) {
-      await expirePrivateRideOffer(tripId, new Date(), userId);
+      await expirePrivateRideOffer(id, new Date(), userId);
       return NextResponse.json(
         {
           errorCode: PRIVATE_RIDE_RESPONSE_EXPIRED,
@@ -304,8 +318,6 @@ export async function PATCH(
       { error: "Could not update this trip." },
       { status: 500 },
     );
-  } finally {
-    await dbSession.endSession();
   }
 
   if (!result) {

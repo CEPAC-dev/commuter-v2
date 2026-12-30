@@ -1,11 +1,14 @@
 import { NextRequest, NextResponse } from "next/server";
-import { isValidObjectId } from "mongoose";
+import type { Prisma, RideType } from "@prisma/client";
 import { adminAuth } from "@/lib/middleware/adminAuth";
-import { connectDB } from "@/lib/db/mongoose";
+import { prisma } from "@/lib/db/prisma";
+import { isValidEntityId } from "@/lib/db/ids";
+import {
+  mapAvailabilityToDto,
+  mapRideToDto,
+  rideInclude,
+} from "@/lib/repositories/ride.repo";
 import { deleteRideAndRestoreTrips } from "@/lib/services/rideService";
-import "@/models/Availability";
-import { Ride } from "@/models/Ride";
-import { User } from "@/models/User";
 
 function isValidDate(value: string) {
   return /^\d{4}-\d{2}-\d{2}$/.test(value);
@@ -17,7 +20,7 @@ function requireAdminPassword(rawPassword: string | null | undefined) {
 
   if (!expectedPassword) {
     return {
-      ok: false,
+      ok: false as const,
       response: NextResponse.json(
         { error: "ADMIN_PASSWORD is not configured on the server." },
         { status: 500 },
@@ -27,7 +30,7 @@ function requireAdminPassword(rawPassword: string | null | undefined) {
 
   if (!providedPassword || providedPassword !== expectedPassword) {
     return {
-      ok: false,
+      ok: false as const,
       response: NextResponse.json(
         { error: "Invalid admin password." },
         { status: 401 },
@@ -35,14 +38,12 @@ function requireAdminPassword(rawPassword: string | null | undefined) {
     };
   }
 
-  return { ok: true };
+  return { ok: true as const };
 }
 
 export async function GET(req: NextRequest) {
   const auth = await adminAuth();
   if (!auth.authorized) return auth.response;
-
-  await connectDB();
 
   const { searchParams } = new URL(req.url);
   const page = Number.parseInt(searchParams.get("page") ?? "1", 10);
@@ -51,46 +52,58 @@ export async function GET(req: NextRequest) {
   const safeLimit =
     Number.isFinite(limit) && limit > 0 ? Math.min(limit, 100) : 20;
   const skip = (safePage - 1) * safeLimit;
-  const query: Record<string, unknown> = {};
+
+  const emptyResponse = () =>
+    NextResponse.json({
+      rides: [],
+      totalCount: 0,
+      page: safePage,
+      limit: safeLimit,
+    });
+
+  const where: Prisma.RideWhereInput = {};
 
   for (const field of [
     "driverId",
     "availabilityId",
     "date",
     "vehicleType",
-    "rideType",
     "status",
-  ]) {
+  ] as const) {
     const value = searchParams.get(field);
-    if (value) query[field] = value;
+    if (value) where[field] = value;
   }
+
+  const rideTypeParam = searchParams.get("rideType");
+  if (rideTypeParam) {
+    if (rideTypeParam !== "private" && rideTypeParam !== "shared") {
+      return emptyResponse();
+    }
+    where.rideType = rideTypeParam as RideType;
+  }
+
   if (searchParams.get("needsManualAssignment") === "true") {
-    query.needsManualAssignment = true;
+    where.needsManualAssignment = true;
   }
 
   const search = searchParams.get("q")?.trim();
   if (search) {
-    const empty = NextResponse.json({
-      rides: [],
-      totalCount: 0,
-      page: safePage,
-      limit: safeLimit,
-    });
     const searchBy = searchParams.get("searchBy") ?? "rideNumber";
     const asNumber = /^\d+$/.test(search) ? Number.parseInt(search, 10) : null;
-    if (asNumber === null) return empty;
+    if (asNumber === null) return emptyResponse();
 
     if (searchBy === "driverNumber") {
-      const driver = await User.findOne({
-        userNumber: asNumber,
-        role: "driver",
-      })
-        .select("_id")
-        .lean<{ _id: unknown }>();
-      if (!driver) return empty;
-      query.driverId = driver._id;
+      const driver = await prisma.user.findFirst({
+        where: {
+          userNumber: asNumber,
+          role: "driver",
+        },
+        select: { id: true },
+      });
+      if (!driver) return emptyResponse();
+      where.driverId = driver.id;
     } else {
-      query.rideNumber = asNumber;
+      where.rideNumber = asNumber;
     }
   }
 
@@ -99,34 +112,58 @@ export async function GET(req: NextRequest) {
   const hasFrom = Boolean(dateFrom && isValidDate(dateFrom));
   const hasTo = Boolean(dateTo && isValidDate(dateTo));
   if (hasFrom || hasTo) {
-    const rangeStart = hasFrom ? dateFrom : dateTo;
-    const rangeEnd = hasTo ? dateTo : dateFrom;
-    query.date = { $gte: rangeStart, $lte: rangeEnd };
+    const rangeStart = (hasFrom ? dateFrom : dateTo)!;
+    const rangeEnd = (hasTo ? dateTo : dateFrom)!;
+    where.date = { gte: rangeStart, lte: rangeEnd };
   }
 
-  const [rides, totalCount] = await Promise.all([
-    Ride.find(query)
-      .sort({ date: -1, startTime: -1 })
-      .skip(skip)
-      .limit(safeLimit)
-      .populate("driverId", "name phone email")
-      .populate(
-        "availabilityId",
-        "availabilityNumber date startLocation endLocation startTime endTime status",
-      )
-      .lean(),
-    Ride.countDocuments(query),
+  const [rows, totalCount] = await Promise.all([
+    prisma.ride.findMany({
+      where,
+      orderBy: [{ date: "desc" }, { startTime: "desc" }],
+      skip,
+      take: safeLimit,
+      include: {
+        ...rideInclude,
+        driver: {
+          select: { id: true, name: true, phone: true, email: true },
+        },
+        availability: true,
+      },
+    }),
+    prisma.ride.count({ where }),
   ]);
 
-  return NextResponse.json({
-    rides: rides.map((ride) => ({
-      ...ride,
-      availability: ride.availabilityId ?? null,
-    })),
-    totalCount,
-    page: safePage,
-    limit: safeLimit,
-  }, { headers: { "Cache-Control": "private, no-store" } });
+  const rides = rows.map((row) => {
+    const dto = mapRideToDto(row);
+    const availabilityDto = row.availability
+      ? mapAvailabilityToDto(row.availability)
+      : null;
+    return {
+      ...dto,
+      driverId: row.driver
+        ? {
+            _id: row.driver.id,
+            id: row.driver.id,
+            name: row.driver.name,
+            phone: row.driver.phone,
+            email: row.driver.email,
+          }
+        : null,
+      availabilityId: availabilityDto,
+      availability: availabilityDto,
+    };
+  });
+
+  return NextResponse.json(
+    {
+      rides,
+      totalCount,
+      page: safePage,
+      limit: safeLimit,
+    },
+    { headers: { "Cache-Control": "private, no-store" } },
+  );
 }
 
 export async function DELETE(req: NextRequest) {
@@ -147,7 +184,7 @@ export async function DELETE(req: NextRequest) {
     ? [
         ...new Set(
           body.ids.filter(
-            (id): id is string => typeof id === "string" && isValidObjectId(id),
+            (id): id is string => typeof id === "string" && isValidEntityId(id),
           ),
         ),
       ]
@@ -159,10 +196,10 @@ export async function DELETE(req: NextRequest) {
     );
   }
 
-  await connectDB();
-  const rides = await Ride.find({ _id: { $in: ids } })
-    .select("_id status")
-    .lean<{ _id: unknown; status: string }[]>();
+  const rides = await prisma.ride.findMany({
+    where: { id: { in: ids } },
+    select: { id: true, status: true },
+  });
   if (rides.length !== ids.length) {
     return NextResponse.json(
       { error: "One or more rides were not found" },

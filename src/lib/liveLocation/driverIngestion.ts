@@ -1,15 +1,12 @@
 import { NextRequest, NextResponse } from "next/server";
-import { Types } from "mongoose";
 import { getSession } from "@/lib/auth/session";
-import { connectDB } from "@/lib/db/mongoose";
+import { prisma } from "@/lib/db/prisma";
+import { isValidEntityId } from "@/lib/db/ids";
+import { mapRideToDto, rideInclude } from "@/lib/repositories/booking.repo";
 import { validateLocationInput } from "@/lib/liveShare/logic";
 import { validateMutationRequest } from "@/lib/security/request";
 import { enforceRateLimitByIdentity } from "@/lib/security/rateLimit";
 import { logLiveShareFailure } from "@/lib/liveShare/errors";
-import { Ride } from "@/models/Ride";
-import { RideLocationSample } from "@/models/RideLocationSample";
-import { Trip } from "@/models/Trip";
-import { DriverLocation } from "@/models/DriverLocation";
 import { createNotification } from "@/lib/notifications/createNotification";
 import { fetchDirections } from "@/app/api/directions/route";
 import { normalizeSharedRidePassengers } from "@/lib/services/sharedRideManifest";
@@ -22,13 +19,17 @@ import {
   publishTripDriverLocation,
   publishTripDriverLocationStopped,
 } from "./ably";
-import { saveDriverLocation, type DriverLocationSubject } from "./store";
+import {
+  deleteDriverLocation,
+  saveDriverLocation,
+  saveRideLocationSample,
+  type DriverLocationSubject,
+} from "./store";
 
 type ResourceType = "ride" | "trip";
-type PickupEtaRide = Record<string, unknown> & { _id: Types.ObjectId };
+type PickupEtaRide = Record<string, unknown> & { _id: string; id: string };
 
 const PICKUP_ETA_CHECK_INTERVAL_MS = 60_000;
-const RIDE_LOCATION_HISTORY_RETENTION_MS = 90 * 24 * 60 * 60 * 1_000;
 
 async function getRoadEtaMinutes(
   origin: { lat: number; lng: number },
@@ -53,24 +54,24 @@ async function maybeNotifyUpcomingPickup(
   now: Date,
 ) {
   const rideId = String(ride._id);
-  const claimedCheck = await DriverLocation.updateOne(
-    {
+  const claimedCheck = await prisma.driverLocation.updateMany({
+    where: {
       subjectType: "ride",
-      subjectId: ride._id,
-      driverId: new Types.ObjectId(driverId),
-      $or: [
-        { pickupEtaCheckedAt: { $exists: false } },
+      subjectId: rideId,
+      driverId,
+      expiresAt: { gt: now },
+      OR: [
         { pickupEtaCheckedAt: null },
         {
           pickupEtaCheckedAt: {
-            $lte: new Date(now.getTime() - PICKUP_ETA_CHECK_INTERVAL_MS),
+            lte: new Date(now.getTime() - PICKUP_ETA_CHECK_INTERVAL_MS),
           },
         },
       ],
     },
-    { $set: { pickupEtaCheckedAt: now } },
-  );
-  if (claimedCheck.modifiedCount !== 1) return;
+    data: { pickupEtaCheckedAt: now },
+  });
+  if (claimedCheck.count !== 1) return;
 
   const passengers = normalizeSharedRidePassengers(
     ride as Record<string, unknown>,
@@ -89,26 +90,30 @@ async function maybeNotifyUpcomingPickup(
   }
 
   for (const passenger of upcomingPickup.passengers) {
-    if (!Types.ObjectId.isValid(passenger.tripId)) continue;
-    const tripId = new Types.ObjectId(passenger.tripId);
-    const notifiedTrip = await Trip.findOneAndUpdate(
-      {
-        _id: tripId,
-        rideId: ride._id,
-        driverId: new Types.ObjectId(driverId),
-        status: { $in: ["pickup_in_progress", "confirmed"] },
-        pickupEtaNotifiedRideId: { $ne: ride._id },
+    if (!isValidEntityId(passenger.tripId)) continue;
+    const tripId = passenger.tripId;
+    const claimedTrip = await prisma.trip.updateMany({
+      where: {
+        id: tripId,
+        rideId,
+        driverId,
+        status: { in: ["pickup_in_progress", "confirmed"] },
+        OR: [
+          { pickupEtaNotifiedRideId: null },
+          { pickupEtaNotifiedRideId: { not: rideId } },
+        ],
       },
-      {
-        $set: {
-          pickupEtaNotifiedRideId: ride._id,
-          pickupEtaNotifiedAt: now,
-        },
+      data: {
+        pickupEtaNotifiedRideId: rideId,
+        pickupEtaNotifiedAt: now,
       },
-      { returnDocument: "after" },
-    )
-      .select("_id userId")
-      .lean<{ _id: Types.ObjectId; userId: Types.ObjectId } | null>();
+    });
+    if (claimedTrip.count !== 1) continue;
+
+    const notifiedTrip = await prisma.trip.findUnique({
+      where: { id: tripId },
+      select: { id: true, userId: true },
+    });
     if (!notifiedTrip) continue;
 
     const notification = await createNotification({
@@ -119,26 +124,24 @@ async function maybeNotifyUpcomingPickup(
       titleAr: "السائق يقترب من نقطة الالتقاط",
       bodyAr: `من المتوقع وصول السائق إلى نقطة الالتقاط خلال ${etaMinutes} دقيقة تقريبًا. تابع موقعه المباشر.`,
       data: {
-        tripId: String(notifiedTrip._id),
+        tripId: notifiedTrip.id,
         rideId,
         etaMinutes,
-        linkUrl: `/my-trips/${notifiedTrip._id}`,
+        linkUrl: `/my-trips/${notifiedTrip.id}`,
       },
     });
 
     if (!notification) {
-      await Trip.updateOne(
-        {
-          _id: notifiedTrip._id,
-          pickupEtaNotifiedRideId: ride._id,
+      await prisma.trip.updateMany({
+        where: {
+          id: notifiedTrip.id,
+          pickupEtaNotifiedRideId: rideId,
         },
-        {
-          $unset: {
-            pickupEtaNotifiedRideId: 1,
-            pickupEtaNotifiedAt: 1,
-          },
+        data: {
+          pickupEtaNotifiedRideId: null,
+          pickupEtaNotifiedAt: null,
         },
-      );
+      });
     }
   }
 }
@@ -158,7 +161,7 @@ export async function ingestDriverLocation(
   const session = await getSession();
   if (!session) return jsonError("Unauthorized", 401);
   if (session.role !== "driver") return jsonError("Forbidden", 403);
-  if (!Types.ObjectId.isValid(resourceId)) {
+  if (!isValidEntityId(resourceId)) {
     return jsonError("Trip not found.", 404);
   }
 
@@ -182,68 +185,71 @@ export async function ingestDriverLocation(
   }
 
   try {
-    await connectDB();
-
     let subjectType: DriverLocationSubject;
     let subjectId: string;
     let tripIds: string[];
     let pickupEtaRide: PickupEtaRide | null = null;
 
     if (resourceType === "ride") {
-      const ride = await Ride.findOne({
-        _id: resourceId,
-        driverId: session.userId,
-        status: "active",
-      })
-        .select("_id rideType route passengers")
-        .lean<PickupEtaRide | null>();
-      if (!ride) return jsonError("Active ride not found.", 404);
+      const rideRow = await prisma.ride.findFirst({
+        where: {
+          id: resourceId,
+          driverId: session.userId,
+          status: "active",
+        },
+        include: rideInclude,
+      });
+      if (!rideRow) return jsonError("Active ride not found.", 404);
 
-      pickupEtaRide = ride;
+      pickupEtaRide = mapRideToDto(rideRow) as unknown as PickupEtaRide;
       subjectType = "ride";
-      subjectId = String(ride._id);
-      const trips = await Trip.find({
-        rideId: ride._id,
-        driverId: session.userId,
-        status: { $in: ["pickup_in_progress", "active"] },
-      })
-        .select("_id")
-        .lean();
-      tripIds = trips.map((trip) => String(trip._id));
+      subjectId = rideRow.id;
+      const trips = await prisma.trip.findMany({
+        where: {
+          rideId: rideRow.id,
+          driverId: session.userId,
+          status: { in: ["pickup_in_progress", "active"] },
+        },
+        select: { id: true },
+      });
+      tripIds = trips.map((trip) => trip.id);
     } else {
-      const trip = await Trip.findOne({
-        _id: resourceId,
-        driverId: session.userId,
-        status: { $in: ["pickup_in_progress", "active"] },
-      })
-        .select("_id rideId")
-        .lean<{ _id: unknown; rideId?: unknown | null }>();
+      const trip = await prisma.trip.findFirst({
+        where: {
+          id: resourceId,
+          driverId: session.userId,
+          status: { in: ["pickup_in_progress", "active"] },
+        },
+        select: { id: true, rideId: true },
+      });
       if (!trip) return jsonError("Active trip not found.", 404);
 
       if (trip.rideId) {
-        const ride = await Ride.findOne({
-          _id: trip.rideId,
-          driverId: session.userId,
-          status: "active",
-        })
-          .select("_id rideType route passengers")
-          .lean<PickupEtaRide | null>();
-        if (!ride) return jsonError("Active ride not found.", 409);
+        const rideRow = await prisma.ride.findFirst({
+          where: {
+            id: trip.rideId,
+            driverId: session.userId,
+            status: "active",
+          },
+          include: rideInclude,
+        });
+        if (!rideRow) return jsonError("Active ride not found.", 409);
 
-        pickupEtaRide = ride;
+        pickupEtaRide = mapRideToDto(rideRow) as unknown as PickupEtaRide;
         subjectType = "ride";
-        subjectId = String(ride._id);
-        const trips = await Trip.find({
-          rideId: ride._id,
-          driverId: session.userId,
-          status: { $in: ["pickup_in_progress", "active"] },
-        })
-          .select("_id")
-          .lean();
-        tripIds = trips.map((item) => String(item._id));
+        subjectId = rideRow.id;
+        const trips = await prisma.trip.findMany({
+          where: {
+            rideId: rideRow.id,
+            driverId: session.userId,
+            status: { in: ["pickup_in_progress", "active"] },
+          },
+          select: { id: true },
+        });
+        tripIds = trips.map((item) => item.id);
       } else {
         subjectType = "trip";
-        subjectId = String(trip._id);
+        subjectId = trip.id;
         tripIds = [subjectId];
       }
     }
@@ -268,11 +274,11 @@ export async function ingestDriverLocation(
       now,
     });
     if (subjectType === "ride") {
-      await RideLocationSample.create({
-        rideId: new Types.ObjectId(subjectId),
-        driverId: new Types.ObjectId(session.userId),
-        ...location,
-        expiresAt: new Date(now.getTime() + RIDE_LOCATION_HISTORY_RETENTION_MS),
+      await saveRideLocationSample({
+        rideId: subjectId,
+        driverId: session.userId,
+        location,
+        now,
       });
     }
     let realtimeAvailable = true;
@@ -328,66 +334,70 @@ export async function stopDriverLocation(
   const session = await getSession();
   if (!session) return jsonError("Unauthorized", 401);
   if (session.role !== "driver") return jsonError("Forbidden", 403);
-  if (!Types.ObjectId.isValid(resourceId)) {
+  if (!isValidEntityId(resourceId)) {
     return jsonError("Trip not found.", 404);
   }
 
   try {
-    await connectDB();
     let subjectType: DriverLocationSubject;
     let subjectId: string;
     let tripIds: string[];
 
     if (resourceType === "ride") {
-      const ride = await Ride.findOne({
-        _id: resourceId,
-        driverId: session.userId,
-        status: "active",
-      })
-        .select("_id")
-        .lean();
-      if (!ride) return jsonError("Active ride not found.", 404);
-      subjectType = "ride";
-      subjectId = String(ride._id);
-      const trips = await Trip.find({
-        rideId: ride._id,
-        driverId: session.userId,
-        status: { $in: ["pickup_in_progress", "active"] },
-      })
-        .select("_id")
-        .lean();
-      tripIds = trips.map((trip) => String(trip._id));
-    } else {
-      const trip = await Trip.findOne({
-        _id: resourceId,
-        driverId: session.userId,
-        status: { $in: ["pickup_in_progress", "active"] },
-      })
-        .select("_id rideId")
-        .lean<{ _id: unknown; rideId?: unknown | null }>();
-      if (!trip) return jsonError("Active trip not found.", 404);
-      if (trip.rideId) {
-        const ride = await Ride.findOne({
-          _id: trip.rideId,
+      const ride = await prisma.ride.findFirst({
+        where: {
+          id: resourceId,
           driverId: session.userId,
           status: "active",
-        })
-          .select("_id")
-          .lean();
+        },
+        select: { id: true },
+      });
+      if (!ride) return jsonError("Active ride not found.", 404);
+      subjectType = "ride";
+      subjectId = ride.id;
+      const trips = await prisma.trip.findMany({
+        where: {
+          rideId: ride.id,
+          driverId: session.userId,
+          status: { in: ["pickup_in_progress", "active"] },
+        },
+        select: { id: true },
+      });
+      tripIds = trips.map((trip) => trip.id);
+    } else {
+      const trip = await prisma.trip.findFirst({
+        where: {
+          id: resourceId,
+          driverId: session.userId,
+          status: { in: ["pickup_in_progress", "active"] },
+        },
+        select: { id: true, rideId: true },
+      });
+      if (!trip) return jsonError("Active trip not found.", 404);
+      if (trip.rideId) {
+        const ride = await prisma.ride.findFirst({
+          where: {
+            id: trip.rideId,
+            driverId: session.userId,
+            status: "active",
+          },
+          select: { id: true },
+        });
         if (!ride) return jsonError("Active ride not found.", 409);
         subjectType = "ride";
-        subjectId = String(ride._id);
-        const trips = await Trip.find({
-          rideId: ride._id,
-          driverId: session.userId,
-          status: { $in: ["pickup_in_progress", "active"] },
-        })
-          .select("_id")
-          .lean();
-        tripIds = trips.map((item) => String(item._id));
+        subjectId = ride.id;
+        const trips = await prisma.trip.findMany({
+          where: {
+            rideId: ride.id,
+            driverId: session.userId,
+            status: { in: ["pickup_in_progress", "active"] },
+          },
+          select: { id: true },
+        });
+        tripIds = trips.map((item) => item.id);
       } else {
         subjectType = "trip";
-        subjectId = String(trip._id);
+        subjectId = trip.id;
         tripIds = [subjectId];
       }
     }
@@ -400,10 +410,11 @@ export async function stopDriverLocation(
     );
     if (limited) return limited;
 
-    await DriverLocation.deleteOne({ subjectType, subjectId });
+    const now = new Date();
+    await deleteDriverLocation(subjectType, subjectId, now);
     let realtimeAvailable = true;
     try {
-      await publishTripDriverLocationStopped(tripIds, new Date().toISOString());
+      await publishTripDriverLocationStopped(tripIds, now.toISOString());
     } catch (error) {
       realtimeAvailable = false;
       logLiveShareFailure("[driver location stop realtime publish]", error);

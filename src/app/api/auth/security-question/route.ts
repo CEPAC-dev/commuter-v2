@@ -1,15 +1,11 @@
 import { NextRequest, NextResponse } from "next/server";
-import { connectDB } from "@/lib/db/mongoose";
-import { User } from "@/models/User";
+import { findUserByPhoneAndRole } from "@/lib/repositories/user.repo";
 import { normalizeEgyptPhone } from "@/lib/auth/validation";
 import { validateMutationRequest } from "@/lib/security/request";
 import { enforceRateLimit } from "@/lib/security/rateLimit";
 import { getActiveVerificationMethod } from "@/lib/auth/securityQuestion";
 import { getSecurityQuestion } from "@/lib/config/verification";
 
-// Look up the security question for the account matching (phone, role). Used
-// by the forgot-password page so the user is prompted with THEIR question.
-// Kept minimal to avoid user enumeration side channels; rate-limited hard.
 export async function POST(req: NextRequest) {
   const invalidRequest = validateMutationRequest(req);
   if (invalidRequest) return invalidRequest;
@@ -41,10 +37,7 @@ export async function POST(req: NextRequest) {
         { status: 400 },
       );
     }
-    await connectDB();
-    const user = await User.findOne({ phone: normalizedPhone, role })
-      .select("securityQuestionId")
-      .lean<{ securityQuestionId?: string | null }>();
+    const user = await findUserByPhoneAndRole(normalizedPhone, role);
     if (!user) {
       return NextResponse.json(
         { error: "No account found with this phone number." },
@@ -62,7 +55,11 @@ export async function POST(req: NextRequest) {
         { status: 409 },
       );
     }
-    return NextResponse.json({ questionId: q.id, question: q.question, questionAr: q.questionAr });
+    return NextResponse.json({
+      questionId: q.id,
+      question: q.question,
+      questionAr: q.questionAr,
+    });
   } catch {
     return NextResponse.json(
       { error: "Could not look up the security question." },

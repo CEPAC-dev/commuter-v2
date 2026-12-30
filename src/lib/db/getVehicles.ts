@@ -1,12 +1,9 @@
 import "server-only";
-import { Vehicle } from "@/models/Vehicle";
 import { ensureVehicleSeed } from "@/lib/db/seedVehicles";
+import { listVehiclesWithConfigs } from "@/lib/repositories/catalog.repo";
 import { vehicleForRegion } from "@/lib/vehicles/regionConfig";
 import type { RegionCode } from "@/lib/config/regions";
-import {
-  VEHICLES,
-  type VehicleConfig,
-} from "@/lib/config/vehicles";
+import { VEHICLES, type VehicleConfig } from "@/lib/config/vehicles";
 
 const TTL_MS = 60_000;
 let cache: {
@@ -23,11 +20,14 @@ export async function getVehicles(
   region?: RegionCode,
   cityCode?: string,
 ): Promise<Record<string, VehicleConfig>> {
-  if (!region && !cityCode && cache && cache.expiresAt > Date.now()) return cache.map;
+  if (!region && !cityCode && cache && cache.expiresAt > Date.now())
+    return cache.map;
 
   try {
     await ensureVehicleSeed();
-    const docs = await Vehicle.find({}).lean<(VehicleConfig & { key: string })[]>();
+    const docs = (await listVehiclesWithConfigs()) as unknown as Array<
+      VehicleConfig & { key: string }
+    >;
 
     const map: Record<string, VehicleConfig> = {};
     for (const d of docs) {
@@ -38,7 +38,8 @@ export async function getVehicles(
         key: scoped.key,
         label: scoped.label,
         rate: scoped.rate,
-        additional_rate: scoped.additional_rate ?? fallback?.additional_rate ?? 0,
+        additional_rate:
+          scoped.additional_rate ?? fallback?.additional_rate ?? 0,
         ride: scoped.ride,
         vehicle_type: scoped.vehicle_type ?? fallback?.vehicle_type ?? 0,
         trip_type: scoped.trip_type ?? fallback?.trip_type ?? 0,

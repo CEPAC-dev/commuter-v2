@@ -1,10 +1,8 @@
 import { NextRequest, NextResponse } from "next/server";
-import mongoose, { Types } from "mongoose";
+import type { Prisma } from "@prisma/client";
 import { adminAuth } from "@/lib/middleware/adminAuth";
-import { connectDB } from "@/lib/db/mongoose";
-import { Request } from "@/models/Request";
-import { Trip } from "@/models/Trip";
-import { Vehicle } from "@/models/Vehicle";
+import { prisma, withTx } from "@/lib/db/prisma";
+import { isValidEntityId } from "@/lib/db/ids";
 import { getCairoNowParts } from "@/lib/cancellationPolicy";
 import { createNotification } from "@/lib/notifications/createNotification";
 import {
@@ -19,12 +17,7 @@ import {
 import { isRegionKey, normalizeRegion } from "@/lib/config/regions";
 import {
   buildWaitingListApprovedNotification,
-  buildWaitingListApprovedTripsUpdate,
   buildWaitingListRejectedNotification,
-  buildWaitingListReviewUpdate,
-  buildWaitingListTripTransitionFilter,
-  buildWaitingListTransitionFilter,
-  buildWaitingListTripCancellationUpdate,
   hasPastWaitingListTrip,
   validateWaitingListAction,
 } from "@/lib/admin/waitingList";
@@ -39,39 +32,46 @@ async function createPrivateRideOffer(
   tripId: string,
   adminId: string,
 ) {
-  if (!Types.ObjectId.isValid(tripId)) {
+  if (!isValidEntityId(tripId)) {
     return NextResponse.json({ error: "Invalid trip id." }, { status: 400 });
   }
 
-  const tripObjectId = new Types.ObjectId(tripId);
-  const trip = await Trip.findById(tripObjectId)
-    .select("_id userId requestId status date pickupTime vehicleType distanceKm regionCode")
-    .lean<{
-      _id: Types.ObjectId;
-      userId: Types.ObjectId;
-      requestId?: Types.ObjectId | null;
-      status: string;
-      date: string;
-      pickupTime: string;
-      vehicleType: string;
-      distanceKm: number;
-      regionCode?: string | null;
-    } | null>();
+  const trip = await prisma.trip.findUnique({
+    where: { id: tripId },
+    select: {
+      id: true,
+      userId: true,
+      requestId: true,
+      status: true,
+      date: true,
+      pickupTime: true,
+      vehicleType: true,
+      distanceKm: true,
+      regionCode: true,
+    },
+  });
 
   if (!trip) {
-    return NextResponse.json({ error: "Waiting-list trip not found." }, { status: 404 });
+    return NextResponse.json(
+      { error: "Waiting-list trip not found." },
+      { status: 404 },
+    );
   }
-  if (String(trip.requestId ?? trip._id) !== requestId) {
-    return NextResponse.json({ error: "Trip does not belong to this request." }, { status: 404 });
+  if (String(trip.requestId ?? trip.id) !== requestId) {
+    return NextResponse.json(
+      { error: "Trip does not belong to this request." },
+      { status: 404 },
+    );
   }
 
   let regionCode = isRegionKey(trip.regionCode)
     ? normalizeRegion(trip.regionCode)
     : null;
   if (!regionCode && trip.requestId) {
-    const parentRequest = await Request.findById(trip.requestId)
-      .select("regionCode")
-      .lean<{ regionCode?: string | null } | null>();
+    const parentRequest = await prisma.request.findUnique({
+      where: { id: trip.requestId },
+      select: { regionCode: true },
+    });
     if (isRegionKey(parentRequest?.regionCode)) {
       regionCode = normalizeRegion(parentRequest.regionCode);
     }
@@ -103,20 +103,26 @@ async function createPrivateRideOffer(
     );
   }
 
-  const vehicle = await Vehicle.findOne({ key: privateVehicleType })
-    .select("active regionConfigs")
-    .lean<{
-      active?: boolean;
-      regionConfigs?: {
-        regionCode: string;
-        rate: number;
-        active: boolean;
-        pricingConfigured: boolean;
-      }[];
-    } | null>();
-  const regionPricing = vehicle?.regionConfigs?.find(
-    (config) => config.regionCode === regionCode,
-  );
+  const vehicle = await prisma.vehicle.findUnique({
+    where: { key: privateVehicleType },
+    select: {
+      active: true,
+      regionConfigs: {
+        select: {
+          regionCode: true,
+          cityCode: true,
+          rate: true,
+          active: true,
+          pricingConfigured: true,
+        },
+      },
+    },
+  });
+  const regionPricing =
+    vehicle?.regionConfigs.find(
+      (config) => config.regionCode === regionCode && config.cityCode === "",
+    ) ??
+    vehicle?.regionConfigs.find((config) => config.regionCode === regionCode);
   if (
     !vehicle ||
     vehicle.active === false ||
@@ -148,47 +154,46 @@ async function createPrivateRideOffer(
     dateStyle: "medium",
     timeStyle: "short",
   }).format(expiresAt);
-  const dbSession = await mongoose.startSession();
 
   try {
-    await dbSession.withTransaction(async () => {
+    await withTx(async (tx) => {
       const expectedStatus = trip.requestId ? "pending_payment" : "waiting_list";
       if (trip.requestId) {
-        const parentLock = await Request.updateOne(
-          { _id: trip.requestId, status: "waiting_list" },
-          { $inc: { __v: 1 } },
-          { session: dbSession },
-        );
-        if (parentLock.matchedCount !== 1) {
+        const lockedParents = await tx.$queryRaw<
+          Array<{ id: string; status: string }>
+        >`
+          SELECT id, status
+            FROM public.requests
+           WHERE id = ${trip.requestId}
+             FOR UPDATE
+        `;
+        if (lockedParents[0]?.status !== "waiting_list") {
           throw new Error(PRIVATE_RIDE_OFFER_CONFLICT);
         }
       }
 
-      const offeredTrip = await Trip.findOneAndUpdate(
-        {
-          _id: tripObjectId,
+      const updated = await tx.trip.updateMany({
+        where: {
+          id: tripId,
           userId: trip.userId,
           requestId: trip.requestId ?? null,
           status: expectedStatus,
         },
-        {
-          $set: {
-            status: "private_ride_offered",
-            privateRideOffer: {
-              vehicleType: privateVehicleType,
-              priceEgp,
-              offeredBy: new Types.ObjectId(adminId),
-              offeredAt,
-              expiresAt,
-              respondedAt: null,
-              decision: null,
-            },
-          },
+        data: {
+          status: "private_ride_offered",
+          privateRideOffer: {
+            vehicleType: privateVehicleType,
+            priceEgp,
+            offeredBy: adminId,
+            offeredAt: offeredAt.toISOString(),
+            expiresAt: expiresAt.toISOString(),
+            respondedAt: null,
+            decision: null,
+          } satisfies Prisma.InputJsonValue,
         },
-        { returnDocument: "after", session: dbSession },
-      ).lean();
+      });
 
-      if (!offeredTrip) throw new Error(PRIVATE_RIDE_OFFER_CONFLICT);
+      if (updated.count !== 1) throw new Error(PRIVATE_RIDE_OFFER_CONFLICT);
     });
   } catch (error) {
     if (error instanceof Error && error.message === PRIVATE_RIDE_OFFER_CONFLICT) {
@@ -208,8 +213,6 @@ async function createPrivateRideOffer(
       { error: "Could not create the private-ride offer." },
       { status: 500 },
     );
-  } finally {
-    await dbSession.endSession();
   }
 
   try {
@@ -221,7 +224,7 @@ async function createPrivateRideOffer(
       titleAr: "يتوفر خيار رحلة خاصة",
       bodyAr: `لم نتمكن من العثور على ركاب متاحين في منطقتك لهذه الرحلة المشتركة. يمكنك تحويلها إلى رحلة خاصة مقابل ${priceEgp} جنيه أو إلغاء الرحلة. يرجى الرد قبل ${deadlineTextAr} بتوقيت القاهرة لتجنب الإلغاء التلقائي.`,
       data: {
-        bookingId: String(trip.requestId ?? trip._id),
+        bookingId: String(trip.requestId ?? trip.id),
         tripId,
         priceEgp,
         vehicleType: privateVehicleType,
@@ -247,22 +250,22 @@ async function createPrivateRideOffer(
 }
 
 type ReviewedTrip = {
-  _id: Types.ObjectId;
-  userId: Types.ObjectId;
+  id: string;
+  userId: string;
   status: string;
-  reviewedBy: Types.ObjectId;
-  reviewedAt: Date;
-  rejectionReason?: string | null;
+  reviewedById: string | null;
+  reviewedAt: Date | null;
+  rejectionReason: string | null;
 };
 
 type ReviewedRequest = {
-  _id: Types.ObjectId;
-  userId: Types.ObjectId;
-  tripIds?: Types.ObjectId[];
+  id: string;
+  userId: string;
+  trips: Array<{ id: string }>;
   status: string;
-  reviewedBy: Types.ObjectId;
-  reviewedAt: Date;
-  rejectionReason?: string | null;
+  reviewedById: string | null;
+  reviewedAt: Date | null;
+  rejectionReason: string | null;
 };
 
 export async function PATCH(
@@ -273,7 +276,7 @@ export async function PATCH(
   if (!auth.authorized) return auth.response;
 
   const { id } = await params;
-  if (!Types.ObjectId.isValid(id)) {
+  if (!isValidEntityId(id)) {
     return NextResponse.json({ error: "Invalid request id." }, { status: 400 });
   }
 
@@ -283,7 +286,6 @@ export async function PATCH(
     return NextResponse.json({ error: parsed.error }, { status: 400 });
   }
 
-  await connectDB();
   if (parsed.value.action === "offer_private") {
     const tripId = parsed.value.tripId;
     if (!tripId) {
@@ -295,16 +297,16 @@ export async function PATCH(
     return createPrivateRideOffer(id, tripId, auth.userId);
   }
 
-  const tripId = new Types.ObjectId(id);
-  const standaloneTrip = await Trip.findOne({ _id: tripId, requestId: null })
-    .select("_id userId status date pickupTime")
-    .lean<{
-      _id: Types.ObjectId;
-      userId: Types.ObjectId;
-      status: string;
-      date: string;
-      pickupTime: string;
-    } | null>();
+  const standaloneTrip = await prisma.trip.findFirst({
+    where: { id, requestId: null },
+    select: {
+      id: true,
+      userId: true,
+      status: true,
+      date: true,
+      pickupTime: true,
+    },
+  });
 
   if (standaloneTrip) {
     if (standaloneTrip.status !== "waiting_list") {
@@ -336,34 +338,51 @@ export async function PATCH(
     }
 
     const reviewedAt = new Date();
-    const adminId = new Types.ObjectId(auth.userId);
-    const dbSession = await mongoose.startSession();
-    const reviewResult: { trip: ReviewedTrip | null } = { trip: null };
+    const action = parsed.value.action;
+    let reviewedTrip: ReviewedTrip | null = null;
 
     try {
-      await dbSession.withTransaction(async () => {
-        const reviewUpdate = buildWaitingListReviewUpdate(
-          parsed.value.action,
-          adminId,
-          reviewedAt,
-          "trip",
-          parsed.value.reason,
-        );
-        reviewResult.trip = await Trip.findOneAndUpdate(
-          buildWaitingListTripTransitionFilter(tripId),
-          reviewUpdate,
-          { returnDocument: "after", session: dbSession },
-        ).lean<ReviewedTrip | null>();
-        if (!reviewResult.trip) throw new Error(WAITING_LIST_TRIP_CONFLICT);
-        if (parsed.value.action === "reject") {
-          await releasePromoCodeUsageForTrip(tripId, dbSession);
+      reviewedTrip = await withTx(async (tx) => {
+        const claim = await tx.trip.updateMany({
+          where: { id, requestId: null, status: "waiting_list" },
+          data: {
+            status: action === "approve" ? "submitted" : "rejected",
+            reviewedById: auth.userId,
+            reviewedAt,
+            ...(action === "approve"
+              ? {
+                  paymentStatus: "paid",
+                  paidAt: reviewedAt,
+                  priceMinor: BigInt(0),
+                  basePriceMinor: BigInt(0),
+                }
+              : {
+                  rejectionReason: parsed.value.reason ?? null,
+                }),
+          },
+        });
+        if (claim.count !== 1) throw new Error(WAITING_LIST_TRIP_CONFLICT);
+        if (action === "reject") {
+          await releasePromoCodeUsageForTrip(id, tx);
         }
+        return tx.trip.findUnique({
+          where: { id },
+          select: {
+            id: true,
+            userId: true,
+            status: true,
+            reviewedById: true,
+            reviewedAt: true,
+            rejectionReason: true,
+          },
+        });
       });
     } catch (error) {
       if (error instanceof Error && error.message === WAITING_LIST_TRIP_CONFLICT) {
-        const currentTrip = await Trip.findOne({ _id: tripId, requestId: null })
-          .select("_id")
-          .lean();
+        const currentTrip = await prisma.trip.findFirst({
+          where: { id, requestId: null },
+          select: { id: true },
+        });
         return NextResponse.json(
           {
             ...(currentTrip ? { errorCode: "WAITING_LIST_CONFLICT" } : {}),
@@ -376,15 +395,13 @@ export async function PATCH(
         );
       }
       throw error;
-    } finally {
-      await dbSession.endSession();
     }
 
-    const reviewedTrip = reviewResult.trip;
     if (!reviewedTrip) {
-      const currentTrip = await Trip.findOne({ _id: tripId, requestId: null })
-        .select("_id")
-        .lean();
+      const currentTrip = await prisma.trip.findFirst({
+        where: { id, requestId: null },
+        select: { id: true },
+      });
       return NextResponse.json(
         {
           ...(currentTrip ? { errorCode: "WAITING_LIST_CONFLICT" } : {}),
@@ -399,14 +416,15 @@ export async function PATCH(
 
     try {
       const passengerId = String(reviewedTrip.userId);
-      const notification = parsed.value.action === "approve"
-        ? buildWaitingListApprovedNotification(passengerId, id, id)
-        : buildWaitingListRejectedNotification(
-            passengerId,
-            id,
-            id,
-            parsed.value.reason,
-          );
+      const notification =
+        action === "approve"
+          ? buildWaitingListApprovedNotification(passengerId, id, id)
+          : buildWaitingListRejectedNotification(
+              passengerId,
+              id,
+              id,
+              parsed.value.reason,
+            );
       await createNotification(notification);
     } catch (error) {
       console.error(`[Admin waiting list] Notification failed for trip ${id}:`, error);
@@ -414,18 +432,24 @@ export async function PATCH(
 
     return NextResponse.json({
       data: {
-        id: String(reviewedTrip._id),
+        id: reviewedTrip.id,
         status: reviewedTrip.status,
-        reviewedBy: String(reviewedTrip.reviewedBy),
+        reviewedBy: String(reviewedTrip.reviewedById ?? auth.userId),
         reviewedAt: reviewedTrip.reviewedAt,
         rejectionReason: reviewedTrip.rejectionReason ?? null,
       },
     });
   }
 
-  const existing = await Request.findById(id).select("status").lean<{ status?: string }>();
+  const existing = await prisma.request.findUnique({
+    where: { id },
+    select: { status: true },
+  });
   if (!existing) {
-    return NextResponse.json({ error: "Waiting-list request not found." }, { status: 404 });
+    return NextResponse.json(
+      { error: "Waiting-list request not found." },
+      { status: 404 },
+    );
   }
   if (existing.status !== "waiting_list") {
     return NextResponse.json(
@@ -434,9 +458,9 @@ export async function PATCH(
     );
   }
   if (
-    await Trip.exists({
-      requestId: new Types.ObjectId(id),
-      status: "private_ride_offered",
+    await prisma.trip.findFirst({
+      where: { requestId: id, status: "private_ride_offered" },
+      select: { id: true },
     })
   ) {
     return NextResponse.json(
@@ -450,9 +474,10 @@ export async function PATCH(
   }
 
   if (parsed.value.action === "approve") {
-    const trips = await Trip.find({ requestId: new Types.ObjectId(id) })
-      .select("date pickupTime arrivalTime")
-      .lean<{ date: string; pickupTime: string; arrivalTime: string }[]>();
+    const trips = await prisma.trip.findMany({
+      where: { requestId: id },
+      select: { date: true, pickupTime: true, arrivalTime: true },
+    });
     if (hasPastWaitingListTrip(trips, getCairoNowParts())) {
       return NextResponse.json(
         {
@@ -465,54 +490,97 @@ export async function PATCH(
   }
 
   const reviewedAt = new Date();
-  const adminId = new Types.ObjectId(auth.userId);
-  const dbSession = await mongoose.startSession();
-  const reviewResult: { request: ReviewedRequest | null } = {
-    request: null,
-  };
+  const action = parsed.value.action;
+  let reviewedRequest: ReviewedRequest | null = null;
 
   try {
-    await dbSession.withTransaction(async () => {
-      if (
-        await Trip.exists({
-          requestId: new Types.ObjectId(id),
-          status: "private_ride_offered",
-        }).session(dbSession)
-      ) {
+    reviewedRequest = await withTx(async (tx) => {
+      await tx.$queryRaw<Array<{ id: string }>>`
+        SELECT id
+          FROM public.requests
+         WHERE id = ${id}
+           FOR UPDATE
+      `;
+
+      const pendingOfferTrip = await tx.trip.findFirst({
+        where: { requestId: id, status: "private_ride_offered" },
+        select: { id: true },
+      });
+      if (pendingOfferTrip) {
         throw new Error(PRIVATE_RIDE_RESPONSE_PENDING);
       }
 
-      reviewResult.request = await Request.findOneAndUpdate(
-        buildWaitingListTransitionFilter(new Types.ObjectId(id)),
-        buildWaitingListReviewUpdate(
-          parsed.value.action,
-          adminId,
+      const claim = await tx.request.updateMany({
+        where: { id, status: "waiting_list" },
+        data: {
+          status: action === "approve" ? "submitted" : "rejected",
+          reviewedById: auth.userId,
           reviewedAt,
-          "request",
-          parsed.value.reason,
-        ),
-        { returnDocument: "after", session: dbSession },
-      ).lean<ReviewedRequest | null>();
+          ...(action === "approve"
+            ? {
+                paymentStatus: "paid",
+                paidAt: reviewedAt,
+                amountMinor: BigInt(0),
+              }
+            : {
+                rejectionReason: parsed.value.reason ?? null,
+              }),
+        },
+      });
 
-      if (!reviewResult.request) throw new Error(WAITING_LIST_CONFLICT);
+      if (claim.count !== 1) throw new Error(WAITING_LIST_CONFLICT);
 
-      if (parsed.value.action === "approve") {
-        await Trip.updateMany(
-          { requestId: new Types.ObjectId(id), status: "pending_payment" },
-          buildWaitingListApprovedTripsUpdate(reviewedAt),
-          { session: dbSession },
-        );
-        return;
+      if (action === "approve") {
+        await tx.trip.updateMany({
+          where: { requestId: id, status: "pending_payment" },
+          data: {
+            status: "submitted",
+            paymentStatus: "paid",
+            paidAt: reviewedAt,
+            priceMinor: BigInt(0),
+            basePriceMinor: BigInt(0),
+          },
+        });
+      } else {
+        const cancellationReason = parsed.value.reason || "Rejected by admin";
+        await tx.trip.updateMany({
+          where: { requestId: id, status: "pending_payment" },
+          data: {
+            status: "cancelled",
+            cancelledBy: "admin_rejected",
+            cancelReason: cancellationReason,
+            cancellation: {
+              cancelledAt: reviewedAt.toISOString(),
+              tierLabel: "admin_rejected",
+              refundPercent: 0,
+              penaltyPercent: 0,
+              refundAmount: 0,
+              retainedAmount: 0,
+              refundStatus: "none",
+              reason: cancellationReason,
+            } satisfies Prisma.InputJsonValue,
+          },
+        });
+
+        await releasePromoForRequest(id, { tx });
       }
 
-      const cancellationReason = parsed.value.reason || "Rejected by admin";
-      await Trip.updateMany(
-        { requestId: new Types.ObjectId(id), status: "pending_payment" },
-        buildWaitingListTripCancellationUpdate(reviewedAt, cancellationReason),
-        { session: dbSession },
-      );
-
-      await releasePromoForRequest(id, { session: dbSession });
+      return tx.request.findUnique({
+        where: { id },
+        select: {
+          id: true,
+          userId: true,
+          status: true,
+          reviewedById: true,
+          reviewedAt: true,
+          rejectionReason: true,
+          trips: {
+            select: { id: true },
+            orderBy: [{ date: "asc" }, { cycleIndex: "asc" }],
+            take: 1,
+          },
+        },
+      });
     });
   } catch (error) {
     if (
@@ -529,24 +597,26 @@ export async function PATCH(
       );
     }
     if (error instanceof Error && error.message === WAITING_LIST_CONFLICT) {
-      const current = await Request.findById(id).select("status").lean<{ status?: string }>();
+      const current = await prisma.request.findUnique({
+        where: { id },
+        select: { status: true },
+      });
       return NextResponse.json(
         {
-          error: current ? "This request has already been decided." : "Waiting-list request not found.",
+          error: current
+            ? "This request has already been decided."
+            : "Waiting-list request not found.",
         },
         { status: current ? 409 : 404 },
       );
     }
-    console.error(`[Admin waiting list] Failed to ${parsed.value.action} request ${id}:`, error);
+    console.error(`[Admin waiting list] Failed to ${action} request ${id}:`, error);
     return NextResponse.json(
       { error: "Could not update the waiting-list request." },
       { status: 500 },
     );
-  } finally {
-    await dbSession.endSession();
   }
 
-  const reviewedRequest = reviewResult.request;
   if (!reviewedRequest) {
     return NextResponse.json(
       { error: "Waiting-list request was not updated." },
@@ -556,22 +626,23 @@ export async function PATCH(
 
   try {
     const passengerId = String(reviewedRequest.userId);
-    const representativeTripId = reviewedRequest.tripIds?.[0]
-      ? String(reviewedRequest.tripIds[0])
-      : String(
-          (
-            await Trip.findOne({ requestId: new Types.ObjectId(id) })
-              .sort({ date: 1, cycleIndex: 1 })
-              .select("_id")
-              .lean<{ _id: Types.ObjectId } | null>()
-          )?._id ?? "",
-        );
+    const representativeTripId = reviewedRequest.trips[0]?.id ?? "";
     if (!representativeTripId) {
       throw new Error("Request has no Trip to use for its notification link.");
     }
-    const notification = parsed.value.action === "approve"
-      ? buildWaitingListApprovedNotification(passengerId, id, representativeTripId)
-      : buildWaitingListRejectedNotification(passengerId, id, representativeTripId, parsed.value.reason);
+    const notification =
+      action === "approve"
+        ? buildWaitingListApprovedNotification(
+            passengerId,
+            id,
+            representativeTripId,
+          )
+        : buildWaitingListRejectedNotification(
+            passengerId,
+            id,
+            representativeTripId,
+            parsed.value.reason,
+          );
     await createNotification(notification);
   } catch (error) {
     console.error(`[Admin waiting list] Notification failed for request ${id}:`, error);
@@ -579,9 +650,9 @@ export async function PATCH(
 
   return NextResponse.json({
     data: {
-      id: String(reviewedRequest._id),
+      id: reviewedRequest.id,
       status: reviewedRequest.status,
-      reviewedBy: String(reviewedRequest.reviewedBy),
+      reviewedBy: String(reviewedRequest.reviewedById ?? auth.userId),
       reviewedAt: reviewedRequest.reviewedAt,
       rejectionReason: reviewedRequest.rejectionReason ?? null,
     },

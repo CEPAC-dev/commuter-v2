@@ -1,7 +1,7 @@
 import "server-only";
 import { createHmac, randomInt, timingSafeEqual } from "crypto";
-import { Types } from "mongoose";
-import { SmsOtp } from "@/models/SmsOtp";
+import { prisma } from "@/lib/db/prisma";
+import { newEntityId } from "@/lib/db/ids";
 
 export type SmsOtpPurpose =
   | "phone_verification"
@@ -28,49 +28,55 @@ function hashOtp(code: string) {
   return createHmac("sha256", otpSecret()).update(code).digest("hex");
 }
 
-function targetFilter(target: OtpTarget) {
+function targetWhere(target: OtpTarget) {
   return {
     purpose: target.purpose,
     phone: target.phone,
-    ...(target.userId ? { userId: new Types.ObjectId(target.userId) } : {}),
+    ...(target.userId ? { userId: target.userId } : {}),
     ...(target.role ? { role: target.role } : {}),
   };
 }
 
 export async function createSmsOtp(target: OtpTarget) {
   const code = String(randomInt(0, 1_000_000)).padStart(6, "0");
-  const filter = targetFilter(target);
-  await SmsOtp.findOneAndUpdate(
-    filter,
-    {
-      $set: {
-        ...filter,
+  const where = targetWhere(target);
+  const expiresAt = new Date(Date.now() + OTP_TTL_MS);
+
+  await prisma.$transaction([
+    prisma.smsOtp.deleteMany({ where }),
+    prisma.smsOtp.create({
+      data: {
+        id: newEntityId(),
+        purpose: target.purpose,
+        phone: target.phone,
+        userId: target.userId ?? null,
+        role: target.role ?? null,
         codeHash: hashOtp(code),
         attempts: 0,
-        expiresAt: new Date(Date.now() + OTP_TTL_MS),
+        expiresAt,
       },
-    },
-    { upsert: true, setDefaultsOnInsert: true },
-  );
+    }),
+  ]);
   return code;
 }
 
 export async function deleteSmsOtp(target: OtpTarget) {
-  await SmsOtp.deleteMany(targetFilter(target));
+  await prisma.smsOtp.deleteMany({ where: targetWhere(target) });
 }
 
 export async function consumeSmsOtp(target: OtpTarget, code: unknown) {
   if (typeof code !== "string" || !/^\d{6}$/.test(code)) return false;
 
-  const record = await SmsOtp.findOne({
-    ...targetFilter(target),
-    expiresAt: { $gt: new Date() },
-  })
-    .sort({ createdAt: -1 })
-    .select("+codeHash attempts expiresAt");
+  const record = await prisma.smsOtp.findFirst({
+    where: {
+      ...targetWhere(target),
+      expiresAt: { gt: new Date() },
+    },
+    orderBy: { createdAt: "desc" },
+  });
   if (!record) return false;
   if (record.attempts >= MAX_ATTEMPTS) {
-    await record.deleteOne();
+    await prisma.smsOtp.deleteMany({ where: { id: record.id } });
     return false;
   }
 
@@ -79,14 +85,19 @@ export async function consumeSmsOtp(target: OtpTarget, code: unknown) {
   const matches =
     expected.length === actual.length && timingSafeEqual(expected, actual);
   if (!matches) {
-    await SmsOtp.updateOne({ _id: record._id }, { $inc: { attempts: 1 } });
+    await prisma.smsOtp.updateMany({
+      where: { id: record.id },
+      data: { attempts: { increment: 1 } },
+    });
     return false;
   }
 
-  const consumed = await SmsOtp.deleteOne({
-    _id: record._id,
-    codeHash: record.codeHash,
-    expiresAt: { $gt: new Date() },
+  const consumed = await prisma.smsOtp.deleteMany({
+    where: {
+      id: record.id,
+      codeHash: record.codeHash,
+      expiresAt: { gt: new Date() },
+    },
   });
-  return consumed.deletedCount === 1;
+  return consumed.count === 1;
 }

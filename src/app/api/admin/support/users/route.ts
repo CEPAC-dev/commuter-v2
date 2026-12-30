@@ -1,8 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { adminAuth } from "@/lib/middleware/adminAuth";
-import { connectDB } from "@/lib/db/mongoose";
+import { prisma } from "@/lib/db/prisma";
 import { enforceRateLimit } from "@/lib/security/rateLimit";
-import { User } from "@/models/User";
 
 export async function GET(request: NextRequest) {
   const auth = await adminAuth();
@@ -18,31 +17,36 @@ export async function GET(request: NextRequest) {
   if (query.length < 2 || query.length > 100)
     return NextResponse.json({ data: [] });
 
-  await connectDB();
+  const isNumberSearch =
+    query.startsWith("#") && /^\d+$/.test(query.slice(1).trim());
 
-  const users = query.startsWith("#") && /^\d+$/.test(query.slice(1).trim())
-    ? await User.find({
-        userNumber: Number(query.slice(1).trim()),
-        role: { $in: ["passenger", "driver"] },
-      })
-        .select("_id userNumber name email phone role")
-        .limit(10)
-        .lean()
-    : await User.find({
-        role: { $in: ["passenger", "driver"] },
-        $or: [
-          { name: { $regex: escapeRegex(query), $options: "i" } },
-          { email: { $regex: escapeRegex(query), $options: "i" } },
-          { phone: { $regex: escapeRegex(query), $options: "i" } },
-        ],
-      })
-        .select("_id userNumber name email phone role")
-        .limit(10)
-        .lean();
+  const users = await prisma.user.findMany({
+    where: {
+      role: { in: ["passenger", "driver"] },
+      ...(isNumberSearch
+        ? { userNumber: Number(query.slice(1).trim()) }
+        : {
+            OR: [
+              { name: { contains: query, mode: "insensitive" } },
+              { email: { contains: query, mode: "insensitive" } },
+              { phone: { contains: query, mode: "insensitive" } },
+            ],
+          }),
+    },
+    select: {
+      id: true,
+      userNumber: true,
+      name: true,
+      email: true,
+      phone: true,
+      role: true,
+    },
+    take: 10,
+  });
 
   return NextResponse.json({
     data: users.map((user) => ({
-      id: String(user._id),
+      id: user.id,
       userNumber: user.userNumber ?? null,
       name: user.name,
       email: user.email ?? "",
@@ -50,8 +54,4 @@ export async function GET(request: NextRequest) {
       role: user.role,
     })),
   });
-}
-
-function escapeRegex(value: string) {
-  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }

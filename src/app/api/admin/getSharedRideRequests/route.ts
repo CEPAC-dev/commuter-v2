@@ -1,9 +1,7 @@
 import ExcelJS from "exceljs";
 import JSZip from "jszip";
 import { NextRequest, NextResponse } from "next/server";
-import { connectDB } from "@/lib/db/mongoose";
-import { Trip } from "@/models/Trip";
-import { User } from "@/models/User";
+import { prisma } from "@/lib/db/prisma";
 import { adminAuth } from "@/lib/middleware/adminAuth";
 
 export const dynamic = "force-dynamic";
@@ -51,45 +49,52 @@ function getTomorrowDate() {
   return `${year}-${month}-${day}`;
 }
 
-export async function GET(req: NextRequest) {
+function extractStationId(station: unknown): number | null {
+  if (!station || typeof station !== "object") return null;
+  const raw = (station as { id?: unknown }).id;
+  return typeof raw === "number" && Number.isFinite(raw) ? raw : null;
+}
+
+export async function GET(_req: NextRequest) {
   const auth = await adminAuth();
   if (!auth.authorized) return auth.response;
 
-  await connectDB();
-
   const tomorrow = getTomorrowDate();
 
-  const trips = await Trip.find({
-    date: tomorrow,
-    status: "submitted",
-    paymentStatus: "paid",
-    vehicleType: { $in: ["taxi_shared", "van_shared", "microbus_shared"] },
-  }).lean<
-    {
-      tripNumber: number;
-      userId: unknown;
-      pickupStation?: { id: number };
-      dropoffStation?: { id: number };
-      pickupTime: string;
-      arrivalTime: string;
-      vehicleType: string;
-      extraPassengers: number;
-    }[]
-  >();
+  const trips = await prisma.trip.findMany({
+    where: {
+      date: tomorrow,
+      status: "submitted",
+      paymentStatus: "paid",
+      vehicleType: { in: ["taxi_shared", "van_shared", "microbus_shared"] },
+    },
+    select: {
+      tripNumber: true,
+      userId: true,
+      pickupStation: true,
+      dropoffStation: true,
+      pickupTime: true,
+      arrivalTime: true,
+      vehicleType: true,
+      extraPassengers: true,
+    },
+  });
 
-  const userIds = Array.from(new Set(trips.map((t) => String(t.userId))));
-  const users = await User.find({ _id: { $in: userIds } })
-    .select("userNumber")
-    .lean<{ _id: unknown; userNumber: number }[]>();
-  const userNumberMap = new Map(
-    users.map((u) => [String(u._id), u.userNumber]),
-  );
+  const userIds = Array.from(new Set(trips.map((t) => t.userId)));
+  const users =
+    userIds.length > 0
+      ? await prisma.user.findMany({
+          where: { id: { in: userIds } },
+          select: { id: true, userNumber: true },
+        })
+      : [];
+  const userNumberMap = new Map(users.map((u) => [u.id, u.userNumber]));
 
   const rows: Row[] = trips.map((trip) => ({
     rideId: trip.tripNumber,
-    passId: userNumberMap.get(String(trip.userId)) ?? null,
-    originNearestStationNo: trip.pickupStation?.id ?? null,
-    destinationNearestStationNo: trip.dropoffStation?.id ?? null,
+    passId: userNumberMap.get(trip.userId) ?? null,
+    originNearestStationNo: extractStationId(trip.pickupStation),
+    destinationNearestStationNo: extractStationId(trip.dropoffStation),
     readyFrom: trip.pickupTime,
     shouldArrivebefore: trip.arrivalTime,
     rideType: RIDE_TYPE_BY_VEHICLE[trip.vehicleType],

@@ -1,10 +1,11 @@
 import { NextRequest, NextResponse } from "next/server";
 import { adminAuth } from "@/lib/middleware/adminAuth";
-import { getOrCreateReferralSettings } from "@/lib/referral";
+import { prisma } from "@/lib/db/prisma";
+import { fromMinor, toMinor } from "@/lib/db/money";
 import {
+  getOrCreateReferralSettings,
   type ReferralSettingsRole,
-  ReferralSettings,
-} from "@/models/ReferralSettings";
+} from "@/lib/referral";
 
 function parseRole(value: unknown): ReferralSettingsRole | null {
   return value === "passenger" || value === "driver" ? value : null;
@@ -65,7 +66,9 @@ export async function PUT(req: NextRequest) {
   }
   if (!Number.isFinite(refereeBonusAmount) || refereeBonusAmount < 0) {
     return NextResponse.json(
-      { error: "Passenger using the code bonus must be a non-negative amount." },
+      {
+        error: "Passenger using the code bonus must be a non-negative amount.",
+      },
       { status: 400 },
     );
   }
@@ -83,18 +86,22 @@ export async function PUT(req: NextRequest) {
   }
 
   await getOrCreateReferralSettings(role);
-  const settings = await ReferralSettings.findOneAndUpdate(
-    { singletonKey: role },
-    {
-      $set: {
-        referrerBonusAmount,
-        refereeBonusAmount,
-        maxUsersPerCode,
-        isActive,
-      },
+  const updated = await prisma.referralSettings.update({
+    where: { singletonKey: role },
+    data: {
+      referrerBonusMinor: toMinor(referrerBonusAmount),
+      refereeBonusMinor: toMinor(refereeBonusAmount),
+      maxUsersPerCode,
+      isActive,
     },
-    { returnDocument: "after", runValidators: true },
-  );
+  });
 
-  return NextResponse.json({ data: serializeSettings(settings!) });
+  return NextResponse.json({
+    data: serializeSettings({
+      referrerBonusAmount: fromMinor(updated.referrerBonusMinor),
+      refereeBonusAmount: fromMinor(updated.refereeBonusMinor),
+      maxUsersPerCode: updated.maxUsersPerCode,
+      isActive: updated.isActive,
+    }),
+  });
 }

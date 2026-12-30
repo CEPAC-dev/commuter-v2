@@ -1,25 +1,17 @@
 import "server-only";
 import { randomBytes } from "crypto";
-import mongoose, { Types, type ClientSession } from "mongoose";
-import { connectDB } from "@/lib/db/mongoose";
-import {
-  type ReferralSettingsRole,
-  ReferralSettings,
-} from "@/models/ReferralSettings";
-import { ReferralUsage } from "@/models/ReferralUsage";
-import { Notification } from "@/models/Notification";
+import { prisma, withTx, lockOrCreateWallet, type TxClient } from "@/lib/db/prisma";
+import { isValidEntityId, newEntityId } from "@/lib/db/ids";
+import { fromMinor, toMinor } from "@/lib/db/money";
 import { notifyAdminsOfAdminCampaignClaim } from "@/lib/notifications/adminActivity";
 import { sendPushToUserNotification } from "@/lib/notifications/webPush";
-import { User } from "@/models/User";
-import { Wallet } from "@/models/Wallet";
-import { WalletTransaction } from "@/models/WalletTransaction";
-import { ReferralAuditLog } from "@/models/ReferralAuditLog";
-import {
-  AdminReferralCampaign,
-  type AdminReferralRole,
-} from "@/models/AdminReferralCampaign";
-import { AdminReferralUsage } from "@/models/AdminReferralUsage";
-import { AdminReferralAuditLog } from "@/models/AdminReferralAuditLog";
+import { Prisma } from "@prisma/client";
+
+export const REFERRAL_SETTINGS_ROLES = ["passenger", "driver"] as const;
+export type ReferralSettingsRole = (typeof REFERRAL_SETTINGS_ROLES)[number];
+
+export const ADMIN_REFERRAL_ROLES = ["passenger", "driver"] as const;
+export type AdminReferralRole = (typeof ADMIN_REFERRAL_ROLES)[number];
 
 const REFERRAL_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 const MAX_CODE_ATTEMPTS = 10;
@@ -35,19 +27,38 @@ export function generateAdminReferralToken(): string {
 
 export async function getOrCreateAdminReferralCampaign(
   role: AdminReferralRole,
-  actorId: string | Types.ObjectId,
+  actorId: string | { toString(): string },
 ) {
-  await connectDB();
-  const existing = await AdminReferralCampaign.findOne({ role });
-  if (existing) return existing;
-  return AdminReferralCampaign.create({
-    role,
-    token: generateAdminReferralToken(),
-    rewardAmount: 100,
-    maxUses: 5,
-    isActive: false,
-    createdBy: actorId,
+  const existing = await prisma.adminReferralCampaign.findUnique({
+    where: { role },
   });
+  const row =
+    existing ??
+    (await prisma.adminReferralCampaign.create({
+      data: {
+        id: newEntityId(),
+        role,
+        token: generateAdminReferralToken(),
+        rewardAmountMinor: toMinor(100),
+        maxUses: 5,
+        isActive: false,
+        createdById: String(actorId),
+      },
+    }));
+
+  return {
+    _id: row.id,
+    id: row.id,
+    role: row.role,
+    token: row.token,
+    rewardAmount: fromMinor(row.rewardAmountMinor),
+    maxUses: row.maxUses,
+    usedCount: row.usedCount,
+    isActive: row.isActive,
+    createdBy: row.createdById,
+    createdAt: row.createdAt,
+    updatedAt: row.updatedAt,
+  };
 }
 
 export interface ReferralResult {
@@ -56,89 +67,90 @@ export interface ReferralResult {
 }
 
 async function creditReferralWallet(
-  session: mongoose.ClientSession,
-  userId: Types.ObjectId,
+  tx: TxClient,
+  userId: string,
   amountEgp: number,
   description: string,
   reference: {
-    referralUsageId?: Types.ObjectId;
-    adminReferralUsageId?: Types.ObjectId;
+    referralUsageId?: string;
+    adminReferralUsageId?: string;
   },
-) {
-  const wallet = await Wallet.findOneAndUpdate(
-    { userId },
-    {
-      $inc: { balanceEgp: amountEgp, totalCreditedEgp: amountEgp },
-      $set: { lastTransactionAt: new Date() },
+): Promise<number> {
+  const amountMinor = toMinor(amountEgp);
+  const locked = await lockOrCreateWallet(tx, userId);
+  const nextBalanceMinor = locked.balance_minor + amountMinor;
+
+  await tx.wallet.update({
+    where: { userId },
+    data: {
+      balanceMinor: nextBalanceMinor,
+      totalCreditedMinor: locked.total_credited_minor + amountMinor,
+      lastTransactionAt: new Date(),
     },
-    { returnDocument: "after", upsert: true, session },
-  ).lean();
-  const balance = wallet?.balanceEgp ?? amountEgp;
+  });
 
-  await WalletTransaction.create(
-    [
-      {
-        userId,
-        type: "referral_bonus",
-        amountEgp,
-        status: "completed",
-        description,
-        balanceAfterEgp: balance,
-        ...reference,
-      },
-    ],
-    { session, ordered: true },
-  );
+  await tx.walletTransaction.create({
+    data: {
+      id: newEntityId(),
+      userId,
+      type: "referral_bonus",
+      amountMinor,
+      status: "completed",
+      description,
+      balanceAfterMinor: nextBalanceMinor,
+      referralUsageId: reference.referralUsageId ?? null,
+      adminReferralUsageId: reference.adminReferralUsageId ?? null,
+    },
+  });
 
-  return balance;
+  return fromMinor(nextBalanceMinor);
 }
 
 export async function getOrCreateReferralSettings(
   role: ReferralSettingsRole = "passenger",
-  session?: ClientSession,
+  tx?: TxClient,
 ) {
-  await connectDB();
+  const client = tx ?? prisma;
+  let row = await client.referralSettings.findUnique({
+    where: { singletonKey: role },
+  });
 
-  const existing = await ReferralSettings.findOne({
-    singletonKey: role,
-  }).session(session ?? null);
-  if (existing) return existing;
+  if (!row) {
+    const legacy =
+      role === "passenger"
+        ? await client.referralSettings.findUnique({
+            where: { singletonKey: "global" },
+          })
+        : null;
 
-  // Preserve the original global configuration as the passenger baseline.
-  const legacySettings = await ReferralSettings.findOne({
-    singletonKey: "global",
-  })
-    .select("referrerBonusAmount refereeBonusAmount maxUsersPerCode isActive")
-    .session(session ?? null)
-    .lean();
-
-  return ReferralSettings.findOneAndUpdate(
-    { singletonKey: role },
-    {
-      $setOnInsert: {
+    row = await client.referralSettings.upsert({
+      where: { singletonKey: role },
+      create: {
+        id: newEntityId(),
         singletonKey: role,
-        ...(role === "passenger" && legacySettings
-          ? {
-              referrerBonusAmount: legacySettings.referrerBonusAmount,
-              refereeBonusAmount: legacySettings.refereeBonusAmount,
-              maxUsersPerCode: legacySettings.maxUsersPerCode,
-              isActive: legacySettings.isActive,
-            }
-          : {}),
+        referrerBonusMinor: legacy?.referrerBonusMinor ?? toMinor(50),
+        refereeBonusMinor: legacy?.refereeBonusMinor ?? toMinor(100),
+        maxUsersPerCode: legacy?.maxUsersPerCode ?? 5,
+        isActive: legacy?.isActive ?? true,
       },
-    },
-    {
-      upsert: true,
-      returnDocument: "after",
-      runValidators: true,
-      ...(session ? { session } : {}),
-    },
-  );
+      update: {},
+    });
+  }
+
+  return {
+    _id: row.id,
+    id: row.id,
+    singletonKey: row.singletonKey,
+    referrerBonusAmount: fromMinor(row.referrerBonusMinor),
+    refereeBonusAmount: fromMinor(row.refereeBonusMinor),
+    maxUsersPerCode: row.maxUsersPerCode,
+    isActive: row.isActive,
+    createdAt: row.createdAt,
+    updatedAt: row.updatedAt,
+  };
 }
 
 export async function generateReferralCode(): Promise<string> {
-  await connectDB();
-
   for (let attempt = 0; attempt < MAX_CODE_ATTEMPTS; attempt += 1) {
     const bytes = randomBytes(6);
     const suffix = Array.from(
@@ -146,7 +158,10 @@ export async function generateReferralCode(): Promise<string> {
       (byte) => REFERRAL_ALPHABET[byte % REFERRAL_ALPHABET.length],
     ).join("");
     const referralCode = `REF-${suffix}`;
-    const exists = await User.exists({ referralCode });
+    const exists = await prisma.user.findUnique({
+      where: { referralCode },
+      select: { id: true },
+    });
     if (!exists) return referralCode;
   }
 
@@ -155,43 +170,50 @@ export async function generateReferralCode(): Promise<string> {
 
 export async function applyReferralOnSignup(
   referralCode: string,
-  newUserId: string | Types.ObjectId,
+  newUserId: string | { toString(): string },
 ): Promise<ReferralResult> {
-  await connectDB();
-
-  if (!Types.ObjectId.isValid(newUserId)) {
+  const referredUserId = String(newUserId);
+  if (!isValidEntityId(referredUserId)) {
     return { success: false, message: "Invalid new user." };
   }
 
-  const referredUserId = new Types.ObjectId(String(newUserId));
   const normalizedCode = referralCode.trim().toUpperCase();
-  const adminCampaign = await AdminReferralCampaign.findOne({
-    token: normalizedCode,
-  }).lean();
+  const adminCampaign = await prisma.adminReferralCampaign.findUnique({
+    where: { token: normalizedCode },
+    select: { id: true },
+  });
   if (adminCampaign) {
-    return applyAdminReferralOnSignup(adminCampaign._id, referredUserId);
+    return applyAdminReferralOnSignup(adminCampaign.id, referredUserId);
   }
 
-  const referrer = await User.findOne({ referralCode: normalizedCode })
-    .select("_id name userNumber phone")
-    .lean();
+  const referrer = await prisma.user.findUnique({
+    where: { referralCode: normalizedCode },
+    select: { id: true, name: true, userNumber: true, phone: true },
+  });
   if (!referrer) {
     return { success: false, message: "Referral code is invalid." };
   }
 
-  if (String(referrer._id) === String(referredUserId)) {
+  if (referrer.id === referredUserId) {
     return {
       success: false,
       message: "You cannot use your own referral code.",
     };
   }
 
-  const referredUser = await User.findById(referredUserId)
-    .select("referredBy referralClaimedAt name userNumber phone")
-    .lean();
+  const referredUser = await prisma.user.findUnique({
+    where: { id: referredUserId },
+    select: {
+      referredById: true,
+      referralClaimedAt: true,
+      name: true,
+      userNumber: true,
+      phone: true,
+    },
+  });
   if (
     !referredUser ||
-    referredUser.referredBy ||
+    referredUser.referredById ||
     referredUser.referralClaimedAt
   ) {
     return {
@@ -200,43 +222,36 @@ export async function applyReferralOnSignup(
     };
   }
 
-  const session = await mongoose.startSession();
   try {
-    let result: ReferralResult = {
-      success: false,
-      message: "Referral failed.",
-    };
     let pushNotificationIds: string[] = [];
-    await session.withTransaction(async () => {
+    const result = await withTx(async (tx) => {
       pushNotificationIds = [];
-      // Serialize referrals for this code so concurrent transactions cannot share a stale count.
-      const lockedReferrer = await User.findOneAndUpdate(
-        { _id: referrer._id },
-        { $inc: { referralLockVersion: 1 } },
-        { returnDocument: "after", session },
-      )
-        .select("_id role referralUnlimited")
-        .lean();
+
+      // Row-lock referrer to serialize concurrent signups using the same code.
+      const lockedReferrer = await tx.user.update({
+        where: { id: referrer.id },
+        data: { referralLockVersion: { increment: 1 } },
+        select: { id: true, role: true, referralUnlimited: true },
+      });
 
       if (
-        !lockedReferrer ||
-        (lockedReferrer.role !== "passenger" &&
-          lockedReferrer.role !== "driver")
+        lockedReferrer.role !== "passenger" &&
+        lockedReferrer.role !== "driver"
       ) {
         throw new Error("INVALID_REFERRER");
       }
 
       const settings = await getOrCreateReferralSettings(
         lockedReferrer.role,
-        session,
+        tx,
       );
       if (!settings.isActive) {
         throw new Error("REFERRALS_INACTIVE");
       }
 
-      const usageCount = await ReferralUsage.countDocuments({
-        referrer: lockedReferrer._id,
-      }).session(session);
+      const usageCount = await tx.referralUsage.count({
+        where: { referrerId: lockedReferrer.id },
+      });
       if (
         !lockedReferrer.referralUnlimited &&
         usageCount >= settings.maxUsersPerCode
@@ -244,110 +259,105 @@ export async function applyReferralOnSignup(
         throw new Error("REFERRAL_LIMIT_REACHED");
       }
 
-      // 1. Create ReferralUsage directly with status "credited"
-      const usageArr = await ReferralUsage.create(
-        [
-          {
-            referrer: referrer._id,
-            referredUser: referredUserId,
-            referrerBonusAmount: settings.referrerBonusAmount,
-            refereeBonusAmount: settings.refereeBonusAmount,
-            status: "credited",
-            creditedAt: new Date(),
-            firstTripId: null,
-          },
-        ],
-        { session, ordered: true },
-      );
-      const usage = usageArr[0];
-
-      // 2. Link referredBy on the referred user
-      const updated = await User.updateOne(
-        { _id: referredUserId, referredBy: null, referralClaimedAt: null },
-        {
-          $set: {
-            referredBy: referrer._id,
-            referralClaimedAt: new Date(),
-            referralClaimType: "user",
-          },
+      const updated = await tx.user.updateMany({
+        where: {
+          id: referredUserId,
+          referredById: null,
+          referralClaimedAt: null,
         },
-        { session },
-      );
-      if (updated.modifiedCount !== 1) {
+        data: {
+          referredById: referrer.id,
+          referralClaimedAt: new Date(),
+          referralClaimType: "user",
+        },
+      });
+      if (updated.count !== 1) {
         throw new Error("ALREADY_REFERRED");
       }
 
-      // 3. Credit both wallets and write the completed ledger entries.
+      const usage = await tx.referralUsage.create({
+        data: {
+          id: newEntityId(),
+          referrerId: referrer.id,
+          referredUserId,
+          referrerBonusMinor: toMinor(settings.referrerBonusAmount),
+          refereeBonusMinor: toMinor(settings.refereeBonusAmount),
+          status: "credited",
+          creditedAt: new Date(),
+          firstTripId: null,
+        },
+      });
+
       const referrerNewBalance = await creditReferralWallet(
-        session,
-        referrer._id,
+        tx,
+        referrer.id,
         settings.referrerBonusAmount,
         "Referral bonus",
-        { referralUsageId: usage._id },
+        { referralUsageId: usage.id },
       );
       const refereeNewBalance = await creditReferralWallet(
-        session,
+        tx,
         referredUserId,
         settings.refereeBonusAmount,
         "Welcome referral bonus",
-        { referralUsageId: usage._id },
+        { referralUsageId: usage.id },
       );
 
-      // 5. Create Notifications for both users
-      const createdNotifications = await Notification.create(
-        [
-          {
-            userId: referrer._id,
-            type: "referral_bonus",
-            title: "Referral bonus received",
-            body: `Someone signed up with your referral code — your wallet is now ${referrerNewBalance} EGP (+${settings.referrerBonusAmount}).`,
-            data: {
-              amount: settings.referrerBonusAmount,
-              newBalanceEgp: referrerNewBalance,
-              referralUsageId: usage._id,
-            },
+      const n1 = await tx.notification.create({
+        data: {
+          id: newEntityId(),
+          userId: referrer.id,
+          type: "referral_bonus",
+          title: "Referral bonus received",
+          body: `Someone signed up with your referral code — your wallet is now ${referrerNewBalance} EGP (+${settings.referrerBonusAmount}).`,
+          data: {
+            amount: settings.referrerBonusAmount,
+            newBalanceEgp: referrerNewBalance,
+            referralUsageId: usage.id,
           },
-          {
-            userId: referredUserId,
-            type: "referral_bonus",
-            title: "Welcome bonus credited",
-            body: `Your referral bonus has been credited — your wallet is now ${refereeNewBalance} EGP (+${settings.refereeBonusAmount}).`,
-            data: {
-              amount: settings.refereeBonusAmount,
-              newBalanceEgp: refereeNewBalance,
-              referralUsageId: usage._id,
-            },
+        },
+      });
+      const n2 = await tx.notification.create({
+        data: {
+          id: newEntityId(),
+          userId: referredUserId,
+          type: "referral_bonus",
+          title: "Welcome bonus credited",
+          body: `Your referral bonus has been credited — your wallet is now ${refereeNewBalance} EGP (+${settings.refereeBonusAmount}).`,
+          data: {
+            amount: settings.refereeBonusAmount,
+            newBalanceEgp: refereeNewBalance,
+            referralUsageId: usage.id,
           },
-        ],
-        { session, ordered: true },
-      );
-      pushNotificationIds = createdNotifications.map((item) =>
-        String(item._id),
-      );
+        },
+      });
+      pushNotificationIds = [n1.id, n2.id];
 
-      await ReferralAuditLog.create(
-        [
-          {
-            eventType: "referral_added",
-            actorId: referrer._id,
-            targetUserId: referredUserId,
-            actorSnapshot: {
-              name: referrer.name ?? "Unknown user",
-              userNumber: referrer.userNumber ?? null,
-              phone: referrer.phone ?? "",
-            },
-            targetSnapshot: {
-              name: referredUser.name ?? "Unknown user",
-              userNumber: referredUser.userNumber ?? null,
-              phone: referredUser.phone ?? "",
-            },
+      await tx.referralAuditLog.create({
+        data: {
+          id: newEntityId(),
+          eventType: "referral_added",
+          actorId: referrer.id,
+          targetUserId: referredUserId,
+          actorSnapshot: {
+            name: referrer.name ?? "Unknown user",
+            userNumber: referrer.userNumber ?? null,
+            phone: referrer.phone ?? "",
           },
-        ],
-        { session, ordered: true },
-      );
+          targetSnapshot: {
+            name: referredUser.name ?? "Unknown user",
+            userNumber: referredUser.userNumber ?? null,
+            phone: referredUser.phone ?? "",
+          },
+        },
+      });
 
-      result = { success: true, message: "Referral applied successfully." };
+      return {
+        success: true,
+        message: "Referral applied successfully.",
+      } satisfies ReferralResult;
     });
+
     await Promise.all(pushNotificationIds.map(sendPushToUserNotification));
     return result;
   } catch (error) {
@@ -365,7 +375,8 @@ export async function applyReferralOnSignup(
       };
     }
     if (
-      (error as { code?: number }).code === 11000 ||
+      (error instanceof Prisma.PrismaClientKnownRequestError &&
+        error.code === "P2002") ||
       message === "ALREADY_REFERRED"
     ) {
       return {
@@ -375,124 +386,126 @@ export async function applyReferralOnSignup(
     }
     console.error("Referral instant crediting failed:", error);
     return { success: false, message: "Failed to apply referral code." };
-  } finally {
-    await session.endSession();
   }
 }
 
 async function applyAdminReferralOnSignup(
-  campaignId: Types.ObjectId,
-  referredUserId: Types.ObjectId,
+  campaignId: string,
+  referredUserId: string,
 ): Promise<ReferralResult> {
-  const session = await mongoose.startSession();
   try {
-    let result: ReferralResult = {
-      success: false,
-      message: "Referral failed.",
-    };
     let pushNotificationIds: string[] = [];
-    await session.withTransaction(async () => {
+    const result = await withTx(async (tx) => {
       pushNotificationIds = [];
-      const recipient = await User.findOneAndUpdate(
-        { _id: referredUserId, referredBy: null, referralClaimedAt: null },
-        {
-          $set: {
-            referralClaimedAt: new Date(),
-            referralClaimType: "admin_campaign",
-          },
-        },
-        { returnDocument: "after", session },
-      )
-        .select("_id name userNumber phone")
-        .lean();
-      if (!recipient) throw new Error("ALREADY_REFERRED");
 
-      const campaign = await AdminReferralCampaign.findOneAndUpdate(
-        {
-          _id: campaignId,
-          isActive: true,
-          $or: [
-            { maxUses: null },
-            { $expr: { $lt: ["$usedCount", "$maxUses"] } },
-          ],
+      const claimed = await tx.user.updateMany({
+        where: {
+          id: referredUserId,
+          referredById: null,
+          referralClaimedAt: null,
         },
-        { $inc: { usedCount: 1 } },
-        { returnDocument: "after", session },
-      ).lean();
+        data: {
+          referralClaimedAt: new Date(),
+          referralClaimType: "admin_campaign",
+        },
+      });
+      if (claimed.count !== 1) throw new Error("ALREADY_REFERRED");
+
+      const recipient = await tx.user.findUniqueOrThrow({
+        where: { id: referredUserId },
+        select: { id: true, name: true, userNumber: true, phone: true },
+      });
+
+      const updatedRows = await tx.$queryRaw<
+        Array<{
+          id: string;
+          reward_amount_minor: bigint;
+          created_by_id: string;
+        }>
+      >`
+        UPDATE public.admin_referral_campaigns
+           SET used_count = used_count + 1,
+               updated_at = NOW()
+         WHERE id = ${campaignId}
+           AND is_active = true
+           AND (max_uses IS NULL OR used_count < max_uses)
+        RETURNING id, reward_amount_minor, created_by_id
+      `;
+      const campaign = updatedRows[0];
       if (!campaign) throw new Error("ADMIN_REFERRAL_UNAVAILABLE");
 
-      const usage = await AdminReferralUsage.create(
-        [
-          {
-            campaignId,
-            recipientUserId: referredUserId,
-            rewardAmount: campaign.rewardAmount,
-            status: "credited",
-          },
-        ],
-        { session, ordered: true },
-      );
+      const rewardAmount = fromMinor(campaign.reward_amount_minor);
+      const usage = await tx.adminReferralUsage.create({
+        data: {
+          id: newEntityId(),
+          campaignId,
+          recipientUserId: referredUserId,
+          rewardAmountMinor: campaign.reward_amount_minor,
+          status: "credited",
+        },
+      });
+
       const balance = await creditReferralWallet(
-        session,
+        tx,
         referredUserId,
-        campaign.rewardAmount,
+        rewardAmount,
         "Admin referral welcome bonus",
-        { adminReferralUsageId: usage[0]._id },
-      );
-      const createdNotifications = await Notification.create(
-        [
-          {
-            userId: referredUserId,
-            type: "referral_bonus",
-            title: "Welcome bonus credited",
-            body: `Your welcome bonus has been credited — your wallet is now ${balance} EGP (+${campaign.rewardAmount}).`,
-            data: {
-              amount: campaign.rewardAmount,
-              newBalanceEgp: balance,
-              adminReferralUsageId: usage[0]._id,
-            },
-          },
-        ],
-        { session, ordered: true },
-      );
-      pushNotificationIds = createdNotifications.map((item) =>
-        String(item._id),
+        { adminReferralUsageId: usage.id },
       );
 
-      const creator = await User.findById(campaign.createdBy)
-        .select("name userNumber phone")
-        .session(session)
-        .lean();
+      const notif = await tx.notification.create({
+        data: {
+          id: newEntityId(),
+          userId: referredUserId,
+          type: "referral_bonus",
+          title: "Welcome bonus credited",
+          body: `Your welcome bonus has been credited — your wallet is now ${balance} EGP (+${rewardAmount}).`,
+          data: {
+            amount: rewardAmount,
+            newBalanceEgp: balance,
+            adminReferralUsageId: usage.id,
+          },
+        },
+      });
+      pushNotificationIds = [notif.id];
+
+      const creator = await tx.user.findUnique({
+        where: { id: campaign.created_by_id },
+        select: { id: true, name: true, userNumber: true, phone: true },
+      });
       if (creator) {
-        await AdminReferralAuditLog.create(
-          [
-            {
-              campaignId,
-              eventType: "redeemed",
-              actorId: creator._id,
-              recipientUserId: recipient._id,
-              actorSnapshot: {
-                name: creator.name,
-                userNumber: creator.userNumber ?? null,
-                phone: creator.phone,
-              },
-              recipientSnapshot: {
-                name: recipient.name,
-                userNumber: recipient.userNumber ?? null,
-                phone: recipient.phone,
-              },
-              metadata: { rewardAmount: campaign.rewardAmount },
+        await tx.adminReferralAuditLog.create({
+          data: {
+            id: newEntityId(),
+            campaignId,
+            eventType: "redeemed",
+            actorId: creator.id,
+            recipientUserId: recipient.id,
+            actorSnapshot: {
+              name: creator.name,
+              userNumber: creator.userNumber ?? null,
+              phone: creator.phone,
             },
-          ],
-          { session, ordered: true },
-        );
+            recipientSnapshot: {
+              name: recipient.name,
+              userNumber: recipient.userNumber ?? null,
+              phone: recipient.phone,
+            },
+            metadata: { rewardAmount },
+          },
+        });
       }
-      result = { success: true, message: "Referral applied successfully." };
+
+      return {
+        success: true,
+        message: "Referral applied successfully.",
+      } satisfies ReferralResult;
     });
+
     await Promise.all(pushNotificationIds.map(sendPushToUserNotification));
     if (result.success) {
       try {
-        await notifyAdminsOfAdminCampaignClaim(String(referredUserId));
+        await notifyAdminsOfAdminCampaignClaim(referredUserId);
       } catch (notificationError) {
         console.error(
           "Admin campaign alert creation failed:",
@@ -516,14 +529,9 @@ async function applyAdminReferralOnSignup(
       };
     console.error("Admin referral application failed:", error);
     return { success: false, message: "Failed to apply referral code." };
-  } finally {
-    await session.endSession();
   }
 }
 
-/**
- * Legacy crediting on trip completion — neutralized because crediting now occurs instantly on signup.
- */
 export async function creditReferralBonusIfEligible(
   referredUserId: string,
   tripId: string,
@@ -534,13 +542,8 @@ export async function creditReferralBonusIfEligible(
   return false;
 }
 
-/**
- * Reconciles a stuck pending ReferralUsage record by atomically crediting both wallets,
- * creating ledger transactions, generating notifications, and marking the status as "credited".
- * Guarded against double-crediting.
- */
 export async function reconcileReferralUsage(
-  referralUsageId: string | Types.ObjectId,
+  referralUsageId: string | { toString(): string },
 ): Promise<{
   success: boolean;
   message: string;
@@ -548,13 +551,14 @@ export async function reconcileReferralUsage(
   refereeNewBalance?: number;
   status?: string;
 }> {
-  await connectDB();
-
-  if (!Types.ObjectId.isValid(referralUsageId)) {
+  const usageId = String(referralUsageId);
+  if (!isValidEntityId(usageId)) {
     return { success: false, message: "Invalid referral usage ID." };
   }
 
-  const usage = await ReferralUsage.findById(referralUsageId);
+  const usage = await prisma.referralUsage.findUnique({
+    where: { id: usageId },
+  });
   if (!usage) {
     return { success: false, message: "Referral usage record not found." };
   }
@@ -567,114 +571,65 @@ export async function reconcileReferralUsage(
     };
   }
 
-  const session = await mongoose.startSession();
   try {
-    let result = {
-      success: false,
-      message: "Reconciliation failed.",
-      referrerNewBalance: 0,
-      refereeNewBalance: 0,
-      status: "pending",
-    };
     let pushNotificationIds: string[] = [];
-
-    await session.withTransaction(async () => {
+    const result = await withTx(async (tx) => {
       pushNotificationIds = [];
-      const updatedUsage = await ReferralUsage.findOneAndUpdate(
-        { _id: usage._id, status: "pending" },
-        { $set: { status: "credited", creditedAt: new Date() } },
-        { session, returnDocument: "after" },
+      const claimed = await tx.referralUsage.updateMany({
+        where: { id: usage.id, status: "pending" },
+        data: { status: "credited", creditedAt: new Date() },
+      });
+      if (claimed.count !== 1) throw new Error("ALREADY_CREDITED");
+
+      const referrerBonus = fromMinor(usage.referrerBonusMinor);
+      const refereeBonus = fromMinor(usage.refereeBonusMinor);
+
+      const referrerNewBalance = await creditReferralWallet(
+        tx,
+        usage.referrerId,
+        referrerBonus,
+        "Referral bonus (reconciled)",
+        { referralUsageId: usage.id },
+      );
+      const refereeNewBalance = await creditReferralWallet(
+        tx,
+        usage.referredUserId,
+        refereeBonus,
+        "Welcome referral bonus (reconciled)",
+        { referralUsageId: usage.id },
       );
 
-      if (!updatedUsage) {
-        throw new Error("ALREADY_CREDITED");
-      }
-
-      const referrerWallet = await Wallet.findOneAndUpdate(
-        { userId: usage.referrer },
-        {
-          $inc: {
-            balanceEgp: usage.referrerBonusAmount,
-            totalCreditedEgp: usage.referrerBonusAmount,
+      const n1 = await tx.notification.create({
+        data: {
+          id: newEntityId(),
+          userId: usage.referrerId,
+          type: "referral_bonus",
+          title: "Referral bonus received",
+          body: `Someone signed up with your referral code — your wallet is now ${referrerNewBalance} EGP (+${referrerBonus}).`,
+          data: {
+            amount: referrerBonus,
+            newBalanceEgp: referrerNewBalance,
+            referralUsageId: usage.id,
           },
-          $set: { lastTransactionAt: new Date() },
         },
-        { returnDocument: "after", upsert: true, session },
-      ).lean();
-
-      const refereeWallet = await Wallet.findOneAndUpdate(
-        { userId: usage.referredUser },
-        {
-          $inc: {
-            balanceEgp: usage.refereeBonusAmount,
-            totalCreditedEgp: usage.refereeBonusAmount,
+      });
+      const n2 = await tx.notification.create({
+        data: {
+          id: newEntityId(),
+          userId: usage.referredUserId,
+          type: "referral_bonus",
+          title: "Welcome bonus credited",
+          body: `Your referral bonus has been credited — your wallet is now ${refereeNewBalance} EGP (+${refereeBonus}).`,
+          data: {
+            amount: refereeBonus,
+            newBalanceEgp: refereeNewBalance,
+            referralUsageId: usage.id,
           },
-          $set: { lastTransactionAt: new Date() },
         },
-        { returnDocument: "after", upsert: true, session },
-      ).lean();
+      });
+      pushNotificationIds = [n1.id, n2.id];
 
-      const referrerNewBalance =
-        referrerWallet?.balanceEgp ?? usage.referrerBonusAmount;
-      const refereeNewBalance =
-        refereeWallet?.balanceEgp ?? usage.refereeBonusAmount;
-
-      await WalletTransaction.create(
-        [
-          {
-            userId: usage.referrer,
-            type: "referral_bonus",
-            amountEgp: usage.referrerBonusAmount,
-            status: "completed",
-            description: "Referral bonus (reconciled)",
-            balanceAfterEgp: referrerNewBalance,
-            referralUsageId: usage._id,
-          },
-          {
-            userId: usage.referredUser,
-            type: "referral_bonus",
-            amountEgp: usage.refereeBonusAmount,
-            status: "completed",
-            description: "Welcome referral bonus (reconciled)",
-            balanceAfterEgp: refereeNewBalance,
-            referralUsageId: usage._id,
-          },
-        ],
-        { session, ordered: true },
-      );
-
-      const createdNotifications = await Notification.create(
-        [
-          {
-            userId: usage.referrer,
-            type: "referral_bonus",
-            title: "Referral bonus received",
-            body: `Someone signed up with your referral code — your wallet is now ${referrerNewBalance} EGP (+${usage.referrerBonusAmount}).`,
-            data: {
-              amount: usage.referrerBonusAmount,
-              newBalanceEgp: referrerNewBalance,
-              referralUsageId: usage._id,
-            },
-          },
-          {
-            userId: usage.referredUser,
-            type: "referral_bonus",
-            title: "Welcome bonus credited",
-            body: `Your referral bonus has been credited — your wallet is now ${refereeNewBalance} EGP (+${usage.refereeBonusAmount}).`,
-            data: {
-              amount: usage.refereeBonusAmount,
-              newBalanceEgp: refereeNewBalance,
-              referralUsageId: usage._id,
-            },
-          },
-        ],
-        { session, ordered: true },
-      );
-      pushNotificationIds = createdNotifications.map((item) =>
-        String(item._id),
-      );
-
-      result = {
+      return {
         success: true,
         message: "Referral bonus successfully reconciled and credited.",
         referrerNewBalance,
@@ -684,7 +639,6 @@ export async function reconcileReferralUsage(
     });
 
     await Promise.all(pushNotificationIds.map(sendPushToUserNotification));
-
     return result;
   } catch (error: unknown) {
     const message = error instanceof Error ? error.message : "Unknown error";
@@ -696,14 +650,12 @@ export async function reconcileReferralUsage(
       };
     }
     console.error(
-      `[ReferralReconciliationError] Failed for usage [${referralUsageId}] referrer [${usage.referrer}] referee [${usage.referredUser}]:`,
+      `[ReferralReconciliationError] Failed for usage [${usageId}] referrer [${usage.referrerId}] referee [${usage.referredUserId}]:`,
       error,
     );
     return {
       success: false,
       message: `Reconciliation failed: ${message}`,
     };
-  } finally {
-    await session.endSession();
   }
 }

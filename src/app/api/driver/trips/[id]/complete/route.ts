@@ -1,8 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
-import { Types } from "mongoose";
 import { getSession } from "@/lib/auth/session";
-import { connectDB } from "@/lib/db/mongoose";
-import { Trip } from "@/models/Trip";
+import { prisma } from "@/lib/db/prisma";
+import { isValidEntityId } from "@/lib/db/ids";
 import { settleTripEarning } from "@/lib/services/tripEarnings";
 import { creditReferralBonusIfEligible } from "@/lib/referral";
 import { createNotification } from "@/lib/notifications/createNotification";
@@ -18,15 +17,16 @@ export async function POST(
   }
 
   const { id: tripId } = await params;
-  if (!Types.ObjectId.isValid(tripId)) {
+  if (!isValidEntityId(tripId)) {
     return NextResponse.json({ error: "Invalid trip id." }, { status: 400 });
   }
 
-  await connectDB();
-
-  const trip = await Trip.findOne({
-    _id: tripId,
-    driverId: session.userId,
+  const trip = await prisma.trip.findFirst({
+    where: {
+      id: tripId,
+      driverId: session.userId,
+    },
+    select: { id: true, userId: true, status: true },
   });
 
   if (!trip) {
@@ -34,7 +34,7 @@ export async function POST(
   }
 
   if (trip.status === "completed") {
-    await creditReferralBonusIfEligible(String(trip.userId), tripId);
+    await creditReferralBonusIfEligible(trip.userId, tripId);
     const balance = await settleTripEarning(tripId);
     return NextResponse.json({
       status: "completed",
@@ -50,19 +50,21 @@ export async function POST(
     );
   }
 
-  trip.status = "completed";
-  await trip.save();
+  await prisma.trip.update({
+    where: { id: tripId },
+    data: { status: "completed" },
+  });
   await notifyAdminsOfCompletedPaidTrip(tripId);
 
   await createNotification({
-    userId: String(trip.userId),
+    userId: trip.userId,
     type: "trip_completed",
     title: "Trip completed",
     body: "Your trip has been completed. Thanks for riding with Commuter.",
     data: { tripId },
   });
 
-  await creditReferralBonusIfEligible(String(trip.userId), tripId);
+  await creditReferralBonusIfEligible(trip.userId, tripId);
   const balance = await settleTripEarning(tripId);
 
   return NextResponse.json({

@@ -1,9 +1,11 @@
 import "server-only";
-import { Types } from "mongoose";
-import { connectDB } from "@/lib/db/mongoose";
-import { Payment } from "@/models/Payment";
-import { Request } from "@/models/Request";
-import { Trip } from "@/models/Trip";
+import { prisma, withTx } from "@/lib/db/prisma";
+import { isValidEntityId } from "@/lib/db/ids";
+import { fromMinor } from "@/lib/db/money";
+import {
+  addUniqueString,
+  appendPaymentTimeline,
+} from "@/lib/repositories/ledger.repo";
 import { notifyAdminsOfRequestPaymentIssue } from "@/lib/notifications/adminActivity";
 import { settleRequestPayment } from "@/lib/payments/requestSettlement";
 import {
@@ -35,38 +37,48 @@ export async function handlePaidRequestPayment(input: {
   paymentId: string;
   transactionId?: string;
 }) {
-  if (!Types.ObjectId.isValid(input.paymentId)) {
+  if (!isValidEntityId(input.paymentId)) {
     return "manual_review" as const;
   }
-  await connectDB();
 
-  const payment = await Payment.findById(input.paymentId)
-    .select(
-      "_id bookingId overallStatus totalEgp walletAmountEgp walletStatus",
-    )
-    .lean<{
-      _id: Types.ObjectId;
-      bookingId: Types.ObjectId;
-      overallStatus: string;
-      totalEgp: number;
-      walletAmountEgp: number;
-      walletStatus: string;
-    } | null>();
-  if (!payment) return "manual_review" as const;
+  const paymentRow = await prisma.payment.findUnique({
+    where: { id: input.paymentId },
+    select: {
+      id: true,
+      bookingId: true,
+      overallStatus: true,
+      totalMinor: true,
+      walletAmountMinor: true,
+      walletStatus: true,
+      kashierTransactionIds: true,
+    },
+  });
+  if (!paymentRow) return "manual_review" as const;
+
+  const payment = {
+    _id: paymentRow.id,
+    bookingId: paymentRow.bookingId,
+    overallStatus: paymentRow.overallStatus,
+    totalEgp: fromMinor(paymentRow.totalMinor),
+    walletAmountEgp: fromMinor(paymentRow.walletAmountMinor),
+    walletStatus: paymentRow.walletStatus,
+  };
 
   const [request, remainingTrips] = await Promise.all([
-    Request.findById(payment.bookingId)
-      .select("status paymentStatus")
-      .lean<{ status: string; paymentStatus: string } | null>(),
-    Trip.find({
-      requestId: payment.bookingId,
-      status: { $ne: "cancelled" },
-    })
-      .select("priceEgp")
-      .lean<{ priceEgp: number }[]>(),
+    prisma.request.findUnique({
+      where: { id: paymentRow.bookingId },
+      select: { status: true, paymentStatus: true },
+    }),
+    prisma.trip.findMany({
+      where: {
+        requestId: paymentRow.bookingId,
+        status: { not: "cancelled" },
+      },
+      select: { priceMinor: true },
+    }),
   ]);
   const expectedAmountEgp = remainingTrips.reduce(
-    (total, trip) => total + trip.priceEgp,
+    (total, trip) => total + fromMinor(trip.priceMinor),
     0,
   );
 
@@ -78,23 +90,24 @@ export async function handlePaidRequestPayment(input: {
     },
     {
       settle: () =>
-        settleRequestPayment(String(payment.bookingId), {
-          paymentId: String(payment._id),
+        settleRequestPayment(paymentRow.bookingId, {
+          paymentId: paymentRow.id,
           transactionId: input.transactionId,
           allowClosedPayment: true,
           requireAmountMatch: !ACTIVE_PAYMENT_STATUSES.has(
-            payment.overallStatus,
+            paymentRow.overallStatus,
           ),
         }),
       async getExpectedAmountEgp() {
-        const currentTrips = await Trip.find({
-          requestId: payment.bookingId,
-          status: { $ne: "cancelled" },
-        })
-          .select("priceEgp")
-          .lean<{ priceEgp: number }[]>();
+        const currentTrips = await prisma.trip.findMany({
+          where: {
+            requestId: paymentRow.bookingId,
+            status: { not: "cancelled" },
+          },
+          select: { priceMinor: true },
+        });
         return currentTrips.reduce(
-          (total, trip) => total + trip.priceEgp,
+          (total, trip) => total + fromMinor(trip.priceMinor),
           0,
         );
       },
@@ -105,46 +118,61 @@ export async function handlePaidRequestPayment(input: {
         const recoveryKey =
           input.transactionId ??
           `${issue.issue}:${issue.paidAmountEgp}:${issue.expectedAmountEgp}`;
-        await Payment.updateOne(
-          {
-            _id: payment._id,
-            timeline: {
-              $not: {
-                $elemMatch: {
-                  event,
-                  "meta.recoveryKey": recoveryKey,
-                },
-              },
+
+        const recorded = await withTx(async (tx) => {
+          const dupRows = await tx.$queryRaw<Array<{ id: string }>>`
+            SELECT id
+            FROM public.payment_timeline_events
+            WHERE payment_id = ${paymentRow.id}
+              AND event = ${event}
+              AND meta->>'recoveryKey' = ${recoveryKey}
+            LIMIT 1
+          `;
+          if (dupRows.length > 0) return false;
+
+          const latestPay = await tx.payment.findUnique({
+            where: { id: paymentRow.id },
+            select: { kashierTransactionIds: true },
+          });
+          await tx.payment.update({
+            where: { id: paymentRow.id },
+            data: {
+              gatewayStatus: "success",
+              ...(input.transactionId
+                ? {
+                    kashierTransactionIds: addUniqueString(
+                      latestPay?.kashierTransactionIds,
+                      input.transactionId,
+                    ),
+                  }
+                : {}),
             },
-          },
-          {
-            $set: { gatewayStatus: "success" },
-            $push: {
-              timeline: {
-                event,
-                detail: `Request ${String(payment.bookingId)}; paid ${issue.paidAmountEgp} EGP; expected ${issue.expectedAmountEgp} EGP; ${ISSUE_LABELS[issue.issue]}.`,
-                actor: "kashier",
-                meta: {
-                  requestId: String(payment.bookingId),
-                  paidAmountEgp: issue.paidAmountEgp,
-                  expectedAmountEgp: issue.expectedAmountEgp,
-                  reason: ISSUE_LABELS[issue.issue],
-                  recoveryKey,
-                },
-              },
+          });
+
+          await appendPaymentTimeline(tx, paymentRow.id, {
+            event,
+            detail: `Request ${paymentRow.bookingId}; paid ${issue.paidAmountEgp} EGP; expected ${issue.expectedAmountEgp} EGP; ${ISSUE_LABELS[issue.issue]}.`,
+            actor: "kashier",
+            meta: {
+              requestId: paymentRow.bookingId,
+              paidAmountEgp: issue.paidAmountEgp,
+              expectedAmountEgp: issue.expectedAmountEgp,
+              reason: ISSUE_LABELS[issue.issue],
+              recoveryKey,
             },
-            ...(input.transactionId
-              ? { $addToSet: { kashierTransactionIds: input.transactionId } }
-              : {}),
-          },
-        );
-        await notifyAdminsOfRequestPaymentIssue({
-          paymentId: String(payment._id),
-          requestId: String(payment.bookingId),
-          paidAmountEgp: issue.paidAmountEgp,
-          expectedAmountEgp: issue.expectedAmountEgp,
-          reason: issue.issue,
+          });
+          return true;
         });
+
+        if (recorded) {
+          await notifyAdminsOfRequestPaymentIssue({
+            paymentId: paymentRow.id,
+            requestId: paymentRow.bookingId,
+            paidAmountEgp: issue.paidAmountEgp,
+            expectedAmountEgp: issue.expectedAmountEgp,
+            reason: issue.issue,
+          });
+        }
       },
     },
   );

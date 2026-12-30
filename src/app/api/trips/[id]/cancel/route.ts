@@ -1,23 +1,19 @@
 import { NextResponse } from "next/server";
-import mongoose, { Types } from "mongoose";
+import type { PaymentGatewayLegStatus, PaymentOverallStatus, PaymentWalletLegStatus, Prisma } from "@prisma/client";
 import { getSession } from "@/lib/auth/session";
-import { connectDB } from "@/lib/db/mongoose";
-import { Trip } from "@/models/Trip";
-import { Payment } from "@/models/Payment";
-import { WalletTransaction } from "@/models/WalletTransaction";
-import { Request } from "@/models/Request";
-import { RefundRequest } from "@/models/RefundRequest";
-import { Ride } from "@/models/Ride";
+import { prisma, withTx } from "@/lib/db/prisma";
+import { isValidEntityId, newEntityId } from "@/lib/db/ids";
+import { fromMinor, toMinor } from "@/lib/db/money";
+import { appendPaymentTimeline } from "@/lib/repositories/ledger.repo";
+import { mapTripToDto, tripInclude } from "@/lib/repositories/booking.repo";
 import {
   countRidePassengers,
   decrementRidePassengerCount,
 } from "@/lib/ridePassengerCount";
 import { getTripPassengerCount } from "@/lib/rideCapacity";
-import { Log } from "@/models/Log";
 import { evaluateTripCancellation } from "@/lib/passengerCancellationPolicy";
 import { wasMoneyTaken } from "@/lib/requestPaymentState";
 import {
-  buildPassengerTripCancellationFilter,
   getStandaloneTripCancellationMode,
   isStandaloneTripForCancellation,
   runStandaloneTripCancellation,
@@ -36,11 +32,17 @@ import { logMultiDayEvent } from "@/lib/logging/multiday";
 import { reconcileRequestSummary } from "@/lib/payments/requestReconciliation";
 
 const REQUEST_NOT_CANCELLABLE = "REQUEST_NOT_CANCELLABLE";
+const ACTIVE_PAYMENT_STATUSES: PaymentOverallStatus[] = [
+  "created",
+  "wallet_reserved",
+  "kashier_pending",
+];
 
-async function getParentCancellationConflict(requestId: unknown) {
-  const request = await Request.findById(requestId)
-    .select("status paymentStatus")
-    .lean<{ status?: string; paymentStatus?: string }>();
+async function getParentCancellationConflict(requestId: string) {
+  const request = await prisma.request.findUnique({
+    where: { id: requestId },
+    select: { status: true, paymentStatus: true },
+  });
   if (request?.status === "waiting_list" || request?.status === "rejected") {
     return NextResponse.json(
       {
@@ -74,11 +76,13 @@ export async function GET(
     }
 
     const { id } = await params;
-    await connectDB();
+    if (!isValidEntityId(id)) {
+      return NextResponse.json({ error: "Trip not found" }, { status: 404 });
+    }
 
-    const trip = await Trip.findOne(
-      buildPassengerTripCancellationFilter(id, session.userId),
-    ).lean();
+    const trip = await prisma.trip.findFirst({
+      where: { id, userId: session.userId },
+    });
 
     if (!trip) {
       return NextResponse.json({ error: "Trip not found" }, { status: 404 });
@@ -94,9 +98,11 @@ export async function GET(
       );
     }
 
+    const priceEgp = fromMinor(trip.priceMinor);
+
     if (isStandaloneTripForCancellation(trip)) {
       const mode = getStandaloneTripCancellationMode({
-        id: String(trip._id),
+        id: trip.id,
         status: trip.status,
         paymentStatus: trip.paymentStatus,
       });
@@ -109,7 +115,7 @@ export async function GET(
 
       const policyEvaluation = await evaluateTripCancellation(
         trip.date,
-        trip.priceEgp,
+        priceEgp,
       );
       const evaluation =
         mode.kind === "unpaid"
@@ -125,26 +131,28 @@ export async function GET(
 
       return NextResponse.json({
         success: true,
-        tripId: trip._id,
+        tripId: trip.id,
         tripNumber: trip.tripNumber,
         date: trip.date,
-        priceEgp: trip.priceEgp,
+        priceEgp,
         status: trip.status,
         evaluation,
       });
     }
 
-    const parentConflict = await getParentCancellationConflict(trip.requestId);
-    if (parentConflict) return parentConflict;
+    if (trip.requestId) {
+      const parentConflict = await getParentCancellationConflict(trip.requestId);
+      if (parentConflict) return parentConflict;
+    }
 
-    const evaluation = await evaluateTripCancellation(trip.date, trip.priceEgp);
+    const evaluation = await evaluateTripCancellation(trip.date, priceEgp);
 
     return NextResponse.json({
       success: true,
-      tripId: trip._id,
+      tripId: trip.id,
       tripNumber: trip.tripNumber,
       date: trip.date,
-      priceEgp: trip.priceEgp,
+      priceEgp,
       status: trip.status,
       evaluation,
     });
@@ -169,18 +177,23 @@ export async function POST(
     }
 
     const { id } = await params;
+    if (!isValidEntityId(id)) {
+      return NextResponse.json({ error: "Trip not found" }, { status: 404 });
+    }
+
     const body = await req.json().catch(() => ({}));
     const reason = body.reason || "Passenger requested cancellation";
 
-    await connectDB();
-
-    const trip = await Trip.findOne(
-      buildPassengerTripCancellationFilter(id, session.userId),
-    );
+    const trip = await prisma.trip.findFirst({
+      where: { id, userId: session.userId },
+      include: tripInclude,
+    });
 
     if (!trip) {
       return NextResponse.json({ error: "Trip not found" }, { status: 404 });
     }
+
+    const tripPriceEgp = fromMinor(trip.priceMinor);
 
     if (body.action === "request_no_show_review") {
       if (trip.status !== "no_show") {
@@ -202,12 +215,10 @@ export async function POST(
         );
       }
 
-      const existingRequest = await RefundRequest.findOne({
-        tripId: trip._id,
-        passengerId: session.userId,
-      })
-        .sort({ requestedAt: -1 })
-        .lean();
+      const existingRequest = await prisma.refundRequest.findFirst({
+        where: { tripId: trip.id, passengerId: session.userId },
+        orderBy: { requestedAt: "desc" },
+      });
       if (existingRequest) {
         return NextResponse.json({
           success: true,
@@ -217,8 +228,7 @@ export async function POST(
       }
 
       const requestTime = new Date();
-      const refundAmount = Number(trip.priceEgp);
-      if (!Number.isFinite(refundAmount) || refundAmount < 0) {
+      if (!Number.isFinite(tripPriceEgp) || tripPriceEgp < 0) {
         return NextResponse.json(
           {
             errorCode: "INVALID_TRIP_AMOUNT",
@@ -228,48 +238,38 @@ export async function POST(
         );
       }
 
-      const dbSession = await mongoose.startSession();
       let createdReviewRequest = false;
-      try {
-        await dbSession.withTransaction(async () => {
-          const claimedTrip = await Trip.findOneAndUpdate(
-            {
-              _id: trip._id,
-              userId: session.userId,
-              status: "no_show",
-              paymentStatus: "paid",
-              noShowReviewRequestedAt: null,
-            },
-            { $set: { noShowReviewRequestedAt: requestTime } },
-            { returnDocument: "after", session: dbSession },
-          );
-          if (!claimedTrip) return;
-          await RefundRequest.create(
-            [
-              {
-                tripId: trip._id,
-                passengerId: session.userId,
-                requestedAt: requestTime,
-                refundAmount,
-                retainedAmount: 0,
-                tier: "no_show_review",
-                status: "pending",
-              },
-            ],
-            { session: dbSession },
-          );
-          createdReviewRequest = true;
+      await withTx(async (tx) => {
+        const claimed = await tx.trip.updateMany({
+          where: {
+            id: trip.id,
+            userId: session.userId,
+            status: "no_show",
+            paymentStatus: "paid",
+            noShowReviewRequestedAt: null,
+          },
+          data: { noShowReviewRequestedAt: requestTime },
         });
-      } finally {
-        await dbSession.endSession();
-      }
+        if (claimed.count !== 1) return;
+        await tx.refundRequest.create({
+          data: {
+            id: newEntityId(),
+            tripId: trip.id,
+            passengerId: session.userId,
+            requestedAt: requestTime,
+            refundMinor: toMinor(tripPriceEgp),
+            retainedMinor: BigInt(0),
+            tier: "no_show_review",
+            status: "pending",
+          },
+        });
+        createdReviewRequest = true;
+      });
 
-      const submittedRequest = await RefundRequest.findOne({
-        tripId: trip._id,
-        passengerId: session.userId,
-      })
-        .sort({ requestedAt: -1 })
-        .lean();
+      const submittedRequest = await prisma.refundRequest.findFirst({
+        where: { tripId: trip.id, passengerId: session.userId },
+        orderBy: { requestedAt: "desc" },
+      });
       if (!submittedRequest) {
         return NextResponse.json(
           {
@@ -297,20 +297,21 @@ export async function POST(
     }
 
     if (trip.requestId) {
-      const parent = await Request.findById(trip.requestId)
-        .select("paymentStatus")
-        .lean<{ paymentStatus?: string }>();
+      const parent = await prisma.request.findUnique({
+        where: { id: trip.requestId },
+        select: { paymentStatus: true },
+      });
       if (parent?.paymentStatus === "pending") {
         try {
           const result = await cancelRequestDay({
-            requestId: String(trip.requestId),
-            tripId: String(trip._id),
+            requestId: trip.requestId,
+            tripId: trip.id,
             userId: session.userId,
             reason,
           });
           logMultiDayEvent({
             event: "day_cancelled",
-            requestId: String(trip.requestId),
+            requestId: trip.requestId,
             userId: session.userId,
             counts: {
               cancelledTrips: 1,
@@ -322,7 +323,7 @@ export async function POST(
           if (error instanceof RequestGroupCancellationError) {
             logMultiDayEvent({
               event: "cancel_blocked",
-              requestId: String(trip.requestId),
+              requestId: trip.requestId,
               userId: session.userId,
               counts: { trips: 1 },
               reason: error.code,
@@ -343,10 +344,11 @@ export async function POST(
     let refundStatus: "pending" | "none";
     const cancelledAt = new Date();
     const standaloneCancellation = isStandaloneTripForCancellation(trip);
+    let finalCancellation: Record<string, unknown>;
 
     if (standaloneCancellation) {
       const standaloneTrip = {
-        id: String(trip._id),
+        id: trip.id,
         status: trip.status,
         paymentStatus: trip.paymentStatus,
       };
@@ -360,7 +362,7 @@ export async function POST(
 
       const policyEvaluation = await evaluateTripCancellation(
         trip.date,
-        trip.priceEgp,
+        tripPriceEgp,
       );
       if (mode.kind === "paid" && !policyEvaluation.allowed) {
         return NextResponse.json(
@@ -388,7 +390,7 @@ export async function POST(
       retainedAmount = evaluation.retainedAmount;
       refundStatus = refundAmount > 0 ? "pending" : "none";
       const cancellation = {
-        cancelledAt,
+        cancelledAt: cancelledAt.toISOString(),
         tierLabel: evaluation.tierLabel,
         refundPercent: evaluation.refundPercent,
         penaltyPercent: evaluation.penaltyPercent,
@@ -397,6 +399,7 @@ export async function POST(
         refundStatus,
         reason,
       };
+      finalCancellation = cancellation;
 
       const cancellationResult = await runStandaloneTripCancellation({
         trip: standaloneTrip,
@@ -404,159 +407,123 @@ export async function POST(
         evaluation,
         store: {
           async cancelUnpaidTrip(expectedTrip) {
-            const dbSession = await mongoose.startSession();
-            let updatedTrip: typeof trip | null = null;
-            try {
-              await dbSession.withTransaction(async () => {
-                updatedTrip = await Trip.findOneAndUpdate(
-                  {
-                    _id: trip._id,
-                    userId: session.userId,
-                    requestId: null,
-                    status: expectedTrip.status,
-                    paymentStatus: expectedTrip.paymentStatus,
-                  },
-                  {
-                    $set: {
-                      status: "cancelled",
-                      cancelledBy: "passenger",
-                      cancelReason: reason,
-                      cancellation,
-                    },
-                  },
-                  { returnDocument: "after", session: dbSession },
-                );
-                if (updatedTrip) {
-                  const activePayments = await Payment.find({
-                    bookingId: trip._id,
-                    overallStatus: {
-                      $in: ["created", "wallet_reserved", "kashier_pending"],
-                    },
-                  })
-                    .select(
-                      "_id walletStatus walletReservationTxId gatewayStatus",
-                    )
-                    .session(dbSession)
-                    .lean<
-                      {
-                        _id: Types.ObjectId;
-                        walletStatus: string;
-                        walletReservationTxId?: Types.ObjectId | null;
-                        gatewayStatus: string;
-                      }[]
-                    >();
-                  for (const payment of activePayments) {
-                    let walletStatus = payment.walletStatus;
-                    if (walletStatus === "reserved") {
-                      const reservation = payment.walletReservationTxId
-                        ? { _id: payment.walletReservationTxId }
-                        : await WalletTransaction.findOne({
-                            paymentId: payment._id,
+            return withTx(async (tx) => {
+              const updated = await tx.trip.updateMany({
+                where: {
+                  id: trip.id,
+                  userId: session.userId,
+                  requestId: null,
+                  status: expectedTrip.status,
+                  paymentStatus: expectedTrip.paymentStatus,
+                },
+                data: {
+                  status: "cancelled",
+                  cancelledBy: "passenger",
+                  cancelReason: reason,
+                  cancellation: cancellation as Prisma.InputJsonValue,
+                },
+              });
+              if (updated.count !== 1) return null;
+
+              const activePayments = await tx.payment.findMany({
+                where: {
+                  bookingId: trip.id,
+                  overallStatus: { in: ACTIVE_PAYMENT_STATUSES },
+                },
+                select: {
+                  id: true,
+                  walletStatus: true,
+                  walletReservationTxId: true,
+                  gatewayStatus: true,
+                },
+              });
+              for (const payment of activePayments) {
+                let walletStatus: PaymentWalletLegStatus = payment.walletStatus;
+                if (walletStatus === "reserved") {
+                  const reservationId = payment.walletReservationTxId
+                    ? payment.walletReservationTxId
+                    : (
+                        await tx.walletTransaction.findFirst({
+                          where: {
+                            paymentId: payment.id,
                             type: "payment_reserved",
                             status: "pending",
-                          })
-                            .select("_id")
-                            .session(dbSession)
-                            .lean<{ _id: Types.ObjectId } | null>();
-                      if (reservation) {
-                        await releaseReservation(String(reservation._id), {
-                          description: `Released — trip ${String(trip._id)} cancelled before payment.`,
-                          paymentId: String(payment._id),
-                          bookingId: String(trip._id),
-                          session: dbSession,
-                        });
-                        walletStatus = "released";
-                      } else {
-                        walletStatus = "none";
-                      }
-                    }
-                    await Payment.updateOne(
-                      {
-                        _id: payment._id,
-                        overallStatus: {
-                          $in: [
-                            "created",
-                            "wallet_reserved",
-                            "kashier_pending",
-                          ],
-                        },
-                      },
-                      {
-                        $set: {
-                          overallStatus: "cancelled",
-                          walletStatus,
-                          ...(payment.gatewayStatus === "pending"
-                            ? { gatewayStatus: "cancelled" }
-                            : {}),
-                        },
-                        $push: {
-                          timeline: {
-                            event: "trip_cancelled",
-                            detail:
-                              "Standalone trip cancelled before payment completed.",
-                            actor: "system",
                           },
-                        },
-                      },
-                      { session: dbSession },
-                    );
+                          select: { id: true },
+                        })
+                      )?.id ?? null;
+                  if (reservationId) {
+                    await releaseReservation(reservationId, {
+                      description: `Released — trip ${trip.id} cancelled before payment.`,
+                      paymentId: payment.id,
+                      bookingId: trip.id,
+                      tx,
+                    });
+                    walletStatus = "released";
+                  } else {
+                    walletStatus = "none";
                   }
-                  await releasePromoCodeUsageForTrip(
-                    String(trip._id),
-                    dbSession,
-                  );
                 }
-              });
-              return updatedTrip;
-            } finally {
-              await dbSession.endSession();
-            }
+                const cancelledPay = await tx.payment.updateMany({
+                  where: {
+                    id: payment.id,
+                    overallStatus: { in: ACTIVE_PAYMENT_STATUSES },
+                  },
+                  data: {
+                    overallStatus: "cancelled",
+                    walletStatus,
+                    ...(payment.gatewayStatus === "pending"
+                      ? { gatewayStatus: "cancelled" as PaymentGatewayLegStatus }
+                      : {}),
+                  },
+                });
+                if (cancelledPay.count === 1) {
+                  await appendPaymentTimeline(tx, payment.id, {
+                    event: "trip_cancelled",
+                    detail:
+                      "Standalone trip cancelled before payment completed.",
+                    actor: "system",
+                  });
+                }
+              }
+              await releasePromoCodeUsageForTrip(trip.id, tx);
+              return tx.trip.findUnique({ where: { id: trip.id } });
+            });
           },
           async cancelPaidTrip(expectedTrip, _reason, paidEvaluation) {
-            const dbSession = await mongoose.startSession();
-            let updatedTrip: typeof trip | null = null;
-            try {
-              await dbSession.withTransaction(async () => {
-                updatedTrip = await Trip.findOneAndUpdate(
-                  {
-                    _id: trip._id,
-                    userId: session.userId,
-                    requestId: null,
-                    status: expectedTrip.status,
-                    paymentStatus: "paid",
-                  },
-                  {
-                    $set: {
-                      status: "cancelled",
-                      cancelledBy: "passenger",
-                      cancelReason: reason,
-                      cancellation,
-                    },
-                  },
-                  { returnDocument: "after", session: dbSession },
-                );
-                if (!updatedTrip) return;
-                if (paidEvaluation.refundAmount > 0) {
-                  await RefundRequest.create(
-                    [
-                      {
-                        tripId: trip._id,
-                        passengerId: session.userId,
-                        requestedAt: cancelledAt,
-                        refundAmount: paidEvaluation.refundAmount,
-                        retainedAmount: paidEvaluation.retainedAmount,
-                        tier: paidEvaluation.tierLabel,
-                        status: "pending",
-                      },
-                    ],
-                    { session: dbSession },
-                  );
-                }
+            return withTx(async (tx) => {
+              const updated = await tx.trip.updateMany({
+                where: {
+                  id: trip.id,
+                  userId: session.userId,
+                  requestId: null,
+                  status: expectedTrip.status,
+                  paymentStatus: "paid",
+                },
+                data: {
+                  status: "cancelled",
+                  cancelledBy: "passenger",
+                  cancelReason: reason,
+                  cancellation: cancellation as Prisma.InputJsonValue,
+                },
               });
-              return updatedTrip;
-            } finally {
-              await dbSession.endSession();
-            }
+              if (updated.count !== 1) return null;
+              if (paidEvaluation.refundAmount > 0) {
+                await tx.refundRequest.create({
+                  data: {
+                    id: newEntityId(),
+                    tripId: trip.id,
+                    passengerId: session.userId,
+                    requestedAt: cancelledAt,
+                    refundMinor: toMinor(paidEvaluation.refundAmount),
+                    retainedMinor: toMinor(paidEvaluation.retainedAmount),
+                    tier: paidEvaluation.tierLabel,
+                    status: "pending",
+                  },
+                });
+              }
+              return tx.trip.findUnique({ where: { id: trip.id } });
+            });
           },
         },
         async cancelPayments(tripId) {
@@ -572,16 +539,13 @@ export async function POST(
           { status: cancellationResult.httpStatus },
         );
       }
-
-      trip.status = "cancelled";
-      trip.cancelledBy = "passenger";
-      trip.cancelReason = reason;
-      trip.cancellation = cancellation;
     } else {
-      const parentConflict = await getParentCancellationConflict(
-        trip.requestId,
-      );
-      if (parentConflict) return parentConflict;
+      if (trip.requestId) {
+        const parentConflict = await getParentCancellationConflict(
+          trip.requestId,
+        );
+        if (parentConflict) return parentConflict;
+      }
 
       if (trip.status === "cancelled") {
         return NextResponse.json(
@@ -597,7 +561,7 @@ export async function POST(
         );
       }
 
-      evaluation = await evaluateTripCancellation(trip.date, trip.priceEgp);
+      evaluation = await evaluateTripCancellation(trip.date, tripPriceEgp);
       if (!evaluation.allowed) {
         return NextResponse.json(
           {
@@ -613,11 +577,8 @@ export async function POST(
       refundAmount = evaluation.refundAmount;
       retainedAmount = evaluation.retainedAmount;
       refundStatus = refundAmount > 0 ? "pending" : "none";
-      trip.status = "cancelled";
-      trip.cancelledBy = "passenger";
-      trip.cancelReason = reason;
-      trip.cancellation = {
-        cancelledAt,
+      finalCancellation = {
+        cancelledAt: cancelledAt.toISOString(),
         tierLabel: evaluation.tierLabel,
         refundPercent: evaluation.refundPercent,
         penaltyPercent: evaluation.penaltyPercent,
@@ -627,40 +588,50 @@ export async function POST(
         reason,
       };
 
-      if (refundAmount > 0) {
-        await RefundRequest.create({
-          tripId: trip._id,
-          passengerId: session.userId,
-          requestedAt: cancelledAt,
-          refundAmount,
-          retainedAmount,
-          tier: evaluation.tierLabel,
-          status: "pending",
+      await withTx(async (tx) => {
+        await tx.trip.update({
+          where: { id: trip.id },
+          data: {
+            status: "cancelled",
+            cancelledBy: "passenger",
+            cancelReason: reason,
+            cancellation: finalCancellation as Prisma.InputJsonValue,
+          },
         });
-      }
+        if (refundAmount > 0) {
+          await tx.refundRequest.create({
+            data: {
+              id: newEntityId(),
+              tripId: trip.id,
+              passengerId: session.userId,
+              requestedAt: cancelledAt,
+              refundMinor: toMinor(refundAmount),
+              retainedMinor: toMinor(retainedAmount),
+              tier: evaluation.tierLabel,
+              status: "pending",
+            },
+          });
+        }
+        if (trip.requestId) {
+          await releasePromoForRequest(trip.requestId, { tx });
+        }
+      });
     }
 
     // Unassign from Ride if matched.
     if (trip.rideId) {
-      let rideUpdated = false;
-      for (let attempt = 0; attempt < 3 && !rideUpdated; attempt += 1) {
-        const ride = await Ride.findById(trip.rideId);
-        if (!ride) {
-          rideUpdated = true;
-          break;
-        }
-        const ridePassengers: {
-          tripId?: { toString(): string } | string | null;
-          userId?: { toString(): string } | string | null;
-          numberOfPassengers?: number | null;
-        }[] = Array.isArray(ride.passengers) ? ride.passengers : [];
-        const passengerCounts = ridePassengers.map(
-          (passenger) => passenger.numberOfPassengers,
-        );
+      await withTx(async (tx) => {
+        const ride = await tx.ride.findUnique({
+          where: { id: trip.rideId! },
+          include: { passengers: true },
+        });
+        if (!ride) return;
         const currentCount =
           typeof ride.passengersCount === "number"
             ? ride.passengersCount
-            : countRidePassengers(passengerCounts);
+            : countRidePassengers(
+                ride.passengers.map((p) => p.numberOfPassengers),
+              );
         const nextCount = decrementRidePassengerCount(
           currentCount,
           getTripPassengerCount(
@@ -669,75 +640,54 @@ export async function POST(
             trip.extraPassengers,
           ),
         );
-        const retainedPassengers = ridePassengers.filter(
-          (passenger) =>
-            passenger.tripId?.toString() !== trip._id.toString() ||
-            passenger.userId?.toString() !== session.userId,
-        );
-        const versionFilter =
-          typeof ride.__v === "number"
-            ? { __v: ride.__v }
-            : { __v: { $exists: false } };
-        const update = await Ride.updateOne(
-          { _id: ride._id, ...versionFilter },
-          {
-            $set: {
-              passengers: retainedPassengers,
-              passengersCount: nextCount,
-            },
-            $inc: { __v: 1 },
+        await tx.ridePassenger.deleteMany({
+          where: {
+            rideId: ride.id,
+            tripId: trip.id,
+            userId: session.userId,
           },
-        );
-        rideUpdated = update.matchedCount > 0;
-      }
-      if (!rideUpdated) {
-        throw new Error("Ride passenger count changed during cancellation");
-      }
-    }
-
-    if (!standaloneCancellation) {
-      if (trip.requestId) {
-        const dbSession = await mongoose.startSession();
-        try {
-          await dbSession.withTransaction(async () => {
-            await trip.save({ session: dbSession });
-            await releasePromoForRequest(trip.requestId, {
-              session: dbSession,
-            });
-          });
-        } finally {
-          await dbSession.endSession();
-        }
-      } else {
-        await trip.save();
-      }
+        });
+        await tx.ride.update({
+          where: { id: ride.id },
+          data: { passengersCount: nextCount },
+        });
+      });
     }
 
     if (trip.requestId) {
-      await reconcileRequestSummary(String(trip.requestId));
+      await reconcileRequestSummary(trip.requestId);
     }
 
-    // Log cancellation event
     try {
-      await Log.create({
-        actor: session.userId,
-        actorType: "user",
-        action: "trip_cancelled",
-        target: trip._id.toString(),
-        targetType: "trip",
-        details: {
-          tripNumber: trip.tripNumber,
-          date: trip.date,
-          refundPercent: evaluation.refundPercent,
-          penaltyPercent: evaluation.penaltyPercent,
-          refundAmount,
-          retainedAmount,
-          refundStatus,
-          tierLabel: evaluation.tierLabel,
-          reason,
+      await prisma.auditLog.create({
+        data: {
+          id: newEntityId(),
+          tripId: trip.id,
+          userId: session.userId,
+          status: "cancelled",
+          action: "trip_cancelled",
+          description: reason,
+          actorType: "user",
+          actorId: session.userId,
+          metadata: {
+            tripNumber: trip.tripNumber,
+            date: trip.date,
+            refundPercent: evaluation.refundPercent,
+            penaltyPercent: evaluation.penaltyPercent,
+            refundAmount,
+            retainedAmount,
+            refundStatus,
+            tierLabel: evaluation.tierLabel,
+            reason,
+          },
         },
       });
     } catch {}
+
+    const freshTrip = await prisma.trip.findUnique({
+      where: { id: trip.id },
+      include: tripInclude,
+    });
 
     return NextResponse.json({
       success: true,
@@ -745,8 +695,8 @@ export async function POST(
         refundAmount > 0
           ? `Trip cancelled. Your refund of ${refundAmount} EGP (${evaluation.refundPercent}%) has been submitted for admin approval.`
           : `Trip cancelled.`,
-      cancellation: trip.cancellation,
-      trip,
+      cancellation: finalCancellation,
+      trip: freshTrip ? mapTripToDto(freshTrip) : null,
     });
   } catch (error: unknown) {
     console.error("Error processing trip cancellation:", error);

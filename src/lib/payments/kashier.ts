@@ -1,19 +1,18 @@
-import { connectDB } from "@/lib/db/mongoose";
-import { Request } from "@/models/Request";
-import { Trip } from "@/models/Trip";
+import { prisma } from "@/lib/db/prisma";
+import { isValidEntityId } from "@/lib/db/ids";
+import { fromMinor } from "@/lib/db/money";
+import { appendPaymentTimeline } from "@/lib/repositories/ledger.repo";
 import {
   notifyAdminsOfLateTripPayment,
   notifyAdminsOfPaidTrip,
 } from "@/lib/notifications/adminActivity";
 import { createNotification } from "@/lib/notifications/createNotification";
-import { Payment } from "@/models/Payment";
-import { WalletTransaction } from "@/models/WalletTransaction";
 import { creditWallet, releaseReservation } from "@/lib/wallet/wallet";
 import { isSettlementBlockedStatus } from "@/lib/pendingRequestHardening";
-import { Types } from "mongoose";
 import {
   isTripSettlementBlocked,
   resolvePayableBooking,
+  type PayableTripDto,
 } from "@/lib/payments/resolveBooking";
 import {
   failStandaloneTripPayment,
@@ -64,17 +63,14 @@ async function queryKashierStatus(
 
 /**
  * Query Kashier for the real payment status of a booking's session and settle
- * the booking in the DB. SOURCE OF TRUTH — do not rely on the webhook alone
- * (webhooks can fail or be delayed). Safe to call repeatedly (idempotent).
+ * the booking in the DB. SOURCE OF TRUTH — safe to call repeatedly (idempotent).
  */
 export async function verifyAndSettleBooking(
   bookingId: string,
   userId?: string,
   paymentId?: string,
 ): Promise<Settled> {
-  if (!Types.ObjectId.isValid(bookingId)) return "pending";
-
-  await connectDB();
+  if (!isValidEntityId(bookingId)) return "pending";
 
   const resolved = await resolvePayableBooking(bookingId, userId);
   if (!resolved) return "pending";
@@ -92,21 +88,26 @@ export async function verifyAndSettleBooking(
     return "pending";
   }
 
-  // Prefer the newest Payment (mixed-payment aware) if one exists.
   const payment = paymentId
-    ? await Payment.findOne({ _id: paymentId, bookingId: booking._id })
-    : await Payment.findOne({
-        bookingId: booking._id,
-        overallStatus: {
-          $in: ["created", "wallet_reserved", "kashier_pending"],
+    ? isValidEntityId(paymentId)
+      ? await prisma.payment.findFirst({
+          where: { id: paymentId, bookingId: booking.id },
+        })
+      : null
+    : await prisma.payment.findFirst({
+        where: {
+          bookingId: booking.id,
+          overallStatus: {
+            in: ["created", "wallet_reserved", "kashier_pending"],
+          },
         },
-      }).sort({ createdAt: -1 });
+        orderBy: { createdAt: "desc" },
+      });
 
   if (payment) {
-    // No gateway leg — capture wallet and settle.
-    if (payment.gatewayAmountEgp === 0) {
-      const settlement = await settleRequestPayment(String(booking._id), {
-        paymentId: String(payment._id),
+    if (payment.gatewayAmountMinor === BigInt(0)) {
+      const settlement = await settleRequestPayment(booking.id, {
+        paymentId: payment.id,
       });
       return settlement === "settled" || settlement === "already_settled"
         ? "paid"
@@ -118,7 +119,7 @@ export async function verifyAndSettleBooking(
 
     if (outcome === "paid") {
       const recovery = await handlePaidRequestPayment({
-        paymentId: String(payment._id),
+        paymentId: payment.id,
       });
       return recovery === "settled" ||
         recovery === "settled_with_mismatch" ||
@@ -131,34 +132,36 @@ export async function verifyAndSettleBooking(
         payment.walletReservationTxId &&
         payment.walletStatus === "reserved"
       ) {
-        await releaseReservation(String(payment.walletReservationTxId), {
+        await releaseReservation(payment.walletReservationTxId, {
           description: `Released — verify observed Kashier failure`,
-          paymentId: String(payment._id),
-          bookingId: String(payment.bookingId),
+          paymentId: payment.id,
+          bookingId: payment.bookingId,
         });
       }
-      await Payment.updateOne(
-        { _id: payment._id },
-        {
-          $set: {
-            gatewayStatus: "failed",
-            walletStatus:
-              payment.walletAmountEgp > 0 ? "released" : payment.walletStatus,
-            overallStatus: "failed",
-          },
-          $push: { timeline: { event: "verify_settled_failed" } },
+      await prisma.payment.update({
+        where: { id: payment.id },
+        data: {
+          gatewayStatus: "failed",
+          walletStatus:
+            payment.walletAmountMinor > BigInt(0)
+              ? "released"
+              : payment.walletStatus,
+          overallStatus: "failed",
         },
-      );
-      await Request.findOneAndUpdate(
-        { _id: bookingId, paymentStatus: "pending" },
-        { paymentStatus: "failed" },
-      );
+      });
+      await appendPaymentTimeline(prisma, payment.id, {
+        event: "verify_settled_failed",
+      });
+      await prisma.request.updateMany({
+        where: { id: bookingId, paymentStatus: "pending" },
+        data: { paymentStatus: "failed" },
+      });
       return "failed";
     }
     return "pending";
   }
 
-  // ── Legacy: no Payment doc; fall back to booking-level session ──
+  // Legacy: no Payment row; fall back to booking-level session
   if (!booking.kashierSessionId) return "pending";
 
   const outcome = await queryKashierStatus(booking.kashierSessionId);
@@ -170,69 +173,69 @@ export async function verifyAndSettleBooking(
       : "pending";
   }
   if (outcome === "failed") {
-    await Request.findOneAndUpdate(
-      { _id: bookingId, paymentStatus: "pending" },
-      { paymentStatus: "failed" },
-    );
+    await prisma.request.updateMany({
+      where: { id: bookingId, paymentStatus: "pending" },
+      data: { paymentStatus: "failed" },
+    });
     return "failed";
   }
   return "pending";
 }
 
 async function verifyAndSettleStandaloneTrip(
-  trip: ReturnType<typeof Trip.hydrate>,
+  trip: PayableTripDto,
   paymentId?: string,
 ): Promise<Settled> {
-  if (paymentId && !Types.ObjectId.isValid(paymentId)) return "pending";
+  if (paymentId && !isValidEntityId(paymentId)) return "pending";
   if (
     trip.paymentStatus !== "pending" &&
     trip.paymentStatus !== "failed" &&
     trip.paymentStatus !== "paid"
-  )
+  ) {
     return "pending";
-  const paymentQuery = paymentId
-    ? Payment.findOne({ _id: paymentId, bookingId: trip._id })
-    : Payment.findOne({
-        bookingId: trip._id,
-        overallStatus: {
-          $in: ["created", "wallet_reserved", "kashier_pending"],
+  }
+
+  const payment = paymentId
+    ? await prisma.payment.findFirst({
+        where: { id: paymentId, bookingId: trip.id },
+      })
+    : await prisma.payment.findFirst({
+        where: {
+          bookingId: trip.id,
+          overallStatus: {
+            in: ["created", "wallet_reserved", "kashier_pending"],
+          },
         },
-      }).sort({ createdAt: -1 });
-  const payment = await paymentQuery;
+        orderBy: { createdAt: "desc" },
+      });
 
   if (isTripSettlementBlocked(trip.status)) {
     console.warn(
-      `[Payment] Refusing settlement for blocked trip ${String(trip._id)} (${trip.status})`,
+      `[Payment] Refusing settlement for blocked trip ${trip.id} (${trip.status})`,
     );
-    if (payment?.gatewayAmountEgp && payment.kashierSessionId) {
+    if (
+      payment &&
+      payment.gatewayAmountMinor > BigInt(0) &&
+      payment.kashierSessionId
+    ) {
       const gatewayOutcome = await queryKashierStatus(payment.kashierSessionId);
       if (gatewayOutcome === "paid") {
         const blockedPaymentDetails = {
-          tripId: String(trip._id),
-          paymentId: String(payment._id),
+          tripId: trip.id,
+          paymentId: payment.id,
           tripStatus: trip.status,
         };
         console.warn(
           "[Payment] Callback found a gateway charge for a blocked Trip",
           blockedPaymentDetails,
         );
-        await Payment.updateOne(
-          { _id: payment._id },
-          {
-            $push: {
-              timeline: {
-                event: "blocked_trip_payment_callback",
-                detail: `Trip ${String(trip._id)} is ${trip.status}.`,
-                actor: "kashier",
-                meta: blockedPaymentDetails,
-              },
-            },
-          },
-        );
-        await notifyAdminsOfLateTripPayment(
-          String(payment._id),
-          String(trip._id),
-        );
+        await appendPaymentTimeline(prisma, payment.id, {
+          event: "blocked_trip_payment_callback",
+          detail: `Trip ${trip.id} is ${trip.status}.`,
+          actor: "kashier",
+          meta: blockedPaymentDetails,
+        });
+        await notifyAdminsOfLateTripPayment(payment.id, trip.id);
       }
     }
     return "pending";
@@ -246,22 +249,19 @@ async function verifyAndSettleStandaloneTrip(
     return "pending";
   }
 
-  if (payment.gatewayAmountEgp === 0) {
-    const outcome = await settleStandaloneTripPayment(
-      String(trip._id),
-      String(payment._id),
-    );
+  if (payment.gatewayAmountMinor === BigInt(0)) {
+    const outcome = await settleStandaloneTripPayment(trip.id, payment.id);
     if (outcome === "settled") {
-      await notifyAdminsOfPaidTrip(String(trip._id));
+      await notifyAdminsOfPaidTrip(trip.id);
       await createNotification({
-        userId: String(trip.userId),
+        userId: trip.userId,
         type: "payment_paid",
         title: "Payment completed",
         body: "Your trip payment was successful.",
         data: {
-          tripId: String(trip._id),
-          linkUrl: `/my-trips/${trip._id}`,
-          paymentId: String(payment._id),
+          tripId: trip.id,
+          linkUrl: `/my-trips/${trip.id}`,
+          paymentId: payment.id,
         },
       });
     }
@@ -275,21 +275,18 @@ async function verifyAndSettleStandaloneTrip(
   if (!payment.kashierSessionId) return "pending";
   const outcome = await queryKashierStatus(payment.kashierSessionId);
   if (outcome === "paid") {
-    const settlement = await settleStandaloneTripPayment(
-      String(trip._id),
-      String(payment._id),
-    );
+    const settlement = await settleStandaloneTripPayment(trip.id, payment.id);
     if (settlement === "settled") {
-      await notifyAdminsOfPaidTrip(String(trip._id));
+      await notifyAdminsOfPaidTrip(trip.id);
       await createNotification({
-        userId: String(trip.userId),
+        userId: trip.userId,
         type: "payment_paid",
         title: "Payment completed",
         body: "Your trip payment was successful.",
         data: {
-          tripId: String(trip._id),
-          linkUrl: `/my-trips/${trip._id}`,
-          paymentId: String(payment._id),
+          tripId: trip.id,
+          linkUrl: `/my-trips/${trip.id}`,
+          paymentId: payment.id,
         },
       });
     }
@@ -301,8 +298,8 @@ async function verifyAndSettleStandaloneTrip(
   }
   if (outcome === "failed") {
     const failure = await failStandaloneTripPayment(
-      String(trip._id),
-      String(payment._id),
+      trip.id,
+      payment.id,
       "callback_status_failed",
     );
     return trip.paymentStatus === "paid"
@@ -315,22 +312,21 @@ async function verifyAndSettleStandaloneTrip(
 }
 
 /**
- * Settle a pending wallet top-up against Kashier and credit the wallet on
- * success. Idempotent: the conditional status filter ensures the credit runs
- * at most once even if webhook + redirect both fire.
+ * Settle a pending wallet top-up against Kashier and credit the wallet on success.
  */
 export async function verifyAndSettleTopup(
   transactionId: string,
   userId?: string,
 ): Promise<Settled> {
-  if (!Types.ObjectId.isValid(transactionId)) return "pending";
+  if (!isValidEntityId(transactionId)) return "pending";
 
-  await connectDB();
-
-  const query: Record<string, unknown> = { _id: transactionId, type: "topup" };
-  if (userId) query.userId = new Types.ObjectId(userId);
-
-  const tx = await WalletTransaction.findOne(query);
+  const tx = await prisma.walletTransaction.findFirst({
+    where: {
+      id: transactionId,
+      type: "topup",
+      ...(userId ? { userId } : {}),
+    },
+  });
   if (!tx) return "pending";
 
   if (tx.status === "completed") return "paid";
@@ -340,27 +336,24 @@ export async function verifyAndSettleTopup(
   const outcome = await queryKashierStatus(tx.kashierSessionId);
 
   if (outcome === "paid") {
-    await creditWallet(String(tx.userId), tx.amountEgp, {
+    await creditWallet(tx.userId, fromMinor(tx.amountMinor), {
       description: tx.description,
-      transactionId: String(tx._id),
+      transactionId: tx.id,
     });
     return "paid";
   }
   if (outcome === "failed") {
-    await WalletTransaction.findOneAndUpdate(
-      { _id: tx._id, status: "pending" },
-      { status: "failed" },
-    );
+    await prisma.walletTransaction.updateMany({
+      where: { id: tx.id, status: "pending" },
+      data: { status: "failed" },
+    });
     return "failed";
   }
   return "pending";
 }
 
 /**
- * Refund a portion (or all) of a paid Kashier order. Returns the refund id on
- * success; null on failure. Real behavior depends on merchant support — if the
- * account cannot programmatically refund, the caller should record a manual
- * accountant task instead.
+ * Refund a portion (or all) of a paid Kashier order.
  */
 export async function refundKashierPayment(
   orderId: string,
@@ -470,8 +463,9 @@ function parseKashierRefundTransaction(
     !transactionId ||
     merchantOrderId !== expectedMerchantOrderId ||
     String(transaction.type ?? "").toUpperCase() !== "REFUND"
-  )
+  ) {
     return null;
+  }
 
   const rawAmount =
     transaction.totalAuthorizedAmount ??
@@ -550,7 +544,6 @@ async function searchKashierRefundTransactions(
   }
 }
 
-/** Read Kashier's transaction record by reference before allowing a retry. */
 export async function queryKashierRefundTransaction(
   transactionId: string,
   expectedMerchantOrderId: string,
@@ -597,7 +590,6 @@ export async function queryKashierRefundTransaction(
   }
 }
 
-/** Search a Kashier order's refunds when an old attempt has no stored refund ID. */
 export async function queryKashierRefundsForOrder(
   merchantOrderId: string,
 ): Promise<KashierRefundOrderLookup> {
@@ -630,54 +622,48 @@ export async function resolveKashierRefundOrderId(
   return fallbackOrderId ?? null;
 }
 
-/**
- * Reconcile every still-pending top-up for a user against Kashier. Self-heals
- * cases where the redirect AND webhook both failed to settle a paid top-up.
- * Returns how many were newly credited.
- */
 export async function reconcilePendingTopups(userId: string): Promise<number> {
-  await connectDB();
+  if (!isValidEntityId(userId)) return 0;
 
-  const pending = await WalletTransaction.find({
-    userId: new Types.ObjectId(userId),
-    type: "topup",
-    status: "pending",
-    kashierSessionId: { $exists: true, $ne: "" },
-  })
-    .select("_id")
-    .lean<{ _id: Types.ObjectId }[]>();
+  const pending = await prisma.walletTransaction.findMany({
+    where: {
+      userId,
+      type: "topup",
+      status: "pending",
+      kashierSessionId: { not: null },
+    },
+    select: { id: true, kashierSessionId: true },
+  });
 
   let credited = 0;
   for (const t of pending) {
-    const outcome = await verifyAndSettleTopup(String(t._id), userId);
+    if (!t.kashierSessionId) continue;
+    const outcome = await verifyAndSettleTopup(t.id, userId);
     if (outcome === "paid") credited += 1;
   }
   return credited;
 }
 
-/**
- * Release wallet reservations for the user's in-flight payments that have
- * been stuck in `wallet_reserved` / `kashier_pending` for longer than
- * `maxAgeMinutes`. Verifies against Kashier before releasing so a genuinely
- * paid session is still captured. Returns the count of reservations released.
- */
 export async function reconcileStaleReservations(
   userId: string,
   maxAgeMinutes = 30,
 ): Promise<{ released: number; settled: number }> {
-  await connectDB();
+  if (!isValidEntityId(userId)) return { released: 0, settled: 0 };
 
   const cutoff = new Date(Date.now() - maxAgeMinutes * 60 * 1000);
-  const stale = await Payment.find({
-    userId: new Types.ObjectId(userId),
-    overallStatus: { $in: ["wallet_reserved", "kashier_pending"] },
-    createdAt: { $lt: cutoff },
-  }).select("_id bookingId");
+  const stale = await prisma.payment.findMany({
+    where: {
+      userId,
+      overallStatus: { in: ["wallet_reserved", "kashier_pending"] },
+      createdAt: { lt: cutoff },
+    },
+    select: { id: true, bookingId: true },
+  });
 
   let released = 0;
   let settled = 0;
   for (const p of stale) {
-    const outcome = await verifyAndSettleBooking(String(p.bookingId), userId);
+    const outcome = await verifyAndSettleBooking(p.bookingId, userId);
     if (outcome === "paid") settled += 1;
     else if (outcome === "failed") released += 1;
   }

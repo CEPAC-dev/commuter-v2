@@ -1,9 +1,8 @@
-import { Types } from "mongoose";
 import { NextResponse } from "next/server";
 import { adminAuth } from "@/lib/middleware/adminAuth";
-import { connectDB } from "@/lib/db/mongoose";
+import { prisma } from "@/lib/db/prisma";
+import { isValidEntityId } from "@/lib/db/ids";
 import { validateChatReportReviewInput } from "@/lib/chatReports";
-import { ChatReport } from "@/models/ChatReport";
 
 interface RouteContext {
   params: Promise<{ id: string }>;
@@ -14,7 +13,7 @@ export async function PATCH(req: Request, { params }: RouteContext) {
   if (!authorization.authorized) return authorization.response;
 
   const { id } = await params;
-  if (!Types.ObjectId.isValid(id)) {
+  if (!isValidEntityId(id)) {
     return NextResponse.json(
       { errorCode: "REPORT_NOT_FOUND", error: "Chat report not found." },
       { status: 404 },
@@ -46,34 +45,39 @@ export async function PATCH(req: Request, { params }: RouteContext) {
     );
   }
 
-  await connectDB();
-  const updated = await ChatReport.findOneAndUpdate(
-    { _id: id, status: "open" },
-    {
-      $set: {
-        status: validated.status,
-        adminNote: validated.adminNote,
-        reviewedBy: authorization.userId,
-        reviewedAt: new Date(),
-      },
+  const now = new Date();
+  const updated = await prisma.chatReport.updateMany({
+    where: { id, status: "open" },
+    data: {
+      status: validated.status,
+      adminNote: validated.adminNote,
+      reviewedById: authorization.userId,
+      reviewedAt: now,
     },
-    { returnDocument: "after", runValidators: true },
-  )
-    .select("_id status adminNote reviewedAt")
-    .lean();
-  if (updated) {
+  });
+  if (updated.count === 1) {
+    const row = await prisma.chatReport.findUniqueOrThrow({
+      where: { id },
+      select: { id: true, status: true, adminNote: true, reviewedAt: true },
+    });
     return NextResponse.json({
-      id: String(updated._id),
-      status: updated.status,
-      adminNote: updated.adminNote ?? "",
-      reviewedAt: updated.reviewedAt,
+      id: row.id,
+      status: row.status,
+      adminNote: row.adminNote ?? "",
+      reviewedAt: row.reviewedAt,
     });
   }
 
-  const exists = await ChatReport.exists({ _id: id });
+  const exists = await prisma.chatReport.findUnique({
+    where: { id },
+    select: { id: true },
+  });
   return exists
     ? NextResponse.json(
-        { errorCode: "REPORT_NOT_OPEN", error: "This report has already been reviewed." },
+        {
+          errorCode: "REPORT_NOT_OPEN",
+          error: "This report has already been reviewed.",
+        },
         { status: 409 },
       )
     : NextResponse.json(

@@ -1,9 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { adminAuth } from "@/lib/middleware/adminAuth";
-import { connectDB } from "@/lib/db/mongoose";
-import { User } from "@/models/User";
-import { ReferralAuditLog } from "@/models/ReferralAuditLog";
-import { Types } from "mongoose";
+import { prisma } from "@/lib/db/prisma";
+import { isValidEntityId, newEntityId } from "@/lib/db/ids";
 
 export async function PATCH(
   req: NextRequest,
@@ -13,7 +11,7 @@ export async function PATCH(
   if (!auth.authorized) return auth.response;
 
   const { id } = await params;
-  if (!Types.ObjectId.isValid(id)) {
+  if (!isValidEntityId(id)) {
     return NextResponse.json({ error: "Invalid user ID." }, { status: 400 });
   }
 
@@ -31,53 +29,64 @@ export async function PATCH(
     );
   }
 
-  await connectDB();
-
-  const existingUser = await User.findById(id)
-    .select("referralUnlimited")
-    .lean<{ referralUnlimited?: boolean }>();
+  const existingUser = await prisma.user.findUnique({
+    where: { id },
+    select: { id: true, referralUnlimited: true },
+  });
   if (!existingUser) {
     return NextResponse.json({ error: "User not found." }, { status: 404 });
   }
 
-  const user = await User.findByIdAndUpdate(
-    id,
-    { $set: { referralUnlimited: body.unlimited } },
-    { returnDocument: "after" },
-  ).select("_id userNumber name role phone referralUnlimited");
-
-  if (!user) {
-    return NextResponse.json({ error: "User not found." }, { status: 404 });
-  }
+  const user = await prisma.user.update({
+    where: { id },
+    data: { referralUnlimited: body.unlimited },
+    select: {
+      id: true,
+      userNumber: true,
+      name: true,
+      role: true,
+      phone: true,
+      referralUnlimited: true,
+    },
+  });
 
   let auditWarning: string | undefined;
   if (Boolean(existingUser.referralUnlimited) !== body.unlimited) {
     try {
-      const admin = await User.findById(auth.userId).select("name userNumber phone").lean();
-      await ReferralAuditLog.create({
-        eventType: body.unlimited ? "unlimited_activated" : "unlimited_deactivated",
-        actorId: auth.userId,
-        targetUserId: user._id,
-        actorSnapshot: {
-          name: admin?.name ?? "Unknown admin",
-          userNumber: admin?.userNumber ?? null,
-          phone: admin?.phone ?? "",
-        },
-        targetSnapshot: {
-          name: user.name ?? "Unknown user",
-          userNumber: user.userNumber ?? null,
-          phone: user.phone ?? "",
+      const admin = await prisma.user.findUnique({
+        where: { id: auth.userId },
+        select: { name: true, userNumber: true, phone: true },
+      });
+      await prisma.referralAuditLog.create({
+        data: {
+          id: newEntityId(),
+          eventType: body.unlimited
+            ? "unlimited_activated"
+            : "unlimited_deactivated",
+          actorId: auth.userId,
+          targetUserId: user.id,
+          actorSnapshot: {
+            name: admin?.name ?? "Unknown admin",
+            userNumber: admin?.userNumber ?? null,
+            phone: admin?.phone ?? "",
+          },
+          targetSnapshot: {
+            name: user.name ?? "Unknown user",
+            userNumber: user.userNumber ?? null,
+            phone: user.phone ?? "",
+          },
         },
       });
     } catch (error) {
       console.error("Referral unlimited audit log failed:", error);
-      auditWarning = "Unlimited Referral changed, but the history entry could not be saved.";
+      auditWarning =
+        "Unlimited Referral changed, but the history entry could not be saved.";
     }
   }
 
   return NextResponse.json({
     data: {
-      id: String(user._id),
+      id: user.id,
       referralUnlimited: Boolean(user.referralUnlimited),
       ...(auditWarning ? { auditWarning } : {}),
     },

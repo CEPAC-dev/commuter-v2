@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
-import { connectDB } from "@/lib/db/mongoose";
+import { prisma } from "@/lib/db/prisma";
+import { isValidEntityId } from "@/lib/db/ids";
 import { getSession } from "@/lib/auth/session";
 import {
   getActiveVerificationMethod,
@@ -7,7 +8,6 @@ import {
   isPlausibleSecurityAnswer,
 } from "@/lib/auth/securityQuestion";
 import { isValidSecurityQuestionId } from "@/lib/config/verification";
-import { User } from "@/models/User";
 import { validateMutationRequest } from "@/lib/security/request";
 import { enforceRateLimit } from "@/lib/security/rateLimit";
 
@@ -16,7 +16,7 @@ export async function POST(req: NextRequest) {
   if (invalidRequest) return invalidRequest;
 
   const session = await getSession();
-  if (!session)
+  if (!session || !isValidEntityId(session.userId))
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
 
   const limited = await enforceRateLimit(req, "security-question-setup", {
@@ -40,7 +40,6 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    await connectDB();
     if ((await getActiveVerificationMethod()) !== "security_question") {
       return NextResponse.json(
         { error: "Security-question verification is not enabled." },
@@ -49,22 +48,21 @@ export async function POST(req: NextRequest) {
     }
 
     const securityAnswerHash = await hashSecurityAnswer(securityAnswer);
-    const result = await User.updateOne(
-      forceReset === true
-        ? { _id: session.userId, resetPassword: true }
-        : {
-            _id: session.userId,
-            $or: [
-              { securityQuestionId: null },
-              { securityQuestionId: { $exists: false } },
-              { securityAnswerHash: null },
-              { securityAnswerHash: { $exists: false } },
-            ],
-          },
-      { $set: { securityQuestionId, securityAnswerHash } },
-    );
+    const result = await prisma.user.updateMany({
+      where:
+        forceReset === true
+          ? { id: session.userId, resetPassword: true }
+          : {
+              id: session.userId,
+              OR: [
+                { securityQuestionId: null },
+                { securityAnswerHash: null },
+              ],
+            },
+      data: { securityQuestionId, securityAnswerHash },
+    });
 
-    if (result.matchedCount === 0) {
+    if (result.count === 0) {
       return NextResponse.json(
         { error: "A security question is already set for this account." },
         { status: 409 },

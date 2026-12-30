@@ -1,38 +1,46 @@
 import { createHash, timingSafeEqual } from "node:crypto";
 import { NextRequest, NextResponse } from "next/server";
-import { Types } from "mongoose";
 import { getSession } from "@/lib/auth/session";
-import { connectDB } from "@/lib/db/mongoose";
+import { prisma } from "@/lib/db/prisma";
+import { isValidEntityId, newEntityId } from "@/lib/db/ids";
 import { enforceRateLimit } from "@/lib/security/rateLimit";
 import { validateMutationRequest } from "@/lib/security/request";
-import { SupportConversation } from "@/models/SupportConversation";
-import { SupportMessage } from "@/models/SupportMessage";
 
 interface RouteContext {
   params: Promise<{ id: string }>;
 }
 
 type ConversationAccess = {
-  _id: Types.ObjectId;
-  userId: Types.ObjectId | null;
-  guestAccessTokenHash?: string | null;
+  id: string;
+  userId: string | null;
+  guestAccessTokenHash: string | null;
   status: string;
-  adminLastReadAt?: Date | null;
+  customerLastReadAt: Date | null;
+  adminLastReadAt: Date | null;
 };
 
 async function loadAccessibleConversation(
   id: string,
   request: Request,
 ): Promise<{ conversation: ConversationAccess; userId: string | null } | null> {
-  if (!Types.ObjectId.isValid(id)) return null;
+  if (!isValidEntityId(id)) return null;
   const session = await getSession();
   if (session?.role === "admin") return null;
-  const conversation = await SupportConversation.findById(id)
-    .select("+guestAccessTokenHash")
-    .lean<ConversationAccess | null>();
+
+  const conversation = await prisma.supportConversation.findUnique({
+    where: { id },
+    select: {
+      id: true,
+      userId: true,
+      guestAccessTokenHash: true,
+      status: true,
+      customerLastReadAt: true,
+      adminLastReadAt: true,
+    },
+  });
   if (!conversation) return null;
 
-  if (session && String(conversation.userId) === session.userId) {
+  if (session && conversation.userId === session.userId) {
     return { conversation, userId: session.userId };
   }
 
@@ -54,32 +62,36 @@ async function loadAccessibleConversation(
 
 export async function GET(request: Request, { params }: RouteContext) {
   const { id } = await params;
-  await connectDB();
   const access = await loadAccessibleConversation(id, request);
   if (!access) {
-    return NextResponse.json({ error: "Conversation not found." }, { status: 404 });
+    return NextResponse.json(
+      { error: "Conversation not found." },
+      { status: 404 },
+    );
   }
 
-  const messages = await SupportMessage.find({
-    conversationId: access.conversation._id,
-  })
-    .sort({ createdAt: -1 })
-    .lean();
+  const messages = await prisma.supportMessage.findMany({
+    where: { conversationId: access.conversation.id },
+    orderBy: { createdAt: "desc" },
+  });
   const latestSupportMessage = messages.find(
     (message) => message.senderRole === "admin" || message.senderRole === "system",
   );
-  if (latestSupportMessage) {
-    await SupportConversation.updateOne(
-      { _id: access.conversation._id },
-      { $max: { customerLastReadAt: latestSupportMessage.createdAt } },
-    );
+  if (
+    latestSupportMessage &&
+    (!access.conversation.customerLastReadAt ||
+      latestSupportMessage.createdAt > access.conversation.customerLastReadAt)
+  ) {
+    await prisma.supportConversation.update({
+      where: { id: access.conversation.id },
+      data: { customerLastReadAt: latestSupportMessage.createdAt },
+    });
   }
-  const adminLastReadAt =
-    access.conversation.adminLastReadAt?.getTime() ?? 0;
+  const adminLastReadAt = access.conversation.adminLastReadAt?.getTime() ?? 0;
 
   return NextResponse.json({
     data: messages.reverse().map((message) => ({
-      id: String(message._id),
+      id: message.id,
       senderRole: message.senderRole,
       eventType: message.eventType,
       status: message.status,
@@ -106,7 +118,10 @@ export async function POST(request: NextRequest, { params }: RouteContext) {
   try {
     body = await request.json();
   } catch {
-    return NextResponse.json({ error: "Invalid request body." }, { status: 400 });
+    return NextResponse.json(
+      { error: "Invalid request body." },
+      { status: 400 },
+    );
   }
 
   const text = typeof body.text === "string" ? body.text.trim() : "";
@@ -117,33 +132,36 @@ export async function POST(request: NextRequest, { params }: RouteContext) {
     );
   }
 
-  await connectDB();
   const access = await loadAccessibleConversation(id, request);
   if (!access) {
-    return NextResponse.json({ error: "Conversation not found." }, { status: 404 });
+    return NextResponse.json(
+      { error: "Conversation not found." },
+      { status: 404 },
+    );
   }
 
-  const created = await SupportMessage.create({
-    conversationId: access.conversation._id,
-    senderId: access.userId,
-    senderRole: "customer",
-    text,
-  });
-  await SupportConversation.updateOne(
-    { _id: access.conversation._id },
-    {
-      $set: {
-        status: "open",
-        lastMessage: text.slice(0, 240),
-        lastMessageAt: created.createdAt,
-      },
+  const created = await prisma.supportMessage.create({
+    data: {
+      id: newEntityId(),
+      conversationId: access.conversation.id,
+      senderId: access.userId,
+      senderRole: "customer",
+      text,
     },
-  );
+  });
+  await prisma.supportConversation.update({
+    where: { id: access.conversation.id },
+    data: {
+      status: "open",
+      lastMessage: text.slice(0, 240),
+      lastMessageAt: created.createdAt,
+    },
+  });
 
   return NextResponse.json(
     {
       data: {
-        id: String(created._id),
+        id: created.id,
         senderRole: created.senderRole,
         text: created.text,
         createdAt: created.createdAt,

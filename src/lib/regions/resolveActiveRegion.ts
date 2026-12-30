@@ -1,5 +1,6 @@
 import "server-only";
-import { connectDB } from "@/lib/db/mongoose";
+import { prisma } from "@/lib/db/prisma";
+import { isValidEntityId } from "@/lib/db/ids";
 import {
   DEFAULT_REGION,
   getRegionBySlug,
@@ -10,8 +11,6 @@ import {
   type RegionCode,
   type RegionConfig,
 } from "@/lib/config/regions";
-import { User } from "@/models/User";
-import { OperatingCity } from "@/models/OperatingCity";
 import {
   capitalCityCode,
   ensureOperatingCitySeed,
@@ -62,34 +61,37 @@ export async function resolveActiveRegion({
   if (requested && !requestedCode) {
     throw new RegionAccessError(400, "Invalid region.");
   }
+  if (!isValidEntityId(userId)) {
+    throw new RegionAccessError(403, "Region access denied.");
+  }
 
-  await connectDB();
-  const user = await User.findById(userId)
-    .select("role region defaultRegionCode defaultCityCode allowedRegionCodes")
-    .lean<{
-      role?: string;
-      region?: unknown;
-      defaultRegionCode?: unknown;
-      defaultCityCode?: unknown;
-      allowedRegionCodes?: unknown;
-    }>();
+  const user = await prisma.user.findUnique({
+    where: { id: userId },
+    select: {
+      role: true,
+      region: true,
+      defaultRegionCode: true,
+      defaultCityCode: true,
+      allowedRegionCodes: true,
+    },
+  });
   if (!user) throw new RegionAccessError(403, "Region access denied.");
 
   const configuredAllowed = Array.isArray(user.allowedRegionCodes)
-    ? [...new Set(
-        user.allowedRegionCodes
-          .filter(isRegionKey)
-          .map((code) => normalizeRegion(code)),
-      )]
+    ? [
+        ...new Set(
+          user.allowedRegionCodes
+            .filter(isRegionKey)
+            .map((code) => normalizeRegion(code)),
+        ),
+      ]
     : [];
   const defaultRegionCode = isRegionKey(user.defaultRegionCode)
     ? normalizeRegion(user.defaultRegionCode)
     : isRegionKey(user.region)
       ? normalizeRegion(user.region)
       : DEFAULT_REGION;
-  // Initial rollout policy: admins without explicit assignments access all
-  // active regions. Legacy passengers/drivers without assignments inherit
-  // their default region so existing accounts remain usable.
+
   const allowedRegionCodes =
     user.role === "admin" && configuredAllowed.length === 0
       ? [...REGION_CODES]
@@ -109,33 +111,63 @@ export async function resolveActiveRegion({
     throw new RegionAccessError(403, "Region access denied.");
   }
 
-  if (!(await OperatingCity.exists({ regionCode: activeCode }))) {
+  const hasRegionCity = await prisma.operatingCity.findFirst({
+    where: { regionCode: activeCode },
+    select: { id: true },
+  });
+  if (!hasRegionCity) {
     await ensureOperatingCitySeed();
   }
-  const requestedCityCode = requestedCity?.trim().toLowerCase() ||
+
+  const requestedCityCode =
+    requestedCity?.trim().toLowerCase() ||
     (typeof user.defaultCityCode === "string" ? user.defaultCityCode : null);
+
   const savedCity = requestedCityCode
-    ? await OperatingCity.findOne({
-          regionCode: activeCode,
-          cityCode: requestedCityCode,
-        }).lean()
+    ? await prisma.operatingCity.findUnique({
+        where: {
+          regionCode_cityCode: {
+            regionCode: activeCode,
+            cityCode: requestedCityCode,
+          },
+        },
+      })
     : null;
+
   if (requestedCity && !savedCity) {
     throw new RegionAccessError(400, "Invalid City/State for this Region.");
   }
   if (savedCity && !savedCity.active && !allowInactiveCity) {
     throw new RegionAccessError(403, "The selected City/State is inactive.");
   }
+
   const city =
     (savedCity && (savedCity.active || allowInactiveCity) ? savedCity : null) ??
-    (await OperatingCity.findOne({
-      regionCode: activeCode,
-      isCapital: true,
-      ...(allowInactiveCity ? {} : { active: true }),
-    }).lean());
+    (await prisma.operatingCity.findFirst({
+      where: {
+        regionCode: activeCode,
+        isCapital: true,
+        ...(allowInactiveCity ? {} : { active: true }),
+      },
+    }));
+
   if (!city) {
     throw new RegionAccessError(403, "No active City/State is configured.");
   }
+
+  const mapCenter = { lat: city.mapCenterLat, lng: city.mapCenterLng };
+  const cityBounds =
+    city.boundsMinLat !== null &&
+    city.boundsMaxLat !== null &&
+    city.boundsMinLng !== null &&
+    city.boundsMaxLng !== null
+      ? {
+          minLat: city.boundsMinLat,
+          maxLat: city.boundsMaxLat,
+          minLng: city.boundsMinLng,
+          maxLng: city.boundsMaxLng,
+        }
+      : REGIONS[activeCode].map.bounds;
 
   return {
     code: activeCode,
@@ -144,9 +176,9 @@ export async function resolveActiveRegion({
       timezone: city.timezone,
       map: {
         ...REGIONS[activeCode].map,
-        defaultCenter: city.mapCenter,
+        defaultCenter: mapCenter,
         defaultZoom: city.mapZoom,
-        bounds: city.bounds ?? REGIONS[activeCode].map.bounds,
+        bounds: cityBounds,
       },
     },
     allowedRegionCodes: effectiveAllowedRegionCodes,
@@ -155,7 +187,7 @@ export async function resolveActiveRegion({
       name: city.name,
       nameAr: city.nameAr,
       timezone: city.timezone,
-      mapCenter: city.mapCenter,
+      mapCenter,
       mapZoom: city.mapZoom,
       active: city.active,
     },

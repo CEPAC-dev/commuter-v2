@@ -1,13 +1,14 @@
 import { NextRequest, NextResponse } from "next/server";
-import { Types } from "mongoose";
 import { adminAuth } from "@/lib/middleware/adminAuth";
 import { PERMISSIONS } from "@/lib/auth/permissions";
-import { connectDB } from "@/lib/db/mongoose";
+import { prisma, withTx } from "@/lib/db/prisma";
+import { isValidEntityId, newEntityId } from "@/lib/db/ids";
+import { mapStationToDto } from "@/lib/mappers/dto";
+import {
+  mapStationSuggestionToDto,
+  nextStationObjectIdForCity,
+} from "@/lib/repositories/catalog.repo";
 import { createNotification } from "@/lib/notifications/createNotification";
-import { nextSequence, Counter } from "@/models/Counter";
-import { Station } from "@/models/Station";
-import { StationAuditLog } from "@/models/StationAuditLog";
-import { StationSuggestion } from "@/models/StationSuggestion";
 import { findZoneAtPoint, getZoneName } from "@/lib/geo/zones";
 import { loadServiceZones } from "@/lib/geo/zones.server";
 
@@ -43,22 +44,23 @@ export async function GET(req: NextRequest, { params }: RouteContext) {
   if (!auth.authorized) return auth.response;
 
   const { id } = await params;
-  if (!Types.ObjectId.isValid(id)) {
+  if (!isValidEntityId(id)) {
     return NextResponse.json({ error: "Invalid request id." }, { status: 400 });
   }
-  await connectDB();
-  const request = await StationSuggestion.findOne({
-    _id: id,
-    regionCode: auth.region.code,
-    cityCode: auth.region.cityCode,
-  }).lean();
+  const request = await prisma.stationSuggestion.findFirst({
+    where: {
+      id,
+      regionCode: auth.region.code,
+      cityCode: auth.region.cityCode,
+    },
+  });
   if (!request) {
     return NextResponse.json(
       { error: "Station suggestion request not found." },
       { status: 404 },
     );
   }
-  return NextResponse.json({ request });
+  return NextResponse.json({ request: mapStationSuggestionToDto(request) });
 }
 
 export async function PATCH(req: NextRequest, { params }: RouteContext) {
@@ -70,7 +72,7 @@ export async function PATCH(req: NextRequest, { params }: RouteContext) {
   if (!auth.authorized) return auth.response;
 
   const { id } = await params;
-  if (!Types.ObjectId.isValid(id)) {
+  if (!isValidEntityId(id)) {
     return NextResponse.json({ error: "Invalid request id." }, { status: 400 });
   }
   let body: Record<string, unknown>;
@@ -88,11 +90,12 @@ export async function PATCH(req: NextRequest, { params }: RouteContext) {
     );
   }
 
-  await connectDB();
-  const suggestion = await StationSuggestion.findOne({
-    _id: id,
-    regionCode: auth.region.code,
-    cityCode: auth.region.cityCode,
+  const suggestion = await prisma.stationSuggestion.findFirst({
+    where: {
+      id,
+      regionCode: auth.region.code,
+      cityCode: auth.region.cityCode,
+    },
   });
   if (!suggestion) {
     return NextResponse.json(
@@ -115,31 +118,31 @@ export async function PATCH(req: NextRequest, { params }: RouteContext) {
       typeof body.rejectionReason === "string"
         ? body.rejectionReason.trim().slice(0, 400)
         : "";
-    const rejected = await StationSuggestion.findOneAndUpdate(
-      {
-        _id: id,
+    const claimed = await prisma.stationSuggestion.updateMany({
+      where: {
+        id,
         regionCode: auth.region.code,
         cityCode: auth.region.cityCode,
         status: "pending",
       },
-      {
-        $set: {
-          status: "rejected",
-          reviewedBy: auth.userId,
-          reviewedAt,
-          rejectionReason,
-        },
+      data: {
+        status: "rejected",
+        reviewedById: auth.userId,
+        reviewedAt,
+        rejectionReason,
       },
-      { returnDocument: "after" },
-    );
-    if (!rejected) {
+    });
+    if (claimed.count !== 1) {
       return NextResponse.json(
         { error: "This request was already reviewed." },
         { status: 409 },
       );
     }
+    const rejected = await prisma.stationSuggestion.findUniqueOrThrow({
+      where: { id },
+    });
     await createNotification({
-      userId: String(rejected.requesterId),
+      userId: rejected.requesterId,
       type: "station_suggestion_reviewed",
       title: `Station suggestion #${rejected.requestNumber} was not approved`,
       body: rejectionReason
@@ -151,7 +154,7 @@ export async function PATCH(req: NextRequest, { params }: RouteContext) {
         : "راجع فريق العمليات اقتراح المحطة ولم يوافق عليه.",
       data: { requestNumber: rejected.requestNumber, status: "rejected" },
     });
-    return NextResponse.json({ request: rejected });
+    return NextResponse.json({ request: mapStationSuggestionToDto(rejected) });
   }
 
   const stationInput =
@@ -161,10 +164,7 @@ export async function PATCH(req: NextRequest, { params }: RouteContext) {
   const lat = stationInput?.lat;
   const lng = stationInput?.lng;
   const stationType = stationInput?.stationType;
-  const zones = await loadServiceZones(
-    auth.region.code,
-    auth.region.cityCode,
-  );
+  const zones = await loadServiceZones(auth.region.code, auth.region.cityCode);
   const finalZoneName =
     validCoordinate(lat, -90, 90) && validCoordinate(lng, -180, 180)
       ? getZoneName(findZoneAtPoint([lng, lat], zones))
@@ -190,127 +190,102 @@ export async function PATCH(req: NextRequest, { params }: RouteContext) {
     );
   }
 
-  const locked = await StationSuggestion.findOneAndUpdate(
-    {
-      _id: id,
-      regionCode: auth.region.code,
-      cityCode: auth.region.cityCode,
-      status: "pending",
-    },
-    {
-      $set: {
-        status: "processing",
-        reviewedBy: auth.userId,
-        reviewedAt,
-      },
-    },
-    { returnDocument: "after" },
-  );
-  if (!locked) {
-    return NextResponse.json(
-      { error: "This request was already reviewed." },
-      { status: 409 },
-    );
-  }
-
-  const maximumStation = await Station.findOne({
-    regionCode: auth.region.code,
-    cityCode: auth.region.cityCode,
-  })
-    .sort({ objectId: -1 })
-    .select("objectId")
-    .lean<{ objectId?: number } | null>();
-  await Counter.updateOne(
-    { _id: "station-object-id" },
-    { $max: { value: maximumStation?.objectId ?? 0 } },
-    { upsert: true },
-  );
-  const objectId = await nextSequence("station-object-id");
-  let stationId: Types.ObjectId | null = null;
-  let stationName = "";
-  let auditLogId: Types.ObjectId | null = null;
-  let approved: typeof suggestion | null = null;
+  let approvedResult;
   try {
-    const station = await Station.create({
-      objectId,
-      sourceObjectId: objectId,
-      sourceKind: "manual",
-      name: String(stationInput.name ?? "").trim(),
-      direction: String(stationInput.direction ?? "").trim(),
-      zones: finalZoneName,
-      description: suggestion.description,
-      landmark: String(stationInput.landmark ?? "").trim(),
-      stationType,
-      lat,
-      lng,
-      active: true,
-      regionCode: suggestion.regionCode,
-      cityCode: suggestion.cityCode ?? auth.region.cityCode,
-    });
-    stationId = station._id;
-    stationName = station.name;
-    const auditLog = await StationAuditLog.create({
-      action: "manual_create",
-      regionCode: suggestion.regionCode,
-      cityCode: suggestion.cityCode ?? auth.region.cityCode,
-      actorId: auth.userId,
-      stationId: station._id,
-      metadata: { objectId, after: station.toObject() },
-    });
-    auditLogId = auditLog._id;
-    approved = await StationSuggestion.findOneAndUpdate(
-      {
-        _id: id,
-        regionCode: auth.region.code,
-        cityCode: auth.region.cityCode,
-        status: "processing",
-        reviewedBy: auth.userId,
-      },
-      {
-        $set: {
+    approvedResult = await withTx(async (tx) => {
+      const claimed = await tx.stationSuggestion.updateMany({
+        where: {
+          id,
+          regionCode: auth.region.code,
+          cityCode: auth.region.cityCode,
+          status: "pending",
+        },
+        data: {
+          status: "processing",
+          reviewedById: auth.userId,
+          reviewedAt,
+        },
+      });
+      if (claimed.count !== 1) {
+        throw new Error("ALREADY_REVIEWED");
+      }
+
+      const cityCode = suggestion.cityCode ?? auth.region.cityCode;
+      const objectId = await nextStationObjectIdForCity(
+        suggestion.regionCode,
+        cityCode,
+        tx,
+      );
+
+      const station = await tx.station.create({
+        data: {
+          id: newEntityId(),
+          objectId,
+          sourceObjectId: objectId,
+          sourceKind: "manual",
+          name: String(stationInput.name ?? "").trim(),
+          direction: String(stationInput.direction ?? "").trim(),
+          zones: finalZoneName,
+          description: suggestion.description,
+          landmark: String(stationInput.landmark ?? "").trim(),
+          stationType,
+          lat,
+          lng,
+          active: true,
+          regionCode: suggestion.regionCode,
+          cityCode,
+        },
+      });
+
+      await tx.stationAuditLog.create({
+        data: {
+          id: newEntityId(),
+          action: "manual_create",
+          regionCode: suggestion.regionCode,
+          cityCode,
+          actorId: auth.userId,
+          stationId: station.id,
+          metadata: {
+            objectId,
+            after: JSON.parse(JSON.stringify(mapStationToDto(station))),
+          },
+        },
+      });
+
+      const approved = await tx.stationSuggestion.update({
+        where: { id },
+        data: {
           status: "approved",
-          stationId: station._id,
+          stationId: station.id,
           reviewedAt: new Date(),
         },
-      },
-      { returnDocument: "after" },
-    );
-    if (!approved) {
-      throw new Error("Could not complete the station suggestion approval.");
-    }
+      });
+
+      return { approved, station };
+    });
   } catch (error) {
-    if (stationId) await Station.deleteOne({ _id: stationId });
-    if (auditLogId) {
-      await StationAuditLog.deleteOne({ _id: auditLogId });
+    if (error instanceof Error && error.message === "ALREADY_REVIEWED") {
+      return NextResponse.json(
+        { error: "This request was already reviewed." },
+        { status: 409 },
+      );
     }
-    await StationSuggestion.updateOne(
-      {
-        _id: id,
-        regionCode: auth.region.code,
-        cityCode: auth.region.cityCode,
-        status: "processing",
-        reviewedBy: auth.userId,
-      },
-      {
-        $set: { status: "pending" },
-        $unset: { reviewedBy: 1, reviewedAt: 1 },
-      },
-    );
     throw error;
   }
 
+  const { approved, station } = approvedResult;
   await createNotification({
-    userId: String(approved.requesterId),
+    userId: approved.requesterId,
     type: "station_suggestion_reviewed",
     title: `Station suggestion #${approved.requestNumber} approved`,
-    body: `Operations approved your suggestion and added ${stationName || "the new station"}.`,
+    body: `Operations approved your suggestion and added ${station.name || "the new station"}.`,
     titleAr: `تمت الموافقة على اقتراح المحطة رقم ${approved.requestNumber}`,
-    bodyAr: `وافق فريق العمليات على اقتراحك وأضاف ${stationName || "المحطة الجديدة"}.`,
+    bodyAr: `وافق فريق العمليات على اقتراحك وأضاف ${station.name || "المحطة الجديدة"}.`,
     data: {
       requestNumber: approved.requestNumber,
       status: "approved",
-      stationId: String(stationId),
+      stationId: station.id,
     },
   });
-  return NextResponse.json({ request: approved });
+  return NextResponse.json({ request: mapStationSuggestionToDto(approved) });
 }

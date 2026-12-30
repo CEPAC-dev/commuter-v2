@@ -1,10 +1,7 @@
 import ExcelJS from "exceljs";
 import JSZip from "jszip";
 import { NextRequest, NextResponse } from "next/server";
-import { connectDB } from "@/lib/db/mongoose";
-import { Trip } from "@/models/Trip";
-import { User } from "@/models/User";
-import { Station } from "@/models/Station";
+import { prisma } from "@/lib/db/prisma";
 import { fetchDirections } from "@/app/api/directions/route";
 import { adminAuth } from "@/lib/middleware/adminAuth";
 
@@ -13,13 +10,6 @@ export const runtime = "nodejs";
 
 // TODO: restrict to admin once dashboard exists
 // GET /api/admin/getPrivateRideRequests
-
-interface StopLike {
-  point?: { lat: number; lng: number };
-  alighting?: number;
-  boarding?: number;
-  waitingMinutes?: number;
-}
 
 interface Row {
   rideId: number;
@@ -102,6 +92,12 @@ function getTomorrowDate() {
   return `${year}-${month}-${day}`;
 }
 
+function extractStationId(station: unknown): number | null {
+  if (!station || typeof station !== "object") return null;
+  const raw = (station as { id?: unknown }).id;
+  return typeof raw === "number" && Number.isFinite(raw) ? raw : null;
+}
+
 export async function GET(req: NextRequest) {
   const auth = await adminAuth(
     undefined,
@@ -110,69 +106,60 @@ export async function GET(req: NextRequest) {
   );
   if (!auth.authorized) return auth.response;
 
-  await connectDB();
-
   const tomorrow = getTomorrowDate();
 
-  const trips = await Trip.find({
-    date: tomorrow,
-    regionCode: auth.region.code,
-    cityCode: auth.region.cityCode,
-    status: "submitted",
-    paymentStatus: "paid",
-    vehicleType: { $in: ["private_car", "taxi_private"] },
-  }).lean<
-    {
-      tripNumber: number;
-      userId: unknown;
-      pickup?: { lat: number; lng: number };
-      dropoff?: { lat: number; lng: number };
-      pickupStation?: { id: number };
-      dropoffStation?: { id: number };
-      stops?: StopLike[];
-      pickupTime: string;
-      arrivalTime: string;
-      vehicleType: string;
-      numberOfPassengers: number;
-    }[]
-  >();
+  const trips = await prisma.trip.findMany({
+    where: {
+      date: tomorrow,
+      regionCode: auth.region.code,
+      cityCode: auth.region.cityCode,
+      status: "submitted",
+      paymentStatus: "paid",
+      vehicleType: { in: ["private_car", "taxi_private"] },
+    },
+    include: {
+      stops: { orderBy: { idx: "asc" } },
+    },
+  });
 
-  const userIds = Array.from(new Set(trips.map((t) => String(t.userId))));
-  const users = await User.find({ _id: { $in: userIds } })
-    .select("userNumber")
-    .lean<{ _id: unknown; userNumber: number }[]>();
-  const userNumberMap = new Map(
-    users.map((u) => [String(u._id), u.userNumber]),
-  );
+  const userIds = Array.from(new Set(trips.map((t) => t.userId)));
+  const users =
+    userIds.length > 0
+      ? await prisma.user.findMany({
+          where: { id: { in: userIds } },
+          select: { id: true, userNumber: true },
+        })
+      : [];
+  const userNumberMap = new Map(users.map((u) => [u.id, u.userNumber]));
 
   const rows: Row[] = trips.map((trip) => {
     const s = trip.stops ?? [];
     return {
       rideId: trip.tripNumber,
-      passId: userNumberMap.get(String(trip.userId)) ?? null,
-      originNearestStationNo: trip.pickupStation?.id ?? null,
-      originLat: trip.pickup?.lat ?? null,
-      originLong: trip.pickup?.lng ?? null,
-      destinationNearestStationNo: trip.dropoffStation?.id ?? null,
-      destinationLat: trip.dropoff?.lat ?? null,
-      destinationLong: trip.dropoff?.lng ?? null,
-      stop1Lat: s[0]?.point?.lat ?? null,
-      stop1Long: s[0]?.point?.lng ?? null,
+      passId: userNumberMap.get(trip.userId) ?? null,
+      originNearestStationNo: extractStationId(trip.pickupStation),
+      originLat: trip.pickupLat ?? null,
+      originLong: trip.pickupLng ?? null,
+      destinationNearestStationNo: extractStationId(trip.dropoffStation),
+      destinationLat: trip.dropoffLat ?? null,
+      destinationLong: trip.dropoffLng ?? null,
+      stop1Lat: s[0]?.pointLat ?? null,
+      stop1Long: s[0]?.pointLng ?? null,
       stop1Alighting: s[0]?.alighting ?? null,
       stop1Boarding: s[0]?.boarding ?? null,
       stop1WaitingTime: s[0]?.waitingMinutes ?? null,
-      stop2Lat: s[1]?.point?.lat ?? null,
-      stop2Long: s[1]?.point?.lng ?? null,
+      stop2Lat: s[1]?.pointLat ?? null,
+      stop2Long: s[1]?.pointLng ?? null,
       stop2Alighting: s[1]?.alighting ?? null,
       stop2Boarding: s[1]?.boarding ?? null,
       stop2WaitingTime: s[1]?.waitingMinutes ?? null,
-      stop3Lat: s[2]?.point?.lat ?? null,
-      stop3Long: s[2]?.point?.lng ?? null,
+      stop3Lat: s[2]?.pointLat ?? null,
+      stop3Long: s[2]?.pointLng ?? null,
       stop3Alighting: s[2]?.alighting ?? null,
       stop3Boarding: s[2]?.boarding ?? null,
       stop3WaitingTime: s[2]?.waitingMinutes ?? null,
-      stop4Lat: s[3]?.point?.lat ?? null,
-      stop4Long: s[3]?.point?.lng ?? null,
+      stop4Lat: s[3]?.pointLat ?? null,
+      stop4Long: s[3]?.pointLng ?? null,
       stop4Alighting: s[3]?.alighting ?? null,
       stop4Boarding: s[3]?.boarding ?? null,
       stop4WaitingTime: s[3]?.waitingMinutes ?? null,
@@ -197,13 +184,22 @@ export async function GET(req: NextRequest) {
     ),
   );
 
-  const stations = await Station.find({
-    objectId: { $in: stationIds },
-    regionCode: auth.region.code,
-    cityCode: auth.region.cityCode,
-  })
-    .select("objectId name lat lng")
-    .lean<{ objectId: number; name: string; lat: number; lng: number }[]>();
+  const stations =
+    stationIds.length > 0
+      ? await prisma.station.findMany({
+          where: {
+            objectId: { in: stationIds },
+            regionCode: auth.region.code,
+            cityCode: auth.region.cityCode,
+          },
+          select: {
+            objectId: true,
+            name: true,
+            lat: true,
+            lng: true,
+          },
+        })
+      : [];
 
   const stationMap = new Map(
     stations.map((station) => [station.objectId, station]),

@@ -1,7 +1,31 @@
 import { createHash } from "crypto";
 import { NextRequest, NextResponse } from "next/server";
-import { connectDB } from "@/lib/db/mongoose";
-import { SecurityRateLimit } from "@/models/SecurityRateLimit";
+import { prisma } from "@/lib/db/prisma";
+
+async function incrementWindowCounter(
+  key: string,
+  expiresAt: Date,
+): Promise<{ count: number; expiresAt: Date }> {
+  const rows = await prisma.$queryRaw<Array<{ count: number; expires_at: Date }>>`
+    INSERT INTO public.security_rate_limits ("key", "count", "expires_at")
+    VALUES (${key}, 1, ${expiresAt})
+    ON CONFLICT ("key") DO UPDATE
+      SET "count" = CASE
+            WHEN public.security_rate_limits."expires_at" <= NOW() THEN 1
+            ELSE public.security_rate_limits."count" + 1
+          END,
+          "expires_at" = CASE
+            WHEN public.security_rate_limits."expires_at" <= NOW() THEN EXCLUDED."expires_at"
+            ELSE public.security_rate_limits."expires_at"
+          END
+    RETURNING "count", "expires_at"
+  `;
+  const row = rows[0];
+  return {
+    count: Number(row?.count ?? 1),
+    expiresAt: row?.expires_at ? new Date(row.expires_at) : expiresAt,
+  };
+}
 
 async function enforceLimitForKey(
   keyMaterial: string,
@@ -14,14 +38,9 @@ async function enforceLimitForKey(
     .update(`${keyMaterial}:${windowStart}`)
     .digest("hex");
 
-  await connectDB();
-  const record = await SecurityRateLimit.findOneAndUpdate(
-    { key },
-    {
-      $inc: { count: 1 },
-      $setOnInsert: { expiresAt: new Date(windowStart + options.windowMs) },
-    },
-    { returnDocument: "after", upsert: true, setDefaultsOnInsert: true },
+  const record = await incrementWindowCounter(
+    key,
+    new Date(windowStart + options.windowMs),
   );
 
   if (record.count <= options.limit) return null;
@@ -58,10 +77,7 @@ export async function enforceRateLimit(
   const clientAddress = forwarded || req.headers.get("x-real-ip")?.trim();
   // Never put every client behind a proxy into one shared lockout bucket.
   if (!clientAddress) return null;
-  return enforceLimitForKey(
-    `v2:${scope}:${clientAddress}`,
-    options,
-  );
+  return enforceLimitForKey(`v2:${scope}:${clientAddress}`, options);
 }
 
 export async function enforceRateLimitByIdentity(
@@ -71,11 +87,7 @@ export async function enforceRateLimitByIdentity(
   errorCode: string,
 ): Promise<NextResponse | null> {
   if (!identity) throw new TypeError("Rate-limit identity is required.");
-  return enforceLimitForKey(
-    `v3:${scope}:${identity}`,
-    options,
-    errorCode,
-  );
+  return enforceLimitForKey(`v3:${scope}:${identity}`, options, errorCode);
 }
 
 export async function incrementRateLimitCounterByIdentity(
@@ -86,14 +98,9 @@ export async function incrementRateLimitCounterByIdentity(
   if (!identity) throw new TypeError("Rate-limit identity is required.");
   const windowStart = Math.floor(Date.now() / windowMs) * windowMs;
   const key = identityWindowKey(scope, identity, windowMs);
-  await connectDB();
-  const record = await SecurityRateLimit.findOneAndUpdate(
-    { key },
-    {
-      $inc: { count: 1 },
-      $setOnInsert: { expiresAt: new Date(windowStart + windowMs) },
-    },
-    { returnDocument: "after", upsert: true, setDefaultsOnInsert: true },
+  const record = await incrementWindowCounter(
+    key,
+    new Date(windowStart + windowMs),
   );
   return record.count;
 }
@@ -105,12 +112,9 @@ export async function getRateLimitCounterByIdentity(
 ): Promise<number> {
   if (!identity) throw new TypeError("Rate-limit identity is required.");
   const key = identityWindowKey(scope, identity, windowMs);
-  await connectDB();
-  const record = await SecurityRateLimit.findOne({
-    key,
-    expiresAt: { $gt: new Date() },
-  })
-    .select("count")
-    .lean<{ count: number } | null>();
+  const record = await prisma.securityRateLimit.findFirst({
+    where: { key, expiresAt: { gt: new Date() } },
+    select: { count: true },
+  });
   return record?.count ?? 0;
 }

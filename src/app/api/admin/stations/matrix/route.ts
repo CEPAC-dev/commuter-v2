@@ -4,24 +4,12 @@ import {
   fetchDirectionsMatrix,
   isMatrixProvider,
 } from "@/app/api/directions/route";
-import { connectDB } from "@/lib/db/mongoose";
+import { prisma } from "@/lib/db/prisma";
 import { haversineKm } from "@/lib/geo/stations";
 import { adminAuth } from "@/lib/middleware/adminAuth";
-import { Station } from "@/models/Station";
 
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
-
-type StationRow = {
-  objectId: number;
-  lat: number;
-  lng: number;
-  name?: string;
-  zones?: string;
-  description?: string;
-  landmark?: string;
-  direction?: string;
-};
 
 function styleWorksheet(sheet: ExcelJS.Worksheet) {
   const border = {
@@ -104,14 +92,23 @@ export async function GET(req: NextRequest) {
       ? requestedDepartureTime
       : new Date().toISOString();
 
-  await connectDB();
-  const stations = await Station.find({
-    regionCode: auth.region.code,
-    cityCode: auth.region.cityCode,
-  })
-    .select("objectId lat lng name zones description landmark direction")
-    .sort({ objectId: 1 })
-    .lean<StationRow[]>();
+  const stations = await prisma.station.findMany({
+    where: {
+      regionCode: auth.region.code,
+      cityCode: auth.region.cityCode,
+    },
+    select: {
+      objectId: true,
+      lat: true,
+      lng: true,
+      name: true,
+      zones: true,
+      description: true,
+      landmark: true,
+      direction: true,
+    },
+    orderBy: { objectId: "asc" },
+  });
 
   if (stations.length === 0) {
     return NextResponse.json({ error: "No stations found." }, { status: 404 });
@@ -228,7 +225,7 @@ export async function GET(req: NextRequest) {
   styleMatrixWorksheet(timeSheet);
 
   const body = Buffer.from(await workbook.xlsx.writeBuffer());
-  return new NextResponse(body, {
+  return new NextResponse(new Uint8Array(body), {
     headers: {
       "Content-Type":
         "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",

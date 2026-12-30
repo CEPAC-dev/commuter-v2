@@ -1,11 +1,11 @@
 import { NextRequest, NextResponse } from "next/server";
-import { Types } from "mongoose";
 import { adminAuth } from "@/lib/middleware/adminAuth";
-import { connectDB } from "@/lib/db/mongoose";
-import { Station } from "@/models/Station";
-import { StationDataset } from "@/models/StationDataset";
-import { StationAuditLog } from "@/models/StationAuditLog";
+import { prisma } from "@/lib/db/prisma";
+import { isValidEntityId, newEntityId } from "@/lib/db/ids";
+import { mapStationDatasetToDto } from "@/lib/repositories/catalog.repo";
 import { diffStationDatasetDetailed } from "@/lib/stations/diffDataset";
+import type { StationDatasetRecord } from "@/lib/stations/validateGeoJson";
+import type { Prisma } from "@prisma/client";
 
 export async function GET(
   req: NextRequest,
@@ -24,16 +24,16 @@ export async function GET(
     );
   const region = auth.region;
   const { id } = await params;
-  if (!Types.ObjectId.isValid(id))
+  if (!isValidEntityId(id))
     return NextResponse.json({ error: "Invalid dataset id." }, { status: 400 });
-  await connectDB();
-  const dataset = await StationDataset.findOne({
-    _id: id,
-    regionCode: region.code,
-    cityCode: region.cityCode,
-  })
-    .select("+normalizedStations")
-    .lean();
+
+  const dataset = await prisma.stationDataset.findFirst({
+    where: {
+      id,
+      regionCode: region.code,
+      cityCode: region.cityCode,
+    },
+  });
   if (!dataset)
     return NextResponse.json({ error: "Dataset not found." }, { status: 404 });
   if (!["VALID", "PUBLISHED", "ARCHIVED"].includes(dataset.status)) {
@@ -42,40 +42,66 @@ export async function GET(
       { status: 409 },
     );
   }
-  const active = await Station.find({
-    regionCode: region.code,
-    cityCode: region.cityCode,
-    active: true,
-  })
-    .select(
-      "objectId name direction zones description landmark stationType lat lng",
-    )
-    .lean();
-  const diff = diffStationDatasetDetailed(dataset.normalizedStations, active);
-  await StationDataset.updateOne(
-    { _id: dataset._id, regionCode: region.code, cityCode: region.cityCode },
-    { $set: diff },
-  );
-  await StationAuditLog.create({
-    action: "preview",
-    regionCode: region.code,
-    cityCode: region.cityCode,
-    datasetVersionId: dataset._id,
-    actorId: auth.userId,
-    metadata: diff,
+
+  const active = await prisma.station.findMany({
+    where: {
+      regionCode: region.code,
+      cityCode: region.cityCode,
+      active: true,
+    },
+    select: {
+      objectId: true,
+      name: true,
+      direction: true,
+      zones: true,
+      description: true,
+      landmark: true,
+      stationType: true,
+      lat: true,
+      lng: true,
+    },
   });
+
+  const normalized = Array.isArray(dataset.normalizedStations)
+    ? (dataset.normalizedStations as unknown as StationDatasetRecord[])
+    : [];
+  const diff = diffStationDatasetDetailed(normalized, active);
+
+  await prisma.stationDataset.update({
+    where: { id: dataset.id },
+    data: {
+      newCount: diff.newCount,
+      updatedCount: diff.updatedCount,
+      removedCount: diff.removedCount,
+      unchangedCount: diff.unchangedCount,
+    },
+  });
+
+  await prisma.stationAuditLog.create({
+    data: {
+      id: newEntityId(),
+      action: "preview",
+      regionCode: region.code,
+      cityCode: region.cityCode,
+      datasetVersionId: dataset.id,
+      actorId: auth.userId,
+      metadata: diff as unknown as Prisma.InputJsonValue,
+    },
+  });
+
+  const dto = mapStationDatasetToDto(dataset);
   return NextResponse.json({
-    datasetId: String(dataset._id),
+    datasetId: dataset.id,
     regionCode: dataset.regionCode,
     cityCode: dataset.cityCode,
     version: dataset.version,
     status: dataset.status,
-    file: dataset.file,
+    file: dto.file,
     stationCount: dataset.stationCount,
     validCount: dataset.validCount,
     invalidCount: dataset.invalidCount,
-    errors: dataset.errors,
-    warnings: dataset.warnings,
+    errors: dto.errors,
+    warnings: dto.warnings,
     ...diff,
   });
 }

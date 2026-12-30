@@ -1,15 +1,13 @@
-import mongoose, { Types } from "mongoose";
 import { NextRequest, NextResponse } from "next/server";
-import { connectDB } from "@/lib/db/mongoose";
+import { prisma, withTx } from "@/lib/db/prisma";
+import { isValidEntityId, newEntityId } from "@/lib/db/ids";
+import { isPrismaUniqueViolation } from "@/lib/repositories/ledger.repo";
 import { getSession } from "@/lib/auth/session";
 import { enforceRateLimitByIdentity } from "@/lib/security/rateLimit";
 import {
   getRideIncidentReportDecision,
   type RideIncidentType,
 } from "@/lib/rideIncidentGuards";
-import { Ride } from "@/models/Ride";
-import { RideIncident } from "@/models/RideIncident";
-import { Trip } from "@/models/Trip";
 import { notifyRideIncidentCreated } from "@/lib/notifications/rideIncident";
 
 class IncidentConflictError extends Error {
@@ -19,15 +17,16 @@ class IncidentConflictError extends Error {
 }
 
 async function existingIncidentResponse(rideId: string) {
-  const incident = await RideIncident.findOne({ rideId, status: "open" })
-    .select("_id")
-    .lean();
+  const incident = await prisma.rideIncident.findFirst({
+    where: { rideId, status: "open" },
+    select: { id: true },
+  });
   return NextResponse.json(
     {
       success: false,
       errorCode: "ALREADY_REPORTED",
       error: "An incident is already open for this ride.",
-      incidentId: incident?._id?.toString() ?? null,
+      incidentId: incident?.id ?? null,
     },
     { status: 409 },
   );
@@ -52,7 +51,7 @@ export async function POST(
   }
 
   const { rideId } = await context.params;
-  if (!Types.ObjectId.isValid(rideId)) {
+  if (!isValidEntityId(rideId)) {
     return NextResponse.json(
       { success: false, error: "Ride not found" },
       { status: 404 },
@@ -70,10 +69,10 @@ export async function POST(
   }
 
   try {
-    await connectDB();
-    const ride = await Ride.findById(rideId)
-      .select("driverId status hasOpenIncident __v")
-      .lean();
+    const ride = await prisma.ride.findUnique({
+      where: { id: rideId },
+      select: { driverId: true, status: true, hasOpenIncident: true },
+    });
     if (!ride) {
       return NextResponse.json(
         { success: false, error: "Ride not found" },
@@ -82,7 +81,7 @@ export async function POST(
     }
 
     const decision = getRideIncidentReportDecision({
-      isAssignedDriver: ride.driverId?.toString() === session.userId,
+      isAssignedDriver: ride.driverId === session.userId,
       rideStatus: ride.status,
       hasOpenIncident: ride.hasOpenIncident === true,
       type: body.type,
@@ -130,73 +129,63 @@ export async function POST(
     );
     if (limited) return limited;
 
-    const dbSession = await mongoose.startSession();
-    let incidentId = "";
-    try {
-      await dbSession.withTransaction(async () => {
-        const currentRide = await Ride.findById(rideId)
-          .select("driverId status hasOpenIncident __v")
-          .session(dbSession)
-          .lean();
-        const currentDecision = currentRide
-          ? getRideIncidentReportDecision({
-              isAssignedDriver:
-                currentRide.driverId?.toString() === session.userId,
-              rideStatus: currentRide.status,
-              hasOpenIncident: currentRide.hasOpenIncident === true,
-              type: body.type,
-              note: body.note,
-            })
-          : { kind: "status_conflict" as const };
-        if (currentDecision.kind === "already_reported") {
-          throw new IncidentConflictError();
-        }
-        if (currentDecision.kind !== "allowed" || !currentRide) {
-          throw new IncidentConflictError();
-        }
-
-        const affectedTrips = await Trip.find({
-          rideId,
-          status: { $ne: "cancelled" },
-        })
-          .select("_id userId")
-          .session(dbSession)
-          .lean<{ _id: Types.ObjectId; userId: Types.ObjectId }[]>();
-        const versionFilter =
-          typeof currentRide.__v === "number"
-            ? { __v: currentRide.__v }
-            : { __v: { $exists: false } };
-        const updatedRide = await Ride.findOneAndUpdate(
-          {
-            _id: rideId,
-            driverId: session.userId,
-            status: { $in: ["confirmed", "active"] },
-            hasOpenIncident: { $ne: true },
-            ...versionFilter,
-          },
-          { $set: { hasOpenIncident: true }, $inc: { __v: 1 } },
-          { returnDocument: "after", session: dbSession },
-        ).lean();
-        if (!updatedRide) throw new IncidentConflictError();
-
-        const [created] = await RideIncident.create(
-          [
-            {
-              rideId: new Types.ObjectId(rideId),
-              driverId: new Types.ObjectId(session.userId),
-              type: body.type as RideIncidentType,
-              ...(currentDecision.note ? { note: currentDecision.note } : {}),
-              rideStatusAtReport: currentRide.status,
-              affectedTripIds: affectedTrips.map((trip) => trip._id),
-            },
-          ],
-          { session: dbSession },
-        );
-        incidentId = created._id.toString();
+    const incidentId = await withTx(async (tx) => {
+      const currentRide = await tx.ride.findUnique({
+        where: { id: rideId },
+        select: { driverId: true, status: true, hasOpenIncident: true },
       });
-    } finally {
-      await dbSession.endSession();
-    }
+      const currentDecision = currentRide
+        ? getRideIncidentReportDecision({
+            isAssignedDriver: currentRide.driverId === session.userId,
+            rideStatus: currentRide.status,
+            hasOpenIncident: currentRide.hasOpenIncident === true,
+            type: body.type,
+            note: body.note,
+          })
+        : { kind: "status_conflict" as const };
+      if (currentDecision.kind !== "allowed" || !currentRide) {
+        throw new IncidentConflictError();
+      }
+
+      const affectedTrips = await tx.trip.findMany({
+        where: { rideId, status: { not: "cancelled" } },
+        select: { id: true },
+      });
+
+      const updatedRide = await tx.ride.updateMany({
+        where: {
+          id: rideId,
+          driverId: session.userId,
+          status: { in: ["confirmed", "active"] },
+          hasOpenIncident: false,
+        },
+        data: { hasOpenIncident: true },
+      });
+      if (updatedRide.count !== 1) throw new IncidentConflictError();
+
+      const newId = newEntityId();
+      await tx.rideIncident.create({
+        data: {
+          id: newId,
+          rideId,
+          driverId: session.userId,
+          type: body.type as RideIncidentType,
+          note: currentDecision.note ?? null,
+          rideStatusAtReport: currentRide.status,
+          status: "open",
+        },
+      });
+      if (affectedTrips.length > 0) {
+        await tx.rideIncidentTrip.createMany({
+          data: affectedTrips.map((trip) => ({
+            incidentId: newId,
+            tripId: trip.id,
+            needsFollowUp: false,
+          })),
+        });
+      }
+      return newId;
+    });
 
     await notifyRideIncidentCreated(incidentId);
     return NextResponse.json(
@@ -204,18 +193,14 @@ export async function POST(
       { status: 201 },
     );
   } catch (error) {
-    const duplicateKey =
-      typeof error === "object" &&
-      error !== null &&
-      "code" in error &&
-      error.code === 11000;
-    if (duplicateKey) {
+    if (isPrismaUniqueViolation(error)) {
       return existingIncidentResponse(rideId);
     }
     if (error instanceof IncidentConflictError) {
-      const currentRide = await Ride.findById(rideId)
-        .select("driverId status hasOpenIncident")
-        .lean();
+      const currentRide = await prisma.ride.findUnique({
+        where: { id: rideId },
+        select: { driverId: true, status: true, hasOpenIncident: true },
+      });
       if (currentRide?.hasOpenIncident) {
         return existingIncidentResponse(rideId);
       }
@@ -225,7 +210,7 @@ export async function POST(
           { status: 404 },
         );
       }
-      if (currentRide.driverId?.toString() !== session.userId) {
+      if (currentRide.driverId !== session.userId) {
         return NextResponse.json(
           { success: false, error: "Forbidden - not your ride" },
           { status: 403 },

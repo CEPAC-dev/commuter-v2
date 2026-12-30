@@ -1,12 +1,12 @@
 import { NextRequest, NextResponse } from "next/server";
 import { adminAuth } from "@/lib/middleware/adminAuth";
-import { connectDB } from "@/lib/db/mongoose";
-import { Driver } from "@/models/Driver";
-import { isValidObjectId } from "mongoose";
+import { prisma } from "@/lib/db/prisma";
+import { isValidEntityId } from "@/lib/db/ids";
+import { mapDriverToDto } from "@/lib/mappers/dto";
+import type { DriverVerificationStatus } from "@prisma/client";
 
 export const dynamic = "force-dynamic";
 
-// Keep these requirements and labels in sync with /api/driver/submit-review.
 const REQUIRED_VEHICLE_FIELDS = [
   "carType",
   "carBrand",
@@ -87,12 +87,14 @@ export async function PATCH(
   if (!authorization.authorized) return authorization.response;
 
   const { id } = await context.params;
-  if (!isValidObjectId(id)) {
+  if (!isValidEntityId(id)) {
     return NextResponse.json({ error: "Invalid driver ID" }, { status: 400 });
   }
 
   const body = await req.json();
-  const { verificationStatus } = body;
+  const { verificationStatus } = body as {
+    verificationStatus?: DriverVerificationStatus;
+  };
 
   if (
     !verificationStatus ||
@@ -104,25 +106,23 @@ export async function PATCH(
     );
   }
 
-  await connectDB();
-
-  const driver = await Driver.findById(id);
-  if (!driver) {
+  const driverRow = await prisma.driver.findUnique({ where: { id } });
+  if (!driverRow) {
     return NextResponse.json({ error: "Driver not found" }, { status: 404 });
   }
 
-  if (driver.verificationStatus === verificationStatus) {
+  if (driverRow.verificationStatus === verificationStatus) {
     return NextResponse.json({
       message: "Status updated successfully",
       driver: {
-        _id: driver._id,
-        verificationStatus: driver.verificationStatus,
+        _id: driverRow.id,
+        verificationStatus: driverRow.verificationStatus,
       },
     });
   }
 
   if (verificationStatus === "verified") {
-    const profile = driver as unknown as Record<string, unknown> & {
+    const profile = mapDriverToDto(driverRow) as Record<string, unknown> & {
       documents?: Record<string, string | null | undefined>;
     };
     const missingKeys: string[] = [];
@@ -159,19 +159,15 @@ export async function PATCH(
     }
   }
 
-  const updatedDriver = await Driver.findByIdAndUpdate(
-    id,
-    { verificationStatus },
-    { returnDocument: "after" },
-  );
-  if (!updatedDriver) {
-    return NextResponse.json({ error: "Driver not found" }, { status: 404 });
-  }
+  const updatedDriver = await prisma.driver.update({
+    where: { id },
+    data: { verificationStatus },
+  });
 
   return NextResponse.json({
     message: "Status updated successfully",
     driver: {
-      _id: updatedDriver._id,
+      _id: updatedDriver.id,
       verificationStatus: updatedDriver.verificationStatus,
     },
   });

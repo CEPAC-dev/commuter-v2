@@ -1,10 +1,9 @@
 import { NextResponse } from "next/server";
 import { getSession } from "@/lib/auth/session";
+import { prisma } from "@/lib/db/prisma";
 import { getUserTrip } from "@/lib/services/trips";
 import { getTripDetailViewState } from "@/lib/statusDisplay.ts";
 import { canShare } from "@/lib/liveShare/eligibility";
-import { TripReport } from "@/models/TripReport";
-import { TripShare } from "@/models/TripShare";
 
 export async function GET(
   _req: Request,
@@ -19,14 +18,26 @@ export async function GET(
 
   if (!trip) return NextResponse.json({ error: "Not found." }, { status: 404 });
 
-  const [hasReport, hasActiveLiveShare] = await Promise.all([
-    TripReport.exists({ tripId: trip.id, userId: session.userId }),
-    TripShare.exists({
-      tripId: trip.id,
-      userId: session.userId,
-      active: true,
-      revokedAt: null,
-      expiresAt: { $gt: new Date() },
+  const now = new Date();
+  await prisma.tripShare
+    .deleteMany({ where: { deleteAt: { lt: now } } })
+    .catch(() => {});
+
+  const [reportRow, activeLiveShareRow] = await Promise.all([
+    prisma.tripReport.findFirst({
+      where: { tripId: trip.id, userId: session.userId },
+      select: { id: true },
+    }),
+    prisma.tripShare.findFirst({
+      where: {
+        tripId: trip.id,
+        userId: session.userId,
+        active: true,
+        revokedAt: null,
+        expiresAt: { gt: now },
+        deleteAt: { gt: now },
+      },
+      select: { id: true },
     }),
   ]);
   const liveShareEligible = canShare(
@@ -46,16 +57,16 @@ export async function GET(
       hasPastTrip: trip.hasPastTrip,
     },
     trip,
-    hasReport: Boolean(hasReport),
+    hasReport: Boolean(reportRow),
     liveShareEligible,
-    hasActiveLiveShare: Boolean(hasActiveLiveShare),
+    hasActiveLiveShare: Boolean(activeLiveShareRow),
   });
 
   return NextResponse.json(
     {
       data: {
         ...trip,
-        hasReport: Boolean(hasReport),
+        hasReport: Boolean(reportRow),
         displayStatus,
         availableActions,
       },

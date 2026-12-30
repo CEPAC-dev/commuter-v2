@@ -28,7 +28,7 @@ test("only Trips whose guarded update modified a document are logged once", asyn
     new URL("../src/app/api/trips/expire/route.ts", import.meta.url),
     "utf8",
   );
-  assert.match(route, /Trip\.updateOne\([\s\S]*?\.\.\.nomatchFilter/);
+  assert.match(route, /prisma\.trip\.updateMany\(/);
   assert.match(route, /selectModifiedNomatchTrips\([\s\S]*nomatchUpdates/);
   assert.match(route, /transitionedTrips\.map\(\(trip\) => logTripNomatch/);
 });

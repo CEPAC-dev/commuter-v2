@@ -1,8 +1,7 @@
 import { NextResponse } from "next/server";
-import { isValidObjectId } from "mongoose";
 import { getSession } from "@/lib/auth/session";
-import { connectDB } from "@/lib/db/mongoose";
-import { Notification } from "@/models/Notification";
+import { prisma } from "@/lib/db/prisma";
+import { isValidEntityId } from "@/lib/db/ids";
 
 export async function PATCH(
   _req: Request,
@@ -14,19 +13,23 @@ export async function PATCH(
   }
 
   const { id } = await params;
-  if (!isValidObjectId(id)) {
-    return NextResponse.json({ error: "Notification not found" }, { status: 404 });
+  if (!isValidEntityId(id)) {
+    return NextResponse.json(
+      { error: "Notification not found" },
+      { status: 404 },
+    );
   }
 
-  await connectDB();
-  const notification = await Notification.findOneAndUpdate(
-    { _id: id, userId: session.userId },
-    { $set: { isRead: true, readAt: new Date() } },
-    { returnDocument: "after" },
-  ).lean();
+  const result = await prisma.notification.updateMany({
+    where: { id, userId: session.userId },
+    data: { isRead: true, readAt: new Date() },
+  });
 
-  if (!notification) {
-    return NextResponse.json({ error: "Notification not found" }, { status: 404 });
+  if (result.count === 0) {
+    return NextResponse.json(
+      { error: "Notification not found" },
+      { status: 404 },
+    );
   }
 
   return NextResponse.json({ ok: true });

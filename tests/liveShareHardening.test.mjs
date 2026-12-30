@@ -142,14 +142,14 @@ test("location update filter excludes ended, revoked, inactive and expired share
   assert.deepEqual(filter.expiresAt, { $gt: now });
 });
 
-test("public route verifies the token before connecting to Mongo", async () => {
+test("public route verifies the token before querying the database", async () => {
   const route = await readFile(
     new URL("../src/app/api/live/[token]/route.ts", import.meta.url),
     "utf8",
   );
   assert.ok(
     route.indexOf("verifyShareToken(token, secret)") <
-      route.indexOf("await connectDB()"),
+      route.indexOf("prisma.tripShare"),
   );
 });
 
@@ -165,7 +165,7 @@ test("directions logging contains only provider and outcome, never request coord
   for (const [, args] of logCalls) {
     assert.match(
       args.trim(),
-      /^["'`]?\[api\/directions\] provider=[a-z]+ outcome=[a-z_]+["'`]?$/,
+      /^["'`]?\[api\/directions\] provider=[a-z]+ outcome=[a-z_]+["'`]?,?$/,
     );
   }
   assert.doesNotMatch(route, /req\.url|request payload|errorBody|data\.message/);

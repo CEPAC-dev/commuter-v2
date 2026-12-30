@@ -1,31 +1,35 @@
 import { NextRequest, NextResponse } from "next/server";
+import { Prisma } from "@prisma/client";
 import { adminAuth } from "@/lib/middleware/adminAuth";
-import { isRegionCode } from "@/lib/config/regions";
+import { prisma, withTx } from "@/lib/db/prisma";
+import { newEntityId } from "@/lib/db/ids";
+import { mapOperatingCityToDto } from "@/lib/mappers/dto";
+import { CAPITAL_CITY_CODES, isRegionCode } from "@/lib/config/regions";
 import { ensureOperatingCitySeed } from "@/lib/regions/cities";
-import { OperatingCity } from "@/models/OperatingCity";
-import { Vehicle } from "@/models/Vehicle";
-import { CAPITAL_CITY_CODES } from "@/lib/config/regions";
 import { invalidateVehiclesCache } from "@/lib/db/getVehicles";
-import type { VehicleRegionConfig } from "@/lib/config/vehicles";
 import { ensureVehicleSeed } from "@/lib/db/seedVehicles";
 import { validateMutationRequest } from "@/lib/security/request";
-import { MapSettingsModel } from "@/models/MapSettings";
 import { defaultMapSettings } from "@/lib/config/mapSettings";
 
 export async function GET(request: NextRequest) {
   const regionCode = request.nextUrl.searchParams.get("regionCode");
   if (regionCode && !isRegionCode(regionCode)) {
-    return NextResponse.json({ error: "Choose a valid Region." }, { status: 400 });
+    return NextResponse.json(
+      { error: "Choose a valid Region." },
+      { status: 400 },
+    );
   }
   const auth = regionCode
     ? await adminAuth(undefined, regionCode)
     : await adminAuth();
   if (!auth.authorized) return auth.response;
+
   await ensureOperatingCitySeed();
-  const cities = await OperatingCity.find(regionCode ? { regionCode } : {})
-    .sort({ isCapital: -1, name: 1 })
-    .lean();
-  return NextResponse.json({ cities });
+  const rows = await prisma.operatingCity.findMany({
+    where: regionCode && isRegionCode(regionCode) ? { regionCode } : {},
+    orderBy: [{ isCapital: "desc" }, { name: "asc" }],
+  });
+  return NextResponse.json({ cities: rows.map(mapOperatingCityToDto) });
 }
 
 export async function POST(request: NextRequest) {
@@ -38,19 +42,26 @@ export async function POST(request: NextRequest) {
   const value = body as Record<string, unknown>;
   const regionCode = value.regionCode;
   const cityCode =
-    typeof value.cityCode === "string" ? value.cityCode.trim().toLowerCase() : "";
+    typeof value.cityCode === "string"
+      ? value.cityCode.trim().toLowerCase()
+      : "";
   const name = typeof value.name === "string" ? value.name.trim() : "";
   const nameAr = typeof value.nameAr === "string" ? value.nameAr.trim() : "";
-  const timezone = typeof value.timezone === "string" ? value.timezone.trim() : "";
+  const timezone =
+    typeof value.timezone === "string" ? value.timezone.trim() : "";
   const lat = Number(value.lat);
   const lng = Number(value.lng);
   const mapZoom = Number(value.mapZoom ?? 11);
 
   if (!isRegionCode(regionCode)) {
-    return NextResponse.json({ error: "Choose a valid Region." }, { status: 400 });
+    return NextResponse.json(
+      { error: "Choose a valid Region." },
+      { status: 400 },
+    );
   }
   const auth = await adminAuth(undefined, regionCode);
   if (!auth.authorized) return auth.response;
+
   let validTimezone = true;
   try {
     new Intl.DateTimeFormat("en", { timeZone: timezone });
@@ -76,95 +87,118 @@ export async function POST(request: NextRequest) {
     mapZoom < 1 ||
     mapZoom > 20
   ) {
-    return NextResponse.json({ error: "Invalid City/State settings." }, { status: 400 });
+    return NextResponse.json(
+      { error: "Invalid City/State settings." },
+      { status: 400 },
+    );
   }
 
   await ensureOperatingCitySeed();
   await ensureVehicleSeed();
   try {
-    const city = await OperatingCity.create({
-      regionCode,
-      cityCode,
-      name,
-      nameAr,
-      timezone,
-      mapCenter: { lat, lng },
-      mapZoom,
-      isCapital: false,
-      active: false,
-    });
     const capitalCode = CAPITAL_CITY_CODES[regionCode];
-    const capitalSettings =
-      (await MapSettingsModel.findOne({
-        regionCode,
-        cityCode: capitalCode,
-      }).lean()) ??
-      (await MapSettingsModel.findOne({
-        regionCode,
-        $or: [
-          { cityCode: { $exists: false } },
-          { cityCode: null },
-          { cityCode: "" },
-        ],
-      }).lean()) ??
-      defaultMapSettings(regionCode, capitalCode);
-    await MapSettingsModel.create({
-      regionCode,
-      cityCode,
-      provider: capitalSettings.provider,
-      canvasStyle: capitalSettings.canvasStyle,
-      osmTheme: capitalSettings.osmTheme,
-      showStations: capitalSettings.showStations,
-      stationAssignmentMode: capitalSettings.stationAssignmentMode,
-      directPointZoneIds: [],
-      stationZoneIds: [],
-      showZones: false,
-      showZoneLabels: false,
-      maskOutsideZones: false,
-    });
-    const vehicles = await Vehicle.find({
-      "regionConfigs.regionCode": regionCode,
-    }).lean();
-    await Promise.all(
-      vehicles.map((vehicle) => {
-        const configs = (vehicle.regionConfigs ?? []) as VehicleRegionConfig[];
-        if (
-          configs.some(
-            (config) =>
-              config.regionCode === regionCode && config.cityCode === cityCode,
-          )
-        ) {
-          return Promise.resolve();
-        }
-        const capitalConfig =
-          configs.find(
-            (config) =>
-              config.regionCode === regionCode &&
-              config.cityCode === CAPITAL_CITY_CODES[regionCode],
-          ) ??
-          configs.find(
-            (config) =>
-              config.regionCode === regionCode && !config.cityCode,
-          );
-        if (!capitalConfig) return Promise.resolve();
-        return Vehicle.updateOne(
-          { _id: vehicle._id },
-          {
-            $push: {
-              regionConfigs: { ...capitalConfig, cityCode },
-            },
+    const cityRow = await withTx(async (tx) => {
+      const createdCity = await tx.operatingCity.create({
+        data: {
+          id: newEntityId(),
+          regionCode,
+          cityCode,
+          name,
+          nameAr,
+          timezone,
+          mapCenterLat: lat,
+          mapCenterLng: lng,
+          mapZoom,
+          isCapital: false,
+          active: false,
+        },
+      });
+
+      const capitalMap =
+        (await tx.mapSettings.findUnique({
+          where: {
+            regionCode_cityCode: { regionCode, cityCode: capitalCode },
           },
-        );
-      }),
-    );
+        })) ??
+        (await tx.mapSettings.findUnique({
+          where: { regionCode_cityCode: { regionCode, cityCode: "" } },
+        }));
+
+      const fallbackMap = defaultMapSettings(regionCode, capitalCode);
+      await tx.mapSettings.upsert({
+        where: { regionCode_cityCode: { regionCode, cityCode } },
+        create: {
+          id: newEntityId(),
+          regionCode,
+          cityCode,
+          provider: capitalMap?.provider ?? fallbackMap.provider,
+          canvasStyle: capitalMap?.canvasStyle ?? fallbackMap.canvasStyle,
+          osmTheme: capitalMap?.osmTheme ?? fallbackMap.osmTheme,
+          showStations: capitalMap?.showStations ?? fallbackMap.showStations,
+          stationAssignmentMode:
+            capitalMap?.stationAssignmentMode ??
+            fallbackMap.stationAssignmentMode,
+          directPointZoneIds: [],
+          stationZoneIds: [],
+          showZones: false,
+          showZoneLabels: false,
+          maskOutsideZones: false,
+        },
+        update: {},
+      });
+
+      const regionalConfigs = await tx.vehicleRegionConfig.findMany({
+        where: {
+          regionCode,
+          cityCode: { in: [capitalCode, ""] },
+        },
+      });
+
+      const byVehicle = new Map<string, (typeof regionalConfigs)[number]>();
+      for (const rc of regionalConfigs) {
+        if (!byVehicle.has(rc.vehicleId) || rc.cityCode === capitalCode) {
+          byVehicle.set(rc.vehicleId, rc);
+        }
+      }
+
+      if (byVehicle.size > 0) {
+        await tx.vehicleRegionConfig.createMany({
+          data: [...byVehicle.values()].map((cap) => ({
+            id: newEntityId(),
+            vehicleId: cap.vehicleId,
+            regionCode,
+            cityCode,
+            currencyCode: cap.currencyCode,
+            pricingConfigured: cap.pricingConfigured,
+            active: cap.active,
+            rate: cap.rate,
+            additionalRate: cap.additionalRate,
+            buffer: cap.buffer,
+            window: cap.window,
+            capacity: cap.capacity,
+            occupancy: cap.occupancy,
+            minOccupancy: cap.minOccupancy,
+            minimumCharge: cap.minimumCharge,
+            vehicleTypeNum: cap.vehicleTypeNum,
+            tripTypeNum: cap.tripTypeNum,
+            sortOrder: cap.sortOrder,
+          })),
+          skipDuplicates: true,
+        });
+      }
+
+      return createdCity;
+    });
+
     invalidateVehiclesCache();
-    return NextResponse.json({ city }, { status: 201 });
+    return NextResponse.json(
+      { city: mapOperatingCityToDto(cityRow) },
+      { status: 201 },
+    );
   } catch (error) {
     if (
-      typeof error === "object" &&
-      error !== null &&
-      "code" in error &&
-      error.code === 11000
+      error instanceof Prisma.PrismaClientKnownRequestError &&
+      error.code === "P2002"
     ) {
       return NextResponse.json(
         { error: "That City/State code already exists in this Region." },
@@ -172,6 +206,9 @@ export async function POST(request: NextRequest) {
       );
     }
     console.error("Operating city creation failed:", error);
-    return NextResponse.json({ error: "Could not create City/State." }, { status: 500 });
+    return NextResponse.json(
+      { error: "Could not create City/State." },
+      { status: 500 },
+    );
   }
 }

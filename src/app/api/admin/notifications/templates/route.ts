@@ -1,12 +1,25 @@
 import { NextRequest, NextResponse } from "next/server";
 import { adminAuth } from "@/lib/middleware/adminAuth";
-import { connectDB } from "@/lib/db/mongoose";
-import { NotificationTemplate } from "@/models/NotificationTemplate";
+import { prisma } from "@/lib/db/prisma";
+import { newEntityId } from "@/lib/db/ids";
+import { isPrismaUniqueViolation } from "@/lib/repositories/ledger.repo";
 import { ensureDefaultNotificationTemplates } from "@/lib/notifications/ensureDefaultTemplates";
 
-function serialize(item: Record<string, unknown>) {
+function serialize(item: {
+  id: string;
+  name: string;
+  title: string;
+  message: string;
+  titleAr: string;
+  messageAr: string;
+  icon: string;
+  style: string;
+  linkUrl: string;
+  linkLabel: string;
+  linkLabelAr: string;
+}) {
   return {
-    id: String(item._id),
+    id: item.id,
     name: item.name,
     title: item.title,
     message: item.message,
@@ -23,12 +36,12 @@ function serialize(item: Record<string, unknown>) {
 export async function GET() {
   const auth = await adminAuth();
   if (!auth.authorized) return auth.response;
-  await connectDB();
   await ensureDefaultNotificationTemplates(auth.userId);
-  const templates = await NotificationTemplate.find({ createdBy: auth.userId })
-    .sort({ createdAt: 1 })
-    .lean();
-  return NextResponse.json({ data: templates.map((item) => serialize(item)) });
+  const templates = await prisma.notificationTemplate.findMany({
+    where: { createdById: auth.userId },
+    orderBy: { createdAt: "asc" },
+  });
+  return NextResponse.json({ data: templates.map(serialize) });
 }
 
 export async function POST(req: NextRequest) {
@@ -51,42 +64,41 @@ export async function POST(req: NextRequest) {
     }
   }
 
-  await connectDB();
   try {
-    const template = await NotificationTemplate.create({
-      createdBy: auth.userId,
-      name: String(body.name).trim().slice(0, 80),
-      title: String(body.title).trim().slice(0, 120),
-      message: String(body.message).trim().slice(0, 1000),
-      titleAr:
-        typeof body.titleAr === "string"
-          ? body.titleAr.trim().slice(0, 120)
-          : "",
-      messageAr:
-        typeof body.messageAr === "string"
-          ? body.messageAr.trim().slice(0, 1000)
-          : "",
-      icon: typeof body.icon === "string" ? body.icon : "bell",
-      style: typeof body.style === "string" ? body.style : "info",
-      linkUrl:
-        typeof body.linkUrl === "string"
-          ? body.linkUrl.trim().slice(0, 300)
-          : "",
-      linkLabel:
-        typeof body.linkLabel === "string"
-          ? body.linkLabel.trim().slice(0, 40)
-          : "",
-      linkLabelAr:
-        typeof body.linkLabelAr === "string"
-          ? body.linkLabelAr.trim().slice(0, 40)
-          : "",
+    const template = await prisma.notificationTemplate.create({
+      data: {
+        id: newEntityId(),
+        createdById: auth.userId,
+        name: String(body.name).trim().slice(0, 80),
+        title: String(body.title).trim().slice(0, 120),
+        message: String(body.message).trim().slice(0, 1000),
+        titleAr:
+          typeof body.titleAr === "string"
+            ? body.titleAr.trim().slice(0, 120)
+            : "",
+        messageAr:
+          typeof body.messageAr === "string"
+            ? body.messageAr.trim().slice(0, 1000)
+            : "",
+        icon: typeof body.icon === "string" ? body.icon : "bell",
+        style: typeof body.style === "string" ? body.style : "info",
+        linkUrl:
+          typeof body.linkUrl === "string"
+            ? body.linkUrl.trim().slice(0, 300)
+            : "",
+        linkLabel:
+          typeof body.linkLabel === "string"
+            ? body.linkLabel.trim().slice(0, 40)
+            : "",
+        linkLabelAr:
+          typeof body.linkLabelAr === "string"
+            ? body.linkLabelAr.trim().slice(0, 40)
+            : "",
+      },
     });
-    return NextResponse.json(
-      { data: serialize(template.toObject()) },
-      { status: 201 },
-    );
+    return NextResponse.json({ data: serialize(template) }, { status: 201 });
   } catch (error) {
-    if (error instanceof Error && "code" in error && error.code === 11000) {
+    if (isPrismaUniqueViolation(error)) {
       return NextResponse.json(
         { error: "A template with this name already exists" },
         { status: 409 },

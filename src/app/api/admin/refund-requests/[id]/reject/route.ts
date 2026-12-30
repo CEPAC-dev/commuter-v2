@@ -1,9 +1,12 @@
 import { NextResponse } from "next/server";
 import { getSession } from "@/lib/auth/session";
-import { connectDB } from "@/lib/db/mongoose";
-import { RefundRequest } from "@/models/RefundRequest";
-import { Trip } from "@/models/Trip";
-import { Log } from "@/models/Log";
+import { prisma } from "@/lib/db/prisma";
+import { isValidEntityId, newEntityId } from "@/lib/db/ids";
+import { fromMinor } from "@/lib/db/money";
+import {
+  mapRefundRequestToDto,
+  mergeJsonRecord,
+} from "@/lib/repositories/ledger.repo";
 
 export async function POST(
   req: Request,
@@ -16,55 +19,72 @@ export async function POST(
     }
 
     const { id } = await params;
+    if (!isValidEntityId(id)) {
+      return NextResponse.json(
+        { error: "Invalid refund request ID." },
+        { status: 400 },
+      );
+    }
     const body = await req.json().catch(() => ({}));
     const reason = body.reason || "Rejected by administrator";
 
-    await connectDB();
-
-    // Optimistic locking: update strictly if status === "pending"
-    const refundReq = await RefundRequest.findOneAndUpdate(
-      { _id: id, status: "pending" },
-      {
-        $set: {
-          status: "rejected",
-          rejectionReason: reason,
-          reviewedAt: new Date(),
-          reviewedBy: session.userId,
-        },
+    const updated = await prisma.refundRequest.updateMany({
+      where: { id, status: "pending" },
+      data: {
+        status: "rejected",
+        rejectionReason: reason,
+        reviewedAt: new Date(),
+        reviewedById: session.userId,
       },
-      { returnDocument: "after" },
-    );
+    });
 
-    if (!refundReq) {
+    if (updated.count !== 1) {
       return NextResponse.json(
         { error: "Refund request not found or has already been reviewed." },
         { status: 400 },
       );
     }
 
-    // Update linked trip cancellation refundStatus
+    const refundReq = await prisma.refundRequest.findUniqueOrThrow({
+      where: { id },
+    });
+
     if (refundReq.tripId) {
-      await Trip.findByIdAndUpdate(refundReq.tripId, {
-        $set: {
-          "cancellation.refundStatus": "rejected",
-        },
+      const trip = await prisma.trip.findUnique({
+        where: { id: refundReq.tripId },
+        select: { cancellation: true },
       });
+      if (trip) {
+        await prisma.trip.update({
+          where: { id: refundReq.tripId },
+          data: {
+            cancellation: mergeJsonRecord(trip.cancellation, {
+              refundStatus: "rejected",
+            }),
+          },
+        });
+      }
     }
 
-    // Log admin rejection
     try {
-      await Log.create({
-        actor: session.userId,
-        actorType: "admin",
-        action: "refund_request_rejected",
-        target: refundReq._id.toString(),
-        targetType: "refund_request",
-        details: {
+      await prisma.auditLog.create({
+        data: {
+          id: newEntityId(),
           tripId: refundReq.tripId,
-          passengerId: refundReq.passengerId,
-          refundAmount: refundReq.refundAmount,
-          tier: refundReq.tier,
-          reason,
+          userId: refundReq.passengerId,
+          status: "rejected",
+          action: "refund_request_rejected",
+          description: reason,
+          actorType: "admin",
+          actorId: session.userId,
+          metadata: {
+            refundRequestId: refundReq.id,
+            tripId: refundReq.tripId,
+            passengerId: refundReq.passengerId,
+            refundAmount: fromMinor(refundReq.refundMinor),
+            tier: refundReq.tier,
+            reason,
+          },
         },
       });
     } catch {}
@@ -72,12 +92,15 @@ export async function POST(
     return NextResponse.json({
       success: true,
       message: "Refund request rejected.",
-      refundRequest: refundReq,
+      refundRequest: mapRefundRequestToDto(refundReq),
     });
-  } catch (error: any) {
+  } catch (error: unknown) {
     console.error("Error rejecting refund request:", error);
     return NextResponse.json(
-      { error: error?.message || "Internal server error" },
+      {
+        error:
+          error instanceof Error ? error.message : "Internal server error",
+      },
       { status: 500 },
     );
   }

@@ -1,8 +1,8 @@
 import { NextRequest, NextResponse } from "next/server";
 import { getSession } from "@/lib/auth/session";
-import { connectDB } from "@/lib/db/mongoose";
-import { Payment } from "@/models/Payment";
-import { Types } from "mongoose";
+import { prisma } from "@/lib/db/prisma";
+import { isValidEntityId } from "@/lib/db/ids";
+import { mapPaymentToDto } from "@/lib/repositories/ledger.repo";
 
 export async function GET(
   _req: NextRequest,
@@ -13,22 +13,27 @@ export async function GET(
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
 
   const { id } = await params;
-  if (!id || !Types.ObjectId.isValid(id))
+  if (!id || !isValidEntityId(id))
     return NextResponse.json({ error: "Invalid id" }, { status: 400 });
 
-  await connectDB();
+  const paymentRow = await prisma.payment.findFirst({
+    where: {
+      id,
+      userId: session.userId,
+    },
+    include: {
+      timeline: { orderBy: { idx: "asc" } },
+    },
+  });
 
-  const payment = await Payment.findOne({
-    _id: id,
-    userId: new Types.ObjectId(session.userId),
-  }).lean<Record<string, unknown> | null>();
-
-  if (!payment)
+  if (!paymentRow)
     return NextResponse.json({ error: "Not found" }, { status: 404 });
 
+  const payment = mapPaymentToDto(paymentRow);
+
   return NextResponse.json({
-    id: String(payment._id),
-    bookingId: String(payment.bookingId),
+    id: payment.id,
+    bookingId: payment.bookingId,
     totalEgp: payment.totalEgp,
     walletAmountEgp: payment.walletAmountEgp,
     gatewayAmountEgp: payment.gatewayAmountEgp,

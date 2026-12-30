@@ -1,8 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
-import mongoose, { Types } from "mongoose";
-import { connectDB } from "@/lib/db/mongoose";
-import { Request } from "@/models/Request";
-import { Trip } from "@/models/Trip";
+import type { Prisma } from "@prisma/client";
+import { prisma, withTx } from "@/lib/db/prisma";
 import { getAdminSettings, getNomatchSweepFilter } from "@/lib/cancellationPolicy";
 import { logTripNomatch } from "@/lib/services/logActionHelpers";
 import {
@@ -10,16 +8,30 @@ import {
   expireStandaloneTrips,
 } from "@/lib/services/standaloneTripExpiry";
 import { expireDuePrivateRideOffers } from "@/lib/services/privateRideOfferExpiry";
-import {
-  buildUnlinkedTripExpiryFilter,
-  buildPendingRequestExpiryFilter,
-  buildPendingTripExpiryFilter,
-} from "@/lib/pendingRequestHardening";
 import { isMatchingEndpointAuthorized, isValidCronSecret } from "@/lib/matchingEndpointGuards";
 import { selectModifiedNomatchTrips } from "@/lib/nomatchLogging";
 import { releasePromoForRequest } from "@/lib/promoCode";
 
 const EXPIRY_MS = 2 * 60 * 60 * 1000; // 2 hours
+
+function toPrismaNomatchDateOr(
+  rawOr: Record<string, unknown>[],
+): Prisma.TripWhereInput[] {
+  return rawOr.flatMap((cond): Prisma.TripWhereInput[] => {
+    const dateVal = cond.date;
+    if (typeof dateVal === "string") {
+      return [{ date: dateVal }];
+    }
+    if (dateVal && typeof dateVal === "object") {
+      const op = dateVal as { $lte?: string; lte?: string };
+      const lte = op.$lte ?? op.lte;
+      if (typeof lte === "string") {
+        return [{ date: { lte } }];
+      }
+    }
+    return [];
+  });
+}
 
 /**
  * Expires eligible pending bookings and unmatched Trips.
@@ -46,45 +58,46 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
   }
 
-  await connectDB();
-
   const cutoff = new Date(Date.now() - EXPIRY_MS);
 
-  const expireFilter = buildPendingRequestExpiryFilter(cutoff);
-  const expiringRequests = await Request.find(expireFilter)
-    .select("_id")
-    .lean<{ _id: Types.ObjectId }[]>();
-  const requestIds = expiringRequests.map((request) => request._id);
+  const pendingRequestWhere: Prisma.RequestWhereInput = {
+    status: "pending_payment",
+    paymentStatus: { in: ["pending", "failed"] },
+    createdAt: { lte: cutoff },
+  };
+  const expiringRequests = await prisma.request.findMany({
+    where: pendingRequestWhere,
+    select: { id: true },
+  });
+  const requestIds = expiringRequests.map((request) => request.id);
   let expiredRequests = 0;
   let expiredTrips = 0;
   for (const requestId of requestIds) {
-    const dbSession = await mongoose.startSession();
     let requestChanged = false;
     let tripCount = 0;
-    try {
-      await dbSession.withTransaction(async () => {
-        requestChanged = false;
-        tripCount = 0;
-        const updated = await Request.updateOne(
-          { _id: requestId, ...expireFilter },
-          { $set: { status: "time_out", paymentStatus: "expired" } },
-          { session: dbSession },
-        );
-        if (updated.modifiedCount !== 1) return;
-        requestChanged = true;
-        const trips = await Trip.updateMany(
-          buildPendingTripExpiryFilter([requestId]),
-          { $set: { status: "time_out", paymentStatus: "expired" } },
-          { session: dbSession },
-        );
-        tripCount = trips.modifiedCount;
-        await releasePromoForRequest(requestId, { session: dbSession });
+    await withTx(async (tx) => {
+      requestChanged = false;
+      tripCount = 0;
+      const updated = await tx.request.updateMany({
+        where: { id: requestId, ...pendingRequestWhere },
+        data: { status: "time_out", paymentStatus: "expired" },
       });
-      if (requestChanged) expiredRequests += 1;
-      expiredTrips += tripCount;
-    } finally {
-      await dbSession.endSession();
-    }
+      if (updated.count !== 1) return;
+      requestChanged = true;
+      const trips = await tx.trip.updateMany({
+        where: {
+          requestId,
+          rideId: null,
+          status: "pending_payment",
+          paymentStatus: { in: ["pending", "failed"] },
+        },
+        data: { status: "time_out", paymentStatus: "expired" },
+      });
+      tripCount = trips.count;
+      await releasePromoForRequest(requestId, { tx });
+    });
+    if (requestChanged) expiredRequests += 1;
+    expiredTrips += tripCount;
   }
   const standaloneExpiry = await expireStandaloneTrips();
   const expiredDueTripDates = await expireDueTripDates();
@@ -92,20 +105,27 @@ export async function POST(req: NextRequest) {
 
   // Auto-mark unmatched "submitted" trips as "nomatch" past the admin-configured cutoff.
   const settings = await getAdminSettings();
-  const nomatchOr = getNomatchSweepFilter(new Date(), settings.nomatchCutoffTime);
-  const nomatchFilter = buildUnlinkedTripExpiryFilter("submitted", {
-    $or: nomatchOr,
-  });
-  const nomatchCandidates = await Trip.find(nomatchFilter)
-    .select("_id userId")
-    .lean<{ _id: Types.ObjectId; userId: Types.ObjectId }[]>();
+  const nomatchOr = toPrismaNomatchDateOr(
+    getNomatchSweepFilter(new Date(), settings.nomatchCutoffTime),
+  );
+  const nomatchWhere: Prisma.TripWhereInput = {
+    status: "submitted",
+    rideId: null,
+    OR: nomatchOr,
+  };
+  const nomatchCandidates = (
+    await prisma.trip.findMany({
+      where: nomatchWhere,
+      select: { id: true, userId: true },
+    })
+  ).map((trip) => ({ _id: trip.id, userId: trip.userId }));
   const nomatchUpdates = await Promise.all(
     nomatchCandidates.map(async (trip) => {
-      const result = await Trip.updateOne(
-        { _id: trip._id, ...nomatchFilter },
-        { $set: { status: "nomatch" } },
-      );
-      return result.modifiedCount === 1 ? String(trip._id) : null;
+      const result = await prisma.trip.updateMany({
+        where: { id: trip._id, ...nomatchWhere },
+        data: { status: "nomatch" },
+      });
+      return result.count === 1 ? trip._id : null;
     }),
   );
   const transitionedTrips = selectModifiedNomatchTrips(

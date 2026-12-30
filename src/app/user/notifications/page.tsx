@@ -2,8 +2,7 @@ import { redirect } from "next/navigation";
 import Link from "next/link";
 import { Bell, CheckCheck } from "lucide-react";
 import { getSession } from "@/lib/auth/session";
-import { connectDB } from "@/lib/db/mongoose";
-import { Notification } from "@/models/Notification";
+import { prisma } from "@/lib/db/prisma";
 import AppHeader from "@/components/layout/AppHeader";
 import EmptyState from "@/components/shared/EmptyState";
 import { getServerLocale } from "@/lib/i18n/server";
@@ -32,11 +31,11 @@ export default async function NotificationsPage() {
   if (session.role === "admin") redirect("/admin/dashboard");
   const locale = await getServerLocale();
 
-  await connectDB();
-  const notifications = await Notification.find({ userId: session.userId })
-    .sort({ createdAt: -1 })
-    .limit(30)
-    .lean();
+  const notifications = await prisma.notification.findMany({
+    where: { userId: session.userId },
+    orderBy: { createdAt: "desc" },
+    take: 30,
+  });
 
   return (
     <div
@@ -85,11 +84,10 @@ export default async function NotificationsPage() {
                 "use server";
                 const session = await getSession();
                 if (!session) return;
-                await connectDB();
-                await Notification.updateMany(
-                  { userId: session.userId, isRead: false },
-                  { isRead: true, readAt: new Date() },
-                );
+                await prisma.notification.updateMany({
+                  where: { userId: session.userId, isRead: false },
+                  data: { isRead: true, readAt: new Date() },
+                });
               }}
             >
               <button
@@ -143,116 +141,130 @@ export default async function NotificationsPage() {
           />
         ) : (
           <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-            {notifications.map((item) => (
-              <div
-                key={String(item._id)}
-                style={{
-                  background: "#fff",
-                  borderRadius: 14,
-                  border: item.isRead
-                    ? "1px solid #eef0f3"
-                    : "1px solid #00C2A8",
-                  padding: 16,
-                }}
-              >
+            {notifications.map((item) => {
+              const data =
+                item.data && typeof item.data === "object" && !Array.isArray(item.data)
+                  ? (item.data as Record<string, unknown>)
+                  : {};
+              return (
                 <div
+                  key={item.id}
                   style={{
-                    display: "flex",
-                    alignItems: "flex-start",
-                    justifyContent: "space-between",
-                    gap: 10,
+                    background: "#fff",
+                    borderRadius: 14,
+                    border: item.isRead
+                      ? "1px solid #eef0f3"
+                      : "1px solid #00C2A8",
+                    padding: 16,
                   }}
                 >
                   <div
                     style={{
                       display: "flex",
-                      gap: 10,
                       alignItems: "flex-start",
+                      justifyContent: "space-between",
+                      gap: 10,
                     }}
                   >
                     <div
                       style={{
-                        width: 36,
-                        height: 36,
-                        borderRadius: 999,
-                        background: item.isRead ? "#F3F6F8" : "#E7FAF5",
                         display: "flex",
-                        alignItems: "center",
-                        justifyContent: "center",
+                        gap: 10,
+                        alignItems: "flex-start",
                       }}
-                    >
-                      <Bell
-                        size={16}
-                        color={item.isRead ? "#5A6A7A" : "#00C2A8"}
-                      />
-                    </div>
-                    <div
-                      dir={localeDirection(locale)}
-                      style={{ textAlign: locale === "ar" ? "right" : "left" }}
                     >
                       <div
                         style={{
-                          fontSize: 15,
-                          fontWeight: 800,
-                          color: "#0B1E3D",
+                          width: 36,
+                          height: 36,
+                          borderRadius: 999,
+                          background: item.isRead ? "#F3F6F8" : "#E7FAF5",
+                          display: "flex",
+                          alignItems: "center",
+                          justifyContent: "center",
                         }}
                       >
-                        {locale === "ar" && item.titleAr
-                          ? item.titleAr
-                          : item.title}
+                        <Bell
+                          size={16}
+                          color={item.isRead ? "#5A6A7A" : "#00C2A8"}
+                        />
                       </div>
                       <div
-                        style={{ fontSize: 13, color: "#5A6A7A", marginTop: 4 }}
+                        dir={localeDirection(locale)}
+                        style={{ textAlign: locale === "ar" ? "right" : "left" }}
                       >
-                        {locale === "ar" && item.bodyAr
-                          ? item.bodyAr
-                          : item.body}
+                        <div
+                          style={{
+                            fontSize: 15,
+                            fontWeight: 800,
+                            color: "#0B1E3D",
+                          }}
+                        >
+                          {locale === "ar" && item.titleAr
+                            ? item.titleAr
+                            : item.title}
+                        </div>
+                        <div
+                          style={{
+                            fontSize: 13,
+                            color: "#5A6A7A",
+                            marginTop: 4,
+                          }}
+                        >
+                          {locale === "ar" && item.bodyAr
+                            ? item.bodyAr
+                            : item.body}
+                        </div>
+                        <div
+                          style={{
+                            fontSize: 12,
+                            color: "#9aa7b4",
+                            marginTop: 8,
+                          }}
+                        >
+                          {formatTime(item.createdAt.toISOString(), locale)}
+                        </div>
+                        {typeof data.linkUrl === "string" &&
+                          typeof data.linkLabel === "string" && (
+                            <a
+                              href={data.linkUrl}
+                              style={{
+                                display: "inline-flex",
+                                alignItems: "center",
+                                marginTop: 10,
+                                color: "#00806E",
+                                fontSize: 12,
+                                fontWeight: 800,
+                                textDecoration: "none",
+                              }}
+                            >
+                              {locale === "ar" &&
+                              typeof data.linkLabelAr === "string" &&
+                              data.linkLabelAr
+                                ? data.linkLabelAr
+                                : data.linkLabel}
+                            </a>
+                          )}
                       </div>
-                      <div
-                        style={{ fontSize: 12, color: "#9aa7b4", marginTop: 8 }}
-                      >
-                        {formatTime(String(item.createdAt), locale)}
-                      </div>
-                      {typeof item.data?.linkUrl === "string" &&
-                        typeof item.data?.linkLabel === "string" && (
-                          <a
-                            href={item.data.linkUrl}
-                            style={{
-                              display: "inline-flex",
-                              alignItems: "center",
-                              marginTop: 10,
-                              color: "#00806E",
-                              fontSize: 12,
-                              fontWeight: 800,
-                              textDecoration: "none",
-                            }}
-                          >
-                            {locale === "ar" &&
-                            typeof item.data?.linkLabelAr === "string" &&
-                            item.data.linkLabelAr
-                              ? item.data.linkLabelAr
-                              : item.data.linkLabel}
-                          </a>
-                        )}
                     </div>
+                    {!item.isRead ? (
+                      <span
+                        style={{
+                          background: "#FFF8E1",
+                          color: "#E65100",
+                          borderRadius: 999,
+                          padding: "4px 8px",
+                          fontSize: 11,
+                          fontWeight: 700,
+                        }}
+                      >
+                        {translate(locale, "notifications.new")}
+                      </span>
+                    ) : null}
                   </div>
-                  {!item.isRead ? (
-                    <span
-                      style={{
-                        background: "#FFF8E1",
-                        color: "#E65100",
-                        borderRadius: 999,
-                        padding: "4px 8px",
-                        fontSize: 11,
-                        fontWeight: 700,
-                      }}
-                    >
-                      {translate(locale, "notifications.new")}
-                    </span>
-                  ) : null}
                 </div>
-              </div>
-            ))}
+              );
+            })}
           </div>
         )}
       </main>

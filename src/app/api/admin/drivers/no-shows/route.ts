@@ -1,15 +1,11 @@
 import { NextRequest, NextResponse } from "next/server";
 import { adminAuth } from "@/lib/middleware/adminAuth";
-import { connectDB } from "@/lib/db/mongoose";
-import { Trip } from "@/models/Trip";
+import { prisma } from "@/lib/db/prisma";
 
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
 
-function noStoreJson(
-  body: unknown,
-  init?: { status?: number },
-): NextResponse {
+function noStoreJson(body: unknown, init?: { status?: number }): NextResponse {
   return NextResponse.json(body, {
     ...init,
     headers: { "Cache-Control": "no-store" },
@@ -44,43 +40,35 @@ export async function GET(request: NextRequest) {
   }
 
   try {
-    await connectDB();
-    const drivers = await Trip.aggregate([
-      {
-        $match: {
-          status: "no_show",
-          noShowAt: { $gte: since },
-          driverId: { $ne: null },
-          rideId: { $ne: null },
-        },
-      },
-      {
-        $group: {
-          _id: "$driverId",
-          noShowTripCount: { $sum: 1 },
-          rideIds: { $addToSet: "$rideId" },
-        },
-      },
-      {
-        $lookup: {
-          from: "users",
-          localField: "_id",
-          foreignField: "_id",
-          as: "driver",
-        },
-      },
-      { $unwind: { path: "$driver", preserveNullAndEmptyArrays: true } },
-      {
-        $project: {
-          _id: 0,
-          driverId: { $toString: "$_id" },
-          name: "$driver.name",
-          noShowTripCount: 1,
-          totalRideCount: { $size: "$rideIds" },
-        },
-      },
-      { $sort: { noShowTripCount: -1, driverId: 1 } },
-    ]).exec();
+    const rows = await prisma.$queryRaw<
+      Array<{
+        driverId: string;
+        name: string | null;
+        noShowTripCount: bigint;
+        totalRideCount: bigint;
+      }>
+    >`
+      SELECT
+        t.driver_id AS "driverId",
+        u.name AS "name",
+        COUNT(*)::bigint AS "noShowTripCount",
+        COUNT(DISTINCT t.ride_id)::bigint AS "totalRideCount"
+      FROM public.trips t
+      LEFT JOIN public.users u ON u.id = t.driver_id
+      WHERE t.status = 'no_show'
+        AND t.no_show_at >= ${since}
+        AND t.driver_id IS NOT NULL
+        AND t.ride_id IS NOT NULL
+      GROUP BY t.driver_id, u.name
+      ORDER BY COUNT(*) DESC, t.driver_id ASC
+    `;
+
+    const drivers = rows.map((r) => ({
+      driverId: r.driverId,
+      ...(r.name ? { name: r.name } : {}),
+      noShowTripCount: Number(r.noShowTripCount),
+      totalRideCount: Number(r.totalRideCount),
+    }));
 
     return noStoreJson({ days, drivers });
   } catch (error) {

@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { adminAuth } from "@/lib/middleware/adminAuth";
-import { connectDB } from "@/lib/db/mongoose";
-import { StationDataset } from "@/models/StationDataset";
+import { prisma } from "@/lib/db/prisma";
+import { mapStationDatasetToDto } from "@/lib/repositories/catalog.repo";
 
 export async function GET(req: NextRequest) {
   const auth = await adminAuth(
@@ -10,16 +10,18 @@ export async function GET(req: NextRequest) {
     req.nextUrl.searchParams.get("cityCode"),
   );
   if (!auth.authorized) return auth.response;
-  await connectDB();
-  const datasets = await StationDataset.find({
-    regionCode: auth.region.code,
-    cityCode: auth.region.cityCode,
-  })
-    .select(
-      "regionCode cityCode version status file uploadedBy uploadedAt validatedAt publishedAt publishedBy stationCount validCount invalidCount newCount updatedCount removedCount unchangedCount createdAt",
-    )
-    .sort({ version: -1 })
-    .limit(100)
-    .lean();
-  return NextResponse.json({ region: auth.region.config, datasets });
+
+  const rows = await prisma.stationDataset.findMany({
+    where: {
+      regionCode: auth.region.code,
+      cityCode: auth.region.cityCode,
+    },
+    orderBy: { version: "desc" },
+    take: 100,
+  });
+
+  return NextResponse.json({
+    region: auth.region.config,
+    datasets: rows.map((ds) => mapStationDatasetToDto(ds)),
+  });
 }

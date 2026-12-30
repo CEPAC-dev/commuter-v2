@@ -1,9 +1,9 @@
 import { NextRequest, NextResponse } from "next/server";
+import { Prisma } from "@prisma/client";
 import { adminAuth } from "@/lib/middleware/adminAuth";
-import { connectDB } from "@/lib/db/mongoose";
-import { Availability } from "@/models/Availability";
-import { Driver } from "@/models/Driver";
-import { Station } from "@/models/Station";
+import { prisma } from "@/lib/db/prisma";
+import { isValidEntityId, newEntityId } from "@/lib/db/ids";
+import { mapAvailabilityToDto } from "@/lib/repositories/ride.repo";
 import {
   DAYS_OF_WEEK,
   validateAvailabilityWindow,
@@ -23,10 +23,10 @@ function validPoint(value: unknown): value is GeoPoint {
   const point = value as GeoPoint;
   return Boolean(
     point &&
-    typeof point.address === "string" &&
-    point.address.trim() &&
-    typeof point.lat === "number" &&
-    typeof point.lng === "number",
+      typeof point.address === "string" &&
+      point.address.trim() &&
+      typeof point.lat === "number" &&
+      typeof point.lng === "number",
   );
 }
 
@@ -37,23 +37,44 @@ export async function GET(req: NextRequest) {
     req.nextUrl.searchParams.get("cityCode"),
   );
   if (!auth.authorized) return auth.response;
-  await connectDB();
+
   const driverId = req.nextUrl.searchParams.get("driverId") ?? undefined;
   const dayOfWeek = req.nextUrl.searchParams.get("dayOfWeek") ?? undefined;
-  const query: Record<string, unknown> = {
+  const where: Prisma.AvailabilityWhereInput = {
     regionCode: auth.region.code,
     cityCode: auth.region.cityCode,
   };
-  if (driverId) query.driverId = driverId;
+  if (driverId) where.driverId = driverId;
   if (
     dayOfWeek &&
     DAYS_OF_WEEK.includes(dayOfWeek as (typeof DAYS_OF_WEEK)[number])
-  )
-    query.dayOfWeek = dayOfWeek;
-  const records = await Availability.find(query)
-    .sort({ driverId: 1, dayOfWeek: 1 })
-    .populate("driverId", "name phone email")
-    .lean();
+  ) {
+    where.dayOfWeek = dayOfWeek;
+  }
+
+  const rows = await prisma.availability.findMany({
+    where,
+    orderBy: [{ driverId: "asc" }, { dayOfWeek: "asc" }],
+    include: {
+      driver: {
+        select: { id: true, name: true, phone: true, email: true },
+      },
+    },
+  });
+
+  const records = rows.map((row) => ({
+    ...mapAvailabilityToDto(row),
+    driverId: row.driver
+      ? {
+          _id: row.driver.id,
+          id: row.driver.id,
+          name: row.driver.name,
+          phone: row.driver.phone,
+          email: row.driver.email,
+        }
+      : null,
+  }));
+
   return NextResponse.json(
     { records, totalCount: records.length },
     { headers: { "Cache-Control": "private, no-store" } },
@@ -63,7 +84,7 @@ export async function GET(req: NextRequest) {
 export async function POST(req: NextRequest) {
   const auth = await adminAuth();
   if (!auth.authorized) return auth.response;
-  await connectDB();
+
   try {
     const {
       id,
@@ -111,7 +132,10 @@ export async function POST(req: NextRequest) {
       );
     }
     if (cityCode !== undefined && typeof cityCode !== "string") {
-      return NextResponse.json({ error: "Invalid City/State." }, { status: 400 });
+      return NextResponse.json(
+        { error: "Invalid City/State." },
+        { status: 400 },
+      );
     }
     let activeRegion;
     try {
@@ -122,7 +146,12 @@ export async function POST(req: NextRequest) {
       });
     } catch (error) {
       return NextResponse.json(
-        { error: error instanceof Error ? error.message : "City/State access denied." },
+        {
+          error:
+            error instanceof Error
+              ? error.message
+              : "City/State access denied.",
+        },
         { status: error instanceof RegionAccessError ? error.status : 403 },
       );
     }
@@ -137,26 +166,36 @@ export async function POST(req: NextRequest) {
         !isPointInAnyZone([destination.lng, destination.lat], zones))
     ) {
       return NextResponse.json(
-        { error: "Availability locations must be inside the selected City/State service area." },
+        {
+          error:
+            "Availability locations must be inside the selected City/State service area.",
+        },
         { status: 400 },
       );
     }
     const windowError = validateAvailabilityWindow(startTime, endTime);
     if (windowError)
       return NextResponse.json({ error: windowError }, { status: 400 });
-    const driver = await Driver.exists({ userId: driverId });
+
+    const driver = isValidEntityId(driverId)
+      ? await prisma.driver.findUnique({
+          where: { userId: driverId },
+          select: { id: true },
+        })
+      : null;
     if (!driver)
       return NextResponse.json({ error: "Driver not found." }, { status: 404 });
 
-    const sameDayShifts = await Availability.find({
-      driverId,
-      regionCode,
-      cityCode: activeRegion.cityCode,
-      dayOfWeek,
-      ...(id ? { _id: { $ne: id } } : {}),
-    })
-      .select("startTime endTime")
-      .lean<{ startTime: string; endTime: string }[]>();
+    const sameDayShifts = await prisma.availability.findMany({
+      where: {
+        driverId,
+        regionCode,
+        cityCode: activeRegion.cityCode,
+        dayOfWeek,
+        ...(id ? { id: { not: String(id) } } : {}),
+      },
+      select: { startTime: true, endTime: true },
+    });
     if (shiftsOverlap(startTime, endTime, sameDayShifts)) {
       return NextResponse.json(
         { error: "This shift overlaps with another shift on the same day." },
@@ -164,13 +203,20 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    const stationDocs = await Station.find({
-      active: true,
-      regionCode,
-      cityCode: activeRegion.cityCode,
-    })
-      .select("objectId name lat lng stationType")
-      .lean();
+    const stationDocs = await prisma.station.findMany({
+      where: {
+        active: true,
+        regionCode,
+        cityCode: activeRegion.cityCode,
+      },
+      select: {
+        objectId: true,
+        name: true,
+        lat: true,
+        lng: true,
+        stationType: true,
+      },
+    });
     const stations = stationDocs.map((station) => ({
       id: station.objectId,
       name: station.name,
@@ -199,37 +245,71 @@ export async function POST(req: NextRequest) {
       lng: station.lng,
       name: station.name,
     });
-    const fields = {
+
+    const dataPayload = {
       driverId,
       regionCode,
       cityCode: activeRegion.cityCode,
       dayOfWeek,
-      origin,
-      destination,
-      startNearestStation: stationData(startNearestStation),
+      originAddress: origin.address.trim(),
+      originLat: origin.lat,
+      originLng: origin.lng,
+      destinationAddress: destination ? destination.address.trim() : null,
+      destinationLat: destination ? destination.lat : null,
+      destinationLng: destination ? destination.lng : null,
+      startNearestStation: stationData(
+        startNearestStation,
+      ) as Prisma.InputJsonValue,
       destinationNearestStation: destinationNearestStation
-        ? stationData(destinationNearestStation)
-        : null,
-      startTime,
-      endTime,
+        ? (stationData(destinationNearestStation) as Prisma.InputJsonValue)
+        : Prisma.DbNull,
+      startTime: String(startTime),
+      endTime: String(endTime),
       active: active ?? true,
     };
 
-    const record = id
-      ? await Availability.findOneAndUpdate(
-          {
-            _id: id,
-            driverId,
-            regionCode,
-            cityCode: activeRegion.cityCode,
-          },
-          { $set: fields },
-          { returnDocument: "after" },
-        )
-      : await Availability.create(fields);
-    if (!record)
-      return NextResponse.json({ error: "Shift not found." }, { status: 404 });
-    return NextResponse.json({ ok: true, record });
+    if (id) {
+      if (!isValidEntityId(id)) {
+        return NextResponse.json(
+          { error: "Shift not found." },
+          { status: 404 },
+        );
+      }
+      const existing = await prisma.availability.findFirst({
+        where: {
+          id,
+          driverId,
+          regionCode,
+          cityCode: activeRegion.cityCode,
+        },
+        select: { id: true },
+      });
+      if (!existing) {
+        return NextResponse.json(
+          { error: "Shift not found." },
+          { status: 404 },
+        );
+      }
+      const updated = await prisma.availability.update({
+        where: { id },
+        data: dataPayload,
+      });
+      return NextResponse.json({
+        ok: true,
+        record: mapAvailabilityToDto(updated),
+      });
+    }
+
+    const created = await prisma.availability.create({
+      data: {
+        id: newEntityId(),
+        ...dataPayload,
+      },
+    });
+    return NextResponse.json({
+      ok: true,
+      record: mapAvailabilityToDto(created),
+    });
   } catch {
     return NextResponse.json(
       { error: "Could not save availability." },

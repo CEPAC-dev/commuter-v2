@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import bcrypt from "bcryptjs";
-import { connectDB } from "@/lib/db/mongoose";
-import { User } from "@/models/User";
+import { prisma } from "@/lib/db/prisma";
+import { findUserByPhoneAndRole } from "@/lib/repositories/user.repo";
 import { validateMutationRequest } from "@/lib/security/request";
 import { enforceRateLimit } from "@/lib/security/rateLimit";
 import {
@@ -65,11 +65,7 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    await connectDB();
-
-    const user = await User.findOne({ phone: normalizedPhone, role }).select(
-      "+passwordHash +securityAnswerHash",
-    );
+    const user = await findUserByPhoneAndRole(normalizedPhone, role);
     if (!user) {
       return NextResponse.json(
         { error: "No account found with this phone number." },
@@ -108,7 +104,7 @@ export async function POST(req: NextRequest) {
       const validOtp = await consumeSmsOtp(
         {
           purpose: "password_reset",
-          userId: String(user._id),
+          userId: user.id,
           phone: normalizedPhone,
           role,
         },
@@ -122,8 +118,11 @@ export async function POST(req: NextRequest) {
       }
     }
 
-    user.passwordHash = await bcrypt.hash(newPassword, 12);
-    await user.save();
+    const passwordHash = await bcrypt.hash(newPassword, 12);
+    await prisma.user.update({
+      where: { id: user.id },
+      data: { passwordHash },
+    });
 
     return NextResponse.json({
       ok: true,

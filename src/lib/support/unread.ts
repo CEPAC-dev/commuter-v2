@@ -1,8 +1,7 @@
-import { Types } from "mongoose";
-import { SupportMessage } from "@/models/SupportMessage";
+import { prisma } from "@/lib/db/prisma";
 
 type SupportConversationReadState = {
-  _id: Types.ObjectId;
+  id: string;
   customerLastReadAt?: Date | null;
   adminLastReadAt?: Date | null;
 };
@@ -14,45 +13,24 @@ export async function getUnreadMessageCounts(
   const counts = new Map<string, number>();
   if (!conversations.length) return counts;
 
-  const conversationIds = conversations.map(({ _id }) => _id);
-  const incomingRoles = reader === "customer" ? ["admin"] : ["customer"];
-  const readAtField =
-    reader === "customer" ? "customerLastReadAt" : "adminLastReadAt";
-
-  const results = await SupportMessage.aggregate<{
-    _id: Types.ObjectId;
-    count: number;
-  }>([
-    {
-      $match: {
-        conversationId: { $in: conversationIds },
-        senderRole: { $in: incomingRoles },
-      },
-    },
-    {
-      $lookup: {
-        from: "supportconversations",
-        localField: "conversationId",
-        foreignField: "_id",
-        as: "conversation",
-      },
-    },
-    { $unwind: "$conversation" },
-    {
-      $match: {
-        $expr: {
-          $gt: [
-            "$createdAt",
-            { $ifNull: [`$conversation.${readAtField}`, new Date(0)] },
-          ],
+  const incomingRole = reader === "customer" ? "admin" : "customer";
+  const results = await Promise.all(
+    conversations.map(async (conv) => {
+      const readAt =
+        reader === "customer" ? conv.customerLastReadAt : conv.adminLastReadAt;
+      const count = await prisma.supportMessage.count({
+        where: {
+          conversationId: conv.id,
+          senderRole: incomingRole,
+          ...(readAt ? { createdAt: { gt: readAt } } : {}),
         },
-      },
-    },
-    { $group: { _id: "$conversationId", count: { $sum: 1 } } },
-  ]);
+      });
+      return [conv.id, count] as const;
+    }),
+  );
 
-  for (const result of results) {
-    counts.set(String(result._id), result.count);
+  for (const [id, count] of results) {
+    counts.set(id, count);
   }
   return counts;
 }

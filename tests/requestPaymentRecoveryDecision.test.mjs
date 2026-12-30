@@ -220,7 +220,7 @@ test("webhook and callback route Request successes through recoverable settlemen
   assert.match(kashier, /handlePaidRequestPayment\(\s*\{\s*paymentId:[\s\S]*?\}\)/);
   assert.match(recovery, /allowClosedPayment:\s*true/);
   assert.match(recovery, /requireAmountMatch:\s*!ACTIVE_PAYMENT_STATUSES\.has/);
-  assert.match(recovery, /status:\s*\{\s*\$ne:\s*"cancelled"\s*\}/);
+  assert.match(recovery, /status:\s*\{\s*(?:\$ne|not):\s*"cancelled"\s*\}/);
   assert.match(recovery, /request_payment_manual_review/);
   assert.match(recovery, /request_payment_amount_mismatch/);
   assert.match(settlement, /\[\.\.\.ACTIVE_PAYMENT_STATUSES,\s*"failed",\s*"cancelled"\]/);

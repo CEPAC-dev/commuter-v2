@@ -1,7 +1,10 @@
 import { NextRequest, NextResponse } from "next/server";
-import { connectDB } from "@/lib/db/mongoose";
 import { getSession } from "@/lib/auth/session";
-import { AdminSettings } from "@/models/AdminSettings";
+import { prisma } from "@/lib/db/prisma";
+import {
+  mapAdminSettingsToDto,
+  upsertSingletonAdminSettings,
+} from "@/lib/repositories/catalog.repo";
 import { DEFAULT_ADMIN_SETTINGS } from "@/lib/cancellationPolicy";
 import { isVerificationMethod } from "@/lib/config/verification";
 
@@ -11,13 +14,14 @@ export async function GET() {
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
   }
 
-  await connectDB();
-  const settings = await AdminSettings.findOne().lean();
+  const settings = await prisma.adminSettings.findFirst({
+    orderBy: { createdAt: "asc" },
+  });
   if (!settings) {
     return NextResponse.json({ data: DEFAULT_ADMIN_SETTINGS });
   }
 
-  return NextResponse.json({ data: settings });
+  return NextResponse.json({ data: mapAdminSettingsToDto(settings) });
 }
 
 export async function PUT(req: NextRequest) {
@@ -69,7 +73,9 @@ export async function PUT(req: NextRequest) {
       !/^\d{2}:\d{2}$/.test(availabilityLockTime)
     ) {
       return NextResponse.json(
-        { error: "availabilityLockTime must be in HH:MM format (e.g. 17:00)." },
+        {
+          error: "availabilityLockTime must be in HH:MM format (e.g. 17:00).",
+        },
         { status: 400 },
       );
     }
@@ -129,43 +135,46 @@ export async function PUT(req: NextRequest) {
     };
     if (!validBroadcastFilter(originFilter)) {
       return NextResponse.json(
-        { error: "broadcastOriginFilter must include enabled and a non-negative radiusKm." },
+        {
+          error:
+            "broadcastOriginFilter must include enabled and a non-negative radiusKm.",
+        },
         { status: 400 },
       );
     }
     if (!validBroadcastFilter(destinationFilter)) {
       return NextResponse.json(
-        { error: "broadcastDestinationFilter must include enabled and a non-negative radiusKm." },
+        {
+          error:
+            "broadcastDestinationFilter must include enabled and a non-negative radiusKm.",
+        },
         { status: 400 },
       );
     }
 
-    await connectDB();
+    const updated = await upsertSingletonAdminSettings({
+      walletReserveAmount,
+      defaultWithdrawalLimit: defaultWithdrawalLimit ?? null,
+      availabilityLockTime,
+      nomatchCutoffTime,
+      ...(cancellationTiers ? { cancellationTiers } : {}),
+      ...(passengerCancellationTiers ? { passengerCancellationTiers } : {}),
+      ...(verificationMethod ? { verificationMethod } : {}),
+      broadcastOriginFilter: originFilter,
+      broadcastDestinationFilter: destinationFilter,
+    });
 
-    const updated = await AdminSettings.findOneAndUpdate(
-      {},
-      {
-        $set: {
-          walletReserveAmount,
-          defaultWithdrawalLimit: defaultWithdrawalLimit ?? null,
-          availabilityLockTime,
-          nomatchCutoffTime,
-          ...(cancellationTiers && { cancellationTiers }),
-          ...(passengerCancellationTiers && { passengerCancellationTiers }),
-          ...(verificationMethod && { verificationMethod }),
-          broadcastOriginFilter: originFilter,
-          broadcastDestinationFilter: destinationFilter,
-        },
-      },
-      { upsert: true, returnDocument: "after", runValidators: true },
-    ).lean();
-
-    return NextResponse.json({ ok: true, data: updated });
+    return NextResponse.json({
+      ok: true,
+      data: mapAdminSettingsToDto(updated),
+    });
   } catch (err: unknown) {
     return NextResponse.json(
       {
         error:
-          err instanceof Error ? err.message : "Failed to update admin settings",
+          err instanceof Error
+            ? err.message
+            : "Failed to update admin settings",
       },
       { status: 500 },
     );

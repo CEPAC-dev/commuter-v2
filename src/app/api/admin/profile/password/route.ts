@@ -1,5 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import bcrypt from "bcryptjs";
+import { prisma } from "@/lib/db/prisma";
+import { isValidEntityId } from "@/lib/db/ids";
 import { getSession } from "@/lib/auth/session";
 import {
   getActiveVerificationMethod,
@@ -10,21 +12,19 @@ import {
   isStrongPassword,
   PASSWORD_RULES_MESSAGE,
 } from "@/lib/auth/validation";
-import { connectDB } from "@/lib/db/mongoose";
 import {
   isSafePassword,
   validateMutationRequest,
 } from "@/lib/security/request";
 import { enforceRateLimit } from "@/lib/security/rateLimit";
 import { consumeSmsOtp } from "@/lib/auth/smsOtp";
-import { User } from "@/models/User";
 
 export async function POST(req: NextRequest) {
   const invalidRequest = validateMutationRequest(req);
   if (invalidRequest) return invalidRequest;
 
   const session = await getSession();
-  if (!session || session.role !== "admin")
+  if (!session || session.role !== "admin" || !isValidEntityId(session.userId))
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
 
   try {
@@ -35,7 +35,10 @@ export async function POST(req: NextRequest) {
     });
     if (limited) return limited;
 
-    if (!isSafePassword(body.newPassword) || !isStrongPassword(body.newPassword))
+    if (
+      !isSafePassword(body.newPassword) ||
+      !isStrongPassword(body.newPassword)
+    )
       return NextResponse.json(
         { error: PASSWORD_RULES_MESSAGE },
         { status: 400 },
@@ -46,17 +49,21 @@ export async function POST(req: NextRequest) {
         { status: 400 },
       );
 
-    await connectDB();
     const method = await getActiveVerificationMethod();
-    const admin = await User.findOne({ _id: session.userId, role: "admin" })
-      .select("phone securityQuestionId +securityAnswerHash")
-      .lean<{
-        phone?: string;
-        securityQuestionId?: string | null;
-        securityAnswerHash?: string | null;
-      }>();
+    const admin = await prisma.user.findFirst({
+      where: { id: session.userId, role: "admin" },
+      select: {
+        id: true,
+        phone: true,
+        securityQuestionId: true,
+        securityAnswerHash: true,
+      },
+    });
     if (!admin)
-      return NextResponse.json({ error: "Admin account not found." }, { status: 404 });
+      return NextResponse.json(
+        { error: "Admin account not found." },
+        { status: 404 },
+      );
 
     if (method === "sms_otp") {
       if (!admin.phone)
@@ -104,10 +111,10 @@ export async function POST(req: NextRequest) {
     }
 
     const passwordHash = await bcrypt.hash(body.newPassword, 12);
-    await User.updateOne(
-      { _id: session.userId, role: "admin" },
-      { $set: { passwordHash } },
-    );
+    await prisma.user.update({
+      where: { id: admin.id },
+      data: { passwordHash },
+    });
 
     return NextResponse.json({ ok: true });
   } catch (error) {

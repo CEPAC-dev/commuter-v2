@@ -1,13 +1,10 @@
 import { NextRequest, NextResponse } from "next/server";
-import { isValidObjectId, Types } from "mongoose";
+import type { Prisma, UserRole } from "@prisma/client";
 import { adminAuth } from "@/lib/middleware/adminAuth";
-import { connectDB } from "@/lib/db/mongoose";
-import { Notification } from "@/models/Notification";
-import { AdminActivityNotification } from "@/models/AdminActivityNotification";
-import { User } from "@/models/User";
+import { prisma } from "@/lib/db/prisma";
+import { isValidEntityId, newEntityId } from "@/lib/db/ids";
 import { sendPushToUserNotification } from "@/lib/notifications/webPush";
 
-const RECIPIENT_ROLES = new Set(["passenger", "driver"]);
 const ICONS = new Set(["bell", "info", "megaphone", "check", "alert"]);
 const STYLES = new Set(["info", "success", "warning", "urgent"]);
 
@@ -69,90 +66,92 @@ export async function GET(req: NextRequest) {
   const role = (req.nextUrl.searchParams.get("role") ?? "all").trim();
   const query = (req.nextUrl.searchParams.get("q") ?? "").trim().slice(0, 80);
 
-  await connectDB();
-
-  const userQuery: Record<string, unknown> = {
-    role: { $in: ["passenger", "driver"] },
+  const userWhere: Prisma.UserWhereInput = {
+    role:
+      role === "passenger" || role === "driver"
+        ? (role as UserRole)
+        : { in: ["passenger", "driver"] },
+    ...(query
+      ? {
+          OR: [
+            { name: { contains: query, mode: "insensitive" } },
+            { email: { contains: query, mode: "insensitive" } },
+            { phone: { contains: query, mode: "insensitive" } },
+          ],
+        }
+      : {}),
   };
-  if (role !== "all" && (role === "passenger" || role === "driver")) {
-    userQuery.role = role;
-  }
-  if (query) {
-    const matcher = new RegExp(
-      query.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"),
-      "i",
-    );
-    userQuery.$or = [{ name: matcher }, { email: matcher }, { phone: matcher }];
-  }
-  const matchingUsers = await User.find(userQuery).select("_id").lean();
-  const matchingUserIds = matchingUsers.map((user) => user._id);
 
-  const baseFilter: Record<string, unknown> = {
+  const matchingUsers = await prisma.user.findMany({
+    where: userWhere,
+    select: { id: true, name: true, email: true, phone: true, role: true },
+  });
+  const matchingUserIds = matchingUsers.map((u) => u.id);
+  const userById = new Map(matchingUsers.map((u) => [u.id, u]));
+
+  const where: Prisma.NotificationWhereInput = {
     type: "admin_broadcast",
-    userId: matchingUserIds.length ? { $in: matchingUserIds } : { $in: [] },
+    userId: { in: matchingUserIds },
   };
 
   if (status !== "all") {
-    const statusPredicate: Record<string, unknown> = {};
     switch (status) {
       case "pending":
-        statusPredicate.$or = [
+        where.OR = [
           { deliveryStatus: "pending" },
           { deliveredAt: null, seenAt: null, isRead: false },
         ];
         break;
       case "delivered":
-        statusPredicate.$or = [
+        where.OR = [
           { deliveryStatus: "delivered" },
-          { deliveredAt: { $ne: null }, seenAt: null, isRead: false },
+          { deliveredAt: { not: null }, seenAt: null, isRead: false },
         ];
         break;
       case "seen":
-        statusPredicate.$or = [
+        where.OR = [
           { deliveryStatus: "seen" },
-          { seenAt: { $ne: null }, isRead: false },
+          { seenAt: { not: null }, isRead: false },
         ];
         break;
       case "read":
-        statusPredicate.isRead = true;
+        where.isRead = true;
         break;
       default:
         break;
     }
-    Object.assign(baseFilter, statusPredicate);
   }
 
-  const total = await Notification.countDocuments(baseFilter);
-  const broadcasts = await Notification.find(baseFilter)
-    .populate("userId", "name email phone role")
-    .sort({ sentAt: -1, createdAt: -1 })
-    .skip((page - 1) * pageSize)
-    .limit(pageSize)
-    .lean();
+  const [total, broadcasts, unreadCount] = await Promise.all([
+    prisma.notification.count({ where }),
+    prisma.notification.findMany({
+      where,
+      orderBy: [{ sentAt: "desc" }, { createdAt: "desc" }],
+      skip: (page - 1) * pageSize,
+      take: pageSize,
+    }),
+    prisma.notification.count({
+      where: { type: "admin_broadcast", isRead: false },
+    }),
+  ]);
 
   const data = broadcasts.map((item) => {
-    const user = item.userId as {
-      _id?: unknown;
-      name?: string;
-      email?: string;
-      phone?: string;
-      role?: string;
-    } | null;
+    const user = userById.get(item.userId);
     const recipient = user
       ? {
-          id: String(user._id ?? item.userId),
+          id: user.id,
           name: user.name ?? "Unknown user",
           email: user.email ?? undefined,
           phone: user.phone ?? undefined,
           role: (user.role as "passenger" | "driver") ?? "passenger",
         }
       : {
-          id: String(item.userId ?? "unknown"),
+          id: item.userId || "unknown",
           name: "Unknown user",
           role: "passenger" as const,
         };
     return {
-      id: String(item._id),
+      id: item.id,
       source: "broadcast",
       title: item.title,
       body: item.body,
@@ -160,27 +159,27 @@ export async function GET(req: NextRequest) {
       createdAt: item.sentAt ?? item.createdAt ?? new Date(),
       recipient,
       isRead: Boolean(item.isRead),
-      readAt: item.readAt?.toISOString?.() ?? null,
-      seenAt: item.seenAt?.toISOString?.() ?? null,
-      deliveredAt: item.deliveredAt?.toISOString?.() ?? null,
+      readAt: item.readAt?.toISOString() ?? null,
+      seenAt: item.seenAt?.toISOString() ?? null,
+      deliveredAt: item.deliveredAt?.toISOString() ?? null,
       status: getBroadcastStatus(item),
     };
   });
 
-  return NextResponse.json({
-    success: true,
-    data,
-    meta: {
-      page,
-      pageSize,
-      total,
-      totalPages: Math.max(1, Math.ceil(total / pageSize)),
-      unreadCount: await Notification.countDocuments({
-        type: "admin_broadcast",
-        isRead: false,
-      }),
+  return NextResponse.json(
+    {
+      success: true,
+      data,
+      meta: {
+        page,
+        pageSize,
+        total,
+        totalPages: Math.max(1, Math.ceil(total / pageSize)),
+        unreadCount,
+      },
     },
-  }, { headers: { "Cache-Control": "private, no-store" } });
+    { headers: { "Cache-Control": "private, no-store" } },
+  );
 }
 
 export async function POST(req: NextRequest) {
@@ -275,7 +274,8 @@ export async function POST(req: NextRequest) {
     );
   }
 
-  const createdAtFilter: { $gte?: Date; $lte?: Date } = {};
+  let createdFromDate: Date | undefined;
+  let createdToDate: Date | undefined;
   if (body.createdFrom) {
     const from = startOfDay(body.createdFrom);
     if (!from)
@@ -283,7 +283,7 @@ export async function POST(req: NextRequest) {
         { error: "Invalid created-from date" },
         { status: 400 },
       );
-    createdAtFilter.$gte = from;
+    createdFromDate = from;
   }
   if (body.createdTo) {
     const to = endOfDay(body.createdTo);
@@ -292,41 +292,44 @@ export async function POST(req: NextRequest) {
         { error: "Invalid created-to date" },
         { status: 400 },
       );
-    createdAtFilter.$lte = to;
+    createdToDate = to;
   }
-  if (
-    createdAtFilter.$gte &&
-    createdAtFilter.$lte &&
-    createdAtFilter.$gte > createdAtFilter.$lte
-  ) {
+  if (createdFromDate && createdToDate && createdFromDate > createdToDate) {
     return NextResponse.json(
       { error: "Created-from date must be before created-to date" },
       { status: 400 },
     );
   }
 
-  await connectDB();
-  const userFilter: Record<string, unknown> = {
-    role: { $in: ["passenger", "driver"] },
+  const userWhere: Prisma.UserWhereInput = {
+    role:
+      audience === "passengers"
+        ? "passenger"
+        : audience === "drivers"
+          ? "driver"
+          : { in: ["passenger", "driver"] },
   };
-  if (audience === "passengers") userFilter.role = "passenger";
-  if (audience === "drivers") userFilter.role = "driver";
   if (audience === "selected") {
-    const validIds = (body.userIds ?? [])
-      .filter(isValidObjectId)
-      .map((id) => new Types.ObjectId(id));
+    const validIds = (body.userIds ?? []).filter(isValidEntityId);
     if (validIds.length !== (body.userIds ?? []).length) {
       return NextResponse.json(
         { error: "One or more selected users are invalid" },
         { status: 400 },
       );
     }
-    userFilter._id = { $in: validIds };
+    userWhere.id = { in: validIds };
   }
-  if (Object.keys(createdAtFilter).length > 0)
-    userFilter.createdAt = createdAtFilter;
+  if (createdFromDate || createdToDate) {
+    userWhere.createdAt = {
+      ...(createdFromDate ? { gte: createdFromDate } : {}),
+      ...(createdToDate ? { lte: createdToDate } : {}),
+    };
+  }
 
-  const recipients = await User.find(userFilter).select("_id").lean();
+  const recipients = await prisma.user.findMany({
+    where: userWhere,
+    select: { id: true },
+  });
   if (recipients.length === 0) {
     return NextResponse.json(
       { error: "No users match the selected audience" },
@@ -334,6 +337,7 @@ export async function POST(req: NextRequest) {
     );
   }
 
+  const now = new Date();
   const data = {
     icon,
     style,
@@ -341,29 +345,28 @@ export async function POST(req: NextRequest) {
     deliveredBy: auth.userId,
   };
   const docs = recipients.map((recipient) => ({
-    userId: recipient._id,
+    id: newEntityId(),
+    userId: recipient.id,
     type: "admin_broadcast",
     title,
     body: message,
     titleAr,
     bodyAr: messageAr,
     data,
-    sentAt: new Date(),
+    sentAt: now,
     deliveryStatus: "delivered",
-    deliveredAt: new Date(),
+    deliveredAt: now,
     seenAt: null,
     isRead: false,
     readAt: null,
   }));
 
-  const inserted = await Notification.insertMany(docs);
-  for (let offset = 0; offset < inserted.length; offset += 50) {
+  await prisma.notification.createMany({ data: docs });
+  for (let offset = 0; offset < docs.length; offset += 50) {
     await Promise.all(
-      inserted
+      docs
         .slice(offset, offset + 50)
-        .map((notification) =>
-          sendPushToUserNotification(String(notification._id)),
-        ),
+        .map((n) => sendPushToUserNotification(n.id)),
     );
   }
   return NextResponse.json(

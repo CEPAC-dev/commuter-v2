@@ -1,7 +1,9 @@
 import { NextRequest, NextResponse } from "next/server";
 import bcrypt from "bcryptjs";
-import { connectDB } from "@/lib/db/mongoose";
-import { User } from "@/models/User";
+import {
+  findUserByEmailAndRole,
+  findUserByPhoneAndRole,
+} from "@/lib/repositories/user.repo";
 import { createSession } from "@/lib/auth/session";
 import {
   isPasswordInput,
@@ -9,6 +11,7 @@ import {
   validateMutationRequest,
 } from "@/lib/security/request";
 import { normalizeEgyptPhone } from "@/lib/auth/validation";
+
 export async function POST(req: NextRequest) {
   const invalidRequest = validateMutationRequest(req);
   if (invalidRequest) return invalidRequest;
@@ -26,8 +29,6 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    await connectDB();
-
     const identifier = phone.normalize("NFKC").trim();
     const isEmail = identifier.includes("@");
     const normalizedIdentifier = isEmail
@@ -39,19 +40,9 @@ export async function POST(req: NextRequest) {
         { status: 401 },
       );
 
-    const user = await User.findOne(
-      isEmail
-        ? { email: normalizedIdentifier, role: "admin" }
-        : { phone: normalizedIdentifier, role: "admin" },
-    )
-      .select("+passwordHash email name resetPassword")
-      .lean<{
-        _id?: unknown;
-        passwordHash?: string;
-        email?: string;
-        name?: string;
-        resetPassword?: boolean;
-      }>();
+    const user = isEmail
+      ? await findUserByEmailAndRole(normalizedIdentifier, "admin")
+      : await findUserByPhoneAndRole(normalizedIdentifier, "admin");
 
     if (!user?.passwordHash) {
       return NextResponse.json(
@@ -69,7 +60,7 @@ export async function POST(req: NextRequest) {
     }
 
     await createSession({
-      userId: String(user._id),
+      userId: user.id,
       email: user.email ?? "",
       role: "admin",
     });

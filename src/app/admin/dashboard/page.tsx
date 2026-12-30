@@ -1,12 +1,8 @@
 import { redirect } from "next/navigation";
 import { CalendarClock, Car, Route, Users } from "lucide-react";
 import { getSession } from "@/lib/auth/session";
-import { connectDB } from "@/lib/db/mongoose";
-import { User } from "@/models/User";
-import { Trip } from "@/models/Trip";
-import { Ride } from "@/models/Ride";
-import { Availability } from "@/models/Availability";
-import { buildEligibleMatchTripFilter } from "@/lib/matchingEndpointGuards";
+import { prisma } from "@/lib/db/prisma";
+import { findTripDtos } from "@/lib/repositories/booking.repo";
 import LanguageToggle from "@/components/layout/LanguageToggle";
 import MatchRideForm from "@/components/admin/MatchRideForm";
 import DashboardCharts from "@/components/admin/DashboardCharts";
@@ -30,31 +26,30 @@ async function loadDashboardCharts() {
   since.setHours(0, 0, 0, 0);
 
   const [tripsByDay, usersByDay, ridesByStatus] = await Promise.all([
-    Trip.aggregate<{ _id: string; count: number }>([
-      { $match: { createdAt: { $gte: since } } },
-      {
-        $group: {
-          _id: { $dateToString: { format: "%Y-%m-%d", date: "$createdAt" } },
-          count: { $sum: 1 },
-        },
-      },
-    ]),
-    User.aggregate<{ _id: string; count: number }>([
-      { $match: { createdAt: { $gte: since } } },
-      {
-        $group: {
-          _id: { $dateToString: { format: "%Y-%m-%d", date: "$createdAt" } },
-          count: { $sum: 1 },
-        },
-      },
-    ]),
-    Ride.aggregate<{ _id: string; count: number }>([
-      { $group: { _id: "$status", count: { $sum: 1 } } },
-    ]),
+    prisma.$queryRaw<Array<{ day: string; count: bigint }>>`
+      SELECT TO_CHAR(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD') AS day, COUNT(*)::bigint AS count
+      FROM trips
+      WHERE created_at >= ${since}
+      GROUP BY day
+    `,
+    prisma.$queryRaw<Array<{ day: string; count: bigint }>>`
+      SELECT TO_CHAR(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD') AS day, COUNT(*)::bigint AS count
+      FROM users
+      WHERE created_at >= ${since}
+      GROUP BY day
+    `,
+    prisma.ride.groupBy({
+      by: ["status"],
+      _count: { _all: true },
+    }),
   ]);
 
-  const tripsMap = new Map(tripsByDay.map((row) => [row._id, row.count]));
-  const usersMap = new Map(usersByDay.map((row) => [row._id, row.count]));
+  const tripsMap = new Map(
+    tripsByDay.map((row) => [row.day, Number(row.count)]),
+  );
+  const usersMap = new Map(
+    usersByDay.map((row) => [row.day, Number(row.count)]),
+  );
 
   const daily = Array.from({ length: DAILY_WINDOW_DAYS }, (_, i) => {
     const d = new Date(since);
@@ -69,8 +64,8 @@ async function loadDashboardCharts() {
   });
 
   const rideStatus = ridesByStatus.map((row) => ({
-    status: row._id,
-    count: row.count,
+    status: row.status,
+    count: row._count._all,
   }));
 
   return { daily, rideStatus };
@@ -81,28 +76,30 @@ export default async function AdminDashboardPage() {
   if (!session) redirect("/admin/signup");
   if (session.role !== "admin") redirect("/admin/signup");
 
-  await connectDB();
   const [userCount, tripCount, rideCount, availabilityCount] =
     await Promise.all([
-      User.countDocuments(),
-      Trip.countDocuments(),
-      Ride.countDocuments(),
-      Availability.countDocuments(),
+      prisma.user.count(),
+      prisma.trip.count(),
+      prisma.ride.count(),
+      prisma.availability.count(),
     ]);
 
   const charts = await loadDashboardCharts();
 
   const [drivers, trips] = await Promise.all([
-    User.find({ role: "driver" })
-      .select("_id name phone email")
-      .sort({ name: 1 })
-      .lean(),
-    Trip.find(buildEligibleMatchTripFilter())
-      .select(
-        "_id tripNumber date pickupTime arrivalTime pickup dropoff pickupStation dropoffStation vehicleType rideType priceEgp numberOfPassengers userId",
-      )
-      .sort({ date: 1, pickupTime: 1 })
-      .lean(),
+    prisma.user.findMany({
+      where: { role: "driver" },
+      select: { id: true, name: true, phone: true, email: true },
+      orderBy: { name: "asc" },
+    }),
+    findTripDtos(
+      {
+        status: "submitted",
+        paymentStatus: "paid",
+        rideId: null,
+      },
+      { orderBy: [{ date: "asc" }, { pickupTime: "asc" }] },
+    ),
   ]);
 
   const cards = [
@@ -227,10 +224,10 @@ export default async function AdminDashboardPage() {
       <MatchRideForm
         initialDate={new Date().toISOString().slice(0, 10)}
         drivers={drivers.map((driver) => ({
-          _id: String(driver._id),
+          _id: driver.id,
           name: driver.name,
           phone: driver.phone,
-          email: driver.email,
+          email: driver.email ?? undefined,
         }))}
         trips={trips.map((trip) => ({
           _id: String(trip._id),
@@ -240,8 +237,8 @@ export default async function AdminDashboardPage() {
           arrivalTime: trip.arrivalTime,
           pickup: trip.pickup,
           dropoff: trip.dropoff,
-          pickupStation: trip.pickupStation,
-          dropoffStation: trip.dropoffStation,
+          pickupStation: (trip.pickupStation ?? undefined) as any,
+          dropoffStation: (trip.dropoffStation ?? undefined) as any,
           vehicleType: trip.vehicleType,
           rideType: trip.rideType,
           priceEgp: trip.priceEgp,

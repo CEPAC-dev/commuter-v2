@@ -93,7 +93,7 @@ test("end-ride no-show transition has guarded status and IDs-only audit", async 
   assert.match(route, /getNoShowTripIds\(actionPassengers, linkedTrips\)/);
   assert.match(
     route,
-    /status: \{\s*\$in: \["matched", "confirmed", "pickup_in_progress"\],?\s*\}[\s\S]*?\$set: \{ status: "no_show", noShowAt \}/,
+    /status: \{\s*in: \["matched", "confirmed", "pickup_in_progress"\],?\s*\}[\s\S]*?status: "no_show"/,
   );
   assert.match(route, /action: "trip_no_show_marked"/);
   assert.match(

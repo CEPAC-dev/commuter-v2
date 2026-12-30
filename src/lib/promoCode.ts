@@ -1,12 +1,12 @@
 import "server-only";
 import { randomBytes } from "crypto";
-import mongoose, { Types, type ClientSession } from "mongoose";
-import { connectDB } from "@/lib/db/mongoose";
+import { prisma, withTx, type TxClient } from "@/lib/db/prisma";
+import { isValidEntityId, newEntityId } from "@/lib/db/ids";
+import {
+  claimPromoCodeSlot,
+  decrementPromoCodeSlot,
+} from "@/lib/repositories/growth.repo";
 import { isPromoCodeExpired } from "@/lib/promoCodeShared";
-import { PromoCode } from "@/models/PromoCode";
-import { PromoCodeUsage } from "@/models/PromoCodeUsage";
-import { Request } from "@/models/Request";
-import { Trip } from "@/models/Trip";
 import { releasePromoUsageForTripWith } from "@/lib/promoUsageRelease";
 import { releasePromoForRequestWith } from "@/lib/requestPromoRelease";
 
@@ -36,14 +36,22 @@ export interface PromoCodeApplyResult {
   normalizedCode?: string;
 }
 
+function resolveTxClient(candidate: unknown): TxClient | null {
+  if (
+    candidate &&
+    typeof candidate === "object" &&
+    "$queryRaw" in candidate &&
+    "promoCode" in candidate
+  ) {
+    return candidate as TxClient;
+  }
+  return null;
+}
+
 export function normalizePromoCode(code: string): string {
   return code.trim().toUpperCase();
 }
 
-/**
- * Computes the final price for a base fare after applying a promo discount.
- * Percentage discounts scale the price; fixed discounts subtract a flat EGP amount.
- */
 export function computePromoDiscountedPrice(
   basePriceEgp: number,
   discountType: PromoDiscountType,
@@ -59,8 +67,6 @@ export function computePromoDiscountedPrice(
 }
 
 export async function generatePromoCode(): Promise<string> {
-  await connectDB();
-
   for (let attempt = 0; attempt < MAX_CODE_ATTEMPTS; attempt += 1) {
     const bytes = randomBytes(6);
     const suffix = Array.from(
@@ -68,7 +74,10 @@ export async function generatePromoCode(): Promise<string> {
       (byte) => PROMO_ALPHABET[byte % PROMO_ALPHABET.length],
     ).join("");
     const code = `PROMO-${suffix}`;
-    const exists = await PromoCode.exists({ code });
+    const exists = await prisma.promoCode.findUnique({
+      where: { code },
+      select: { id: true },
+    });
     if (!exists) return code;
   }
 
@@ -78,21 +87,22 @@ export async function generatePromoCode(): Promise<string> {
 export async function validateAndPreviewPromoCode(
   code: string,
 ): Promise<PromoCodePreviewResult> {
-  await connectDB();
-
   const normalizedCode = normalizePromoCode(code);
   if (!normalizedCode) {
     return { valid: false, message: "Promo code is required." };
   }
 
-  const promo = await PromoCode.findOne({ code: normalizedCode }).lean<{
-    discountType: PromoDiscountType;
-    discountValue: number;
-    maxUses: number | null;
-    usedCount: number;
-    isActive: boolean;
-    expiresAt: Date | null;
-  } | null>();
+  const promo = await prisma.promoCode.findUnique({
+    where: { code: normalizedCode },
+    select: {
+      discountType: true,
+      discountValue: true,
+      maxUses: true,
+      usedCount: true,
+      isActive: true,
+      expiresAt: true,
+    },
+  });
   if (!promo) {
     return { valid: false, message: "Promo code not found." };
   }
@@ -119,11 +129,9 @@ export async function applyPromoCodeToTrip(
   code: string,
   userId: string,
   tripId: string,
-  session?: ClientSession,
+  txOrSession?: unknown,
 ): Promise<PromoCodeApplyResult> {
-  await connectDB();
-
-  if (!Types.ObjectId.isValid(userId) || !Types.ObjectId.isValid(tripId)) {
+  if (!isValidEntityId(userId) || !isValidEntityId(tripId)) {
     return { success: false, message: "Invalid user or trip." };
   }
 
@@ -132,189 +140,141 @@ export async function applyPromoCodeToTrip(
     return { success: false, message: "Promo code is required." };
   }
 
-  const promo = await PromoCode.findOneAndUpdate(
-    {
-      code: normalizedCode,
-      isActive: true,
-      $and: [
-        { $or: [{ expiresAt: null }, { expiresAt: { $gt: new Date() } }] },
-        { $or: [{ maxUses: null }, { $expr: { $lt: ["$usedCount", "$maxUses"] } }] },
-      ],
-    },
-    { $inc: { usedCount: 1 } },
-    {
-      returnDocument: "after",
-      select: "_id discountType discountValue code expiresAt",
-      ...(session ? { session } : {}),
-    },
-  ).lean<{
-    _id: Types.ObjectId;
-    discountType: PromoDiscountType;
-    discountValue: number;
-    code: string;
-    expiresAt: Date | null;
-  } | null>();
+  const externalTx = resolveTxClient(txOrSession);
 
-  if (!promo) {
-    return {
-      success: false,
-      message: "Promo code is invalid, inactive, expired, or exhausted.",
-      normalizedCode,
-    };
-  }
+  const run = async (db: TxClient): Promise<PromoCodeApplyResult> => {
+    const promo = await claimPromoCodeSlot(db, normalizedCode);
+    if (!promo) {
+      return {
+        success: false,
+        message: "Promo code is invalid, inactive, expired, or exhausted.",
+        normalizedCode,
+      };
+    }
 
-  if (isPromoCodeExpired(promo.expiresAt)) {
-    await PromoCode.updateOne(
-      { _id: promo._id, usedCount: { $gt: 0 } },
-      { $inc: { usedCount: -1 } },
-      session ? { session } : {},
-    );
-    return {
-      success: false,
-      message: "This code has expired.",
-      normalizedCode,
-    };
-  }
+    if (isPromoCodeExpired(promo.expires_at)) {
+      await decrementPromoCodeSlot(db, promo.id);
+      return {
+        success: false,
+        message: "This code has expired.",
+        normalizedCode,
+      };
+    }
 
-  const [usage] = await PromoCodeUsage.create(
-    [
-      {
-        promoCode: promo._id,
-        user: new Types.ObjectId(userId),
-        trip: new Types.ObjectId(tripId),
-        discountType: promo.discountType,
-        discountValue: promo.discountValue,
+    const usage = await db.promoCodeUsage.create({
+      data: {
+        id: newEntityId(),
+        promoCodeId: promo.id,
+        userId,
+        tripId,
+        discountType: promo.discount_type,
+        discountValue: promo.discount_value,
       },
-    ],
-    session ? { session } : {},
-  );
+    });
 
-  return {
-    success: true,
-    message: "Promo code applied.",
-    discountType: promo.discountType,
-    discountValue: promo.discountValue,
-    promoCodeId: String(promo._id),
-    usageId: String(usage._id),
-    normalizedCode: promo.code,
+    return {
+      success: true,
+      message: "Promo code applied.",
+      discountType: promo.discount_type,
+      discountValue: promo.discount_value,
+      promoCodeId: promo.id,
+      usageId: usage.id,
+      normalizedCode: promo.code,
+    };
   };
+
+  return externalTx ? run(externalTx) : withTx(run);
 }
 
 export async function rollbackPromoCodeUsage(
   usageId: string,
   promoCodeId: string,
 ): Promise<void> {
-  await connectDB();
-  if (!Types.ObjectId.isValid(usageId) || !Types.ObjectId.isValid(promoCodeId)) {
+  if (!isValidEntityId(usageId) || !isValidEntityId(promoCodeId)) {
     return;
   }
 
-  await PromoCodeUsage.deleteOne({ _id: usageId });
-  await PromoCode.updateOne(
-    { _id: promoCodeId, usedCount: { $gt: 0 } },
-    { $inc: { usedCount: -1 } },
-  );
+  await withTx(async (tx) => {
+    const deleted = await tx.promoCodeUsage.deleteMany({
+      where: { id: usageId },
+    });
+    if (deleted.count > 0) {
+      await decrementPromoCodeSlot(tx, promoCodeId);
+    }
+  });
 }
 
-async function releasePromoCodeUsageInSession(
-  tripId: Types.ObjectId,
-  session: ClientSession,
+async function releasePromoCodeUsageInTx(
+  tripId: string,
+  tx: TxClient,
 ): Promise<number> {
   return releasePromoUsageForTripWith(
     {
       async findUsageForTrip(id) {
-        const usages = await PromoCodeUsage.find({ trip: new Types.ObjectId(id) })
-          .select("_id promoCode")
-          .session(session)
-          .lean<{ _id: Types.ObjectId; promoCode: Types.ObjectId }[]>();
-        return usages.map((usage) => ({
-          id: String(usage._id),
-          promoCodeId: String(usage.promoCode),
+        const usages = await tx.promoCodeUsage.findMany({
+          where: { tripId: id },
+          select: { id: true, promoCodeId: true },
+        });
+        return usages.map((u) => ({
+          id: u.id,
+          promoCodeId: u.promoCodeId,
         }));
       },
       async deleteUsage(id) {
-        const result = await PromoCodeUsage.deleteOne(
-          { _id: new Types.ObjectId(id), trip: tripId },
-          { session },
-        );
-        return result.deletedCount === 1;
+        const res = await tx.promoCodeUsage.deleteMany({
+          where: { id, tripId },
+        });
+        return res.count === 1;
       },
       async decrementUsedCount(promoCodeId) {
-        await PromoCode.updateOne(
-          { _id: new Types.ObjectId(promoCodeId), usedCount: { $gt: 0 } },
-          { $inc: { usedCount: -1 } },
-          { session },
-        );
+        await decrementPromoCodeSlot(tx, promoCodeId);
       },
     },
-    String(tripId),
+    tripId,
   );
 }
 
 export async function releasePromoCodeUsageForTrip(
-  tripId: string | Types.ObjectId,
-  session?: ClientSession,
+  tripId: string | { toString(): string },
+  txOrSession?: unknown,
 ): Promise<number> {
-  await connectDB();
-  const normalizedId = new Types.ObjectId(tripId);
-  if (session) return releasePromoCodeUsageInSession(normalizedId, session);
+  const id = String(tripId);
+  if (!isValidEntityId(id)) return 0;
 
-  const dbSession = await mongoose.startSession();
-  let released = 0;
-  try {
-    await dbSession.withTransaction(async () => {
-      released = await releasePromoCodeUsageInSession(normalizedId, dbSession);
-    });
-    return released;
-  } finally {
-    await dbSession.endSession();
+  const externalTx = resolveTxClient(txOrSession);
+  if (externalTx) {
+    return releasePromoCodeUsageInTx(id, externalTx);
   }
+  return withTx((tx) => releasePromoCodeUsageInTx(id, tx));
 }
 
 export async function releasePromoForRequest(
-  requestId: string | Types.ObjectId,
-  options: { session?: ClientSession } = {},
+  requestId: string | { toString(): string },
+  options: { tx?: TxClient; session?: unknown } = {},
 ): Promise<number> {
-  await connectDB();
-  const normalizedId = new Types.ObjectId(requestId);
-  const release = (session: ClientSession) =>
+  const id = String(requestId);
+  if (!isValidEntityId(id)) return 0;
+
+  const externalTx = options.tx ?? resolveTxClient(options.session);
+  const release = (tx: TxClient) =>
     releasePromoForRequestWith(
       {
-        async getRequest(id) {
-          return Request.findById(id)
-            .select("status paymentStatus")
-            .session(session)
-            .lean<{ status: string; paymentStatus: string } | null>();
+        async getRequest(reqId) {
+          return tx.request.findUnique({
+            where: { id: reqId },
+            select: { status: true, paymentStatus: true },
+          });
         },
-        async findTripsForRequest(id) {
-          const trips = await Trip.find({ requestId: new Types.ObjectId(id) })
-            .select("_id status paymentStatus")
-            .session(session)
-            .lean<
-              { _id: Types.ObjectId; status: string; paymentStatus: string }[]
-            >();
-          return trips.map((trip) => ({
-            id: String(trip._id),
-            status: trip.status,
-            paymentStatus: trip.paymentStatus,
-          }));
+        async findTripsForRequest(reqId) {
+          return tx.trip.findMany({
+            where: { requestId: reqId },
+            select: { id: true, status: true, paymentStatus: true },
+          });
         },
-        releaseTrip: (tripId) =>
-          releasePromoCodeUsageForTrip(tripId, session),
+        releaseTrip: (tid) => releasePromoCodeUsageInTx(tid, tx),
       },
-      String(normalizedId),
+      id,
     );
 
-  if (options.session) return release(options.session);
-
-  const dbSession = await mongoose.startSession();
-  let released = 0;
-  try {
-    await dbSession.withTransaction(async () => {
-      released = await release(dbSession);
-    });
-    return released;
-  } finally {
-    await dbSession.endSession();
-  }
+  return externalTx ? release(externalTx) : withTx(release);
 }

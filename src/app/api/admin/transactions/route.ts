@@ -1,24 +1,18 @@
 import { NextRequest, NextResponse } from "next/server";
-import { connectDB } from "@/lib/db/mongoose";
-import { WalletTransaction } from "@/models/WalletTransaction";
-import { Payment } from "@/models/Payment";
-import { Trip } from "@/models/Trip";
-import { User } from "@/models/User";
+import type { Prisma, WalletTxStatus, WalletTxType } from "@prisma/client";
+import { prisma } from "@/lib/db/prisma";
+import { isValidEntityId } from "@/lib/db/ids";
+import { fromMinor, fromOptionalMinor, toMinor } from "@/lib/db/money";
 import { adminAuth } from "@/lib/middleware/adminAuth";
 import { PERMISSIONS } from "@/lib/auth/permissions";
-import { Types } from "mongoose";
 import {
-  escapeRegexLiteral,
   isReferralDescriptionCategory,
-  referralDescriptionPattern,
   type ReferralDescriptionCategory,
 } from "@/lib/admin/transactionDescriptionFilters";
 
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
 
-// Match server-side filters + build MongoDB query from query params. Shared
-// with the export route so filters stay identical.
 export interface TxFilters {
   search?: string;
   status?: string[];
@@ -33,6 +27,46 @@ export interface TxFilters {
   maxAmount?: number | null;
   userId?: string | null;
   bookingId?: string | null;
+}
+
+const VALID_TX_STATUSES = new Set<string>([
+  "pending",
+  "completed",
+  "failed",
+  "cancelled",
+]);
+const VALID_TX_TYPES = new Set<string>([
+  "topup",
+  "payment",
+  "refund",
+  "earning",
+  "withdrawal",
+  "referral_bonus",
+  "compensation",
+  "payment_reserved",
+  "payment_captured",
+  "payment_released",
+  "kashier_payment",
+  "payment_refund_partial",
+  "cancellation_penalty",
+  "debt_repayment",
+]);
+
+function descriptionCategoryClause(
+  category: ReferralDescriptionCategory,
+): Prisma.WalletTransactionWhereInput {
+  const base =
+    category === "referrer_bonus"
+      ? "Referral bonus"
+      : category === "welcome_referral_bonus"
+        ? "Welcome referral bonus"
+        : "Admin referral welcome bonus";
+  return {
+    OR: [
+      { description: { equals: base, mode: "insensitive" } },
+      { description: { equals: `${base} (reconciled)`, mode: "insensitive" } },
+    ],
+  };
 }
 
 export function parseFilters(sp: URLSearchParams): TxFilters {
@@ -72,81 +106,86 @@ export function parseFilters(sp: URLSearchParams): TxFilters {
   };
 }
 
-export async function buildTxQuery(
+export async function buildTxWhere(
   f: TxFilters,
-): Promise<Record<string, unknown>> {
-  const q: Record<string, unknown> = {};
-  if (f.status && f.status.length) q.status = { $in: f.status };
+): Promise<Prisma.WalletTransactionWhereInput> {
+  const and: Prisma.WalletTransactionWhereInput[] = [];
+
+  if (f.status && f.status.length) {
+    const validStatuses = f.status.filter((s): s is WalletTxStatus =>
+      VALID_TX_STATUSES.has(s),
+    );
+    and.push({ status: { in: validStatuses } });
+  }
+
   const typeConstraints: string[][] = [];
   if (f.type?.length) typeConstraints.push(f.type);
   if (f.descriptionCategory) typeConstraints.push(["referral_bonus"]);
-  if (f.userId && Types.ObjectId.isValid(f.userId))
-    q.userId = new Types.ObjectId(f.userId);
-  if (f.bookingId && Types.ObjectId.isValid(f.bookingId))
-    q.bookingId = new Types.ObjectId(f.bookingId);
+
+  if (f.userId && isValidEntityId(f.userId)) {
+    and.push({ userId: f.userId });
+  }
+  if (f.bookingId && isValidEntityId(f.bookingId)) {
+    and.push({ bookingId: f.bookingId });
+  }
   if (f.dateFrom || f.dateTo) {
-    const range: Record<string, Date> = {};
-    if (f.dateFrom) range.$gte = f.dateFrom;
-    if (f.dateTo) range.$lte = f.dateTo;
-    q.createdAt = range;
+    and.push({
+      createdAt: {
+        ...(f.dateFrom ? { gte: f.dateFrom } : {}),
+        ...(f.dateTo ? { lte: f.dateTo } : {}),
+      },
+    });
   }
   if (f.minAmount != null || f.maxAmount != null) {
-    const range: Record<string, number> = {};
-    if (f.minAmount != null) range.$gte = f.minAmount;
-    if (f.maxAmount != null) range.$lte = f.maxAmount;
-    q.amountEgp = range;
+    and.push({
+      amountMinor: {
+        ...(f.minAmount != null ? { gte: toMinor(f.minAmount) } : {}),
+        ...(f.maxAmount != null ? { lte: toMinor(f.maxAmount) } : {}),
+      },
+    });
   }
+
   if (f.search) {
     const s = f.search;
-    const or: Record<string, unknown>[] = [
-      { description: { $regex: s, $options: "i" } },
+    const or: Prisma.WalletTransactionWhereInput[] = [
+      { description: { contains: s, mode: "insensitive" } },
       { kashierOrderId: s },
       { kashierPayoutId: s },
-      { kashierTransactionIds: s },
+      { kashierTransactionIds: { has: s } },
     ];
-    if (Types.ObjectId.isValid(s)) {
-      or.push({ _id: new Types.ObjectId(s) });
-      or.push({ paymentId: new Types.ObjectId(s) });
-      or.push({ bookingId: new Types.ObjectId(s) });
-      or.push({ userId: new Types.ObjectId(s) });
+    if (isValidEntityId(s)) {
+      or.push({ id: s });
+      or.push({ paymentId: s });
+      or.push({ bookingId: s });
+      or.push({ userId: s });
     }
-    // Match by user email/phone (single indirection).
-    const users = await User.find({
-      $or: [
-        { email: { $regex: s, $options: "i" } },
-        { phone: { $regex: s, $options: "i" } },
-        { name: { $regex: s, $options: "i" } },
-      ],
-    })
-      .select("_id")
-      .limit(50)
-      .lean<{ _id: Types.ObjectId }[]>();
-    if (users.length) {
-      or.push({ userId: { $in: users.map((u) => u._id) } });
-    }
-    q.$or = or;
-  }
-  const descriptionFilters: Record<string, unknown>[] = [];
-  if (f.descriptionCategory) {
-    descriptionFilters.push({
-      description: referralDescriptionPattern(f.descriptionCategory),
+    const users = await prisma.user.findMany({
+      where: {
+        OR: [
+          { email: { contains: s, mode: "insensitive" } },
+          { phone: { contains: s, mode: "insensitive" } },
+          { name: { contains: s, mode: "insensitive" } },
+        ],
+      },
+      select: { id: true },
+      take: 50,
     });
+    if (users.length) {
+      or.push({ userId: { in: users.map((u) => u.id) } });
+    }
+    and.push({ OR: or });
+  }
+
+  if (f.descriptionCategory) {
+    and.push(descriptionCategoryClause(f.descriptionCategory));
   }
   if (f.descriptionSearch) {
-    const escapedSearch = escapeRegexLiteral(f.descriptionSearch);
-    descriptionFilters.push({
-      description: { $regex: escapedSearch, $options: "i" },
+    and.push({
+      description: { contains: f.descriptionSearch, mode: "insensitive" },
     });
   }
-  if (descriptionFilters.length) {
-    q.$and = [
-      ...((q.$and as Record<string, unknown>[] | undefined) ?? []),
-      ...descriptionFilters,
-    ];
-  }
+
   if (f.paymentMethod) {
-    // Wallet method = ledger types that mutate wallet directly; Kashier method
-    // = topup/withdrawal/gateway-linked; mixed = payment_reserved/captured/released with paymentId.
     if (f.paymentMethod === "wallet") {
       typeConstraints.push([
         "payment",
@@ -165,115 +204,117 @@ export async function buildTxQuery(
         "payment_refund_partial",
       ]);
     } else if (f.paymentMethod === "mixed") {
-      q.paymentId = { $exists: true, $ne: null };
+      and.push({ paymentId: { not: null } });
     }
   }
-  if (f.financialView === "refundable") {
-    const refundablePayments = await Payment.find(
-      {
-        overallStatus: { $in: ["paid", "partially_refunded"] },
-        $expr: { $lt: ["$refundedAmountEgp", "$totalEgp"] },
-      },
-      { _id: 1 },
-    ).lean<{ _id: Types.ObjectId }[]>();
 
-    const paymentIds = refundablePayments.map((p) => p._id);
-    if (paymentIds.length) {
-      q.paymentId = { $in: paymentIds };
-    } else {
-      q.paymentId = { $in: [] };
-    }
+  if (f.financialView === "refundable") {
+    const refundableRows = await prisma.$queryRaw<Array<{ id: string }>>`
+      SELECT id
+      FROM public.payments
+      WHERE overall_status IN ('paid', 'partially_refunded')
+        AND refunded_minor < total_minor
+    `;
+    and.push({ paymentId: { in: refundableRows.map((p) => p.id) } });
   }
+
   if (f.financialView === "net_collected") {
-    q.type = { $in: ["payment_captured", "refund", "payment_refund_partial"] };
-    q.status = "completed";
+    typeConstraints.push([
+      "payment_captured",
+      "refund",
+      "payment_refund_partial",
+    ]);
+    and.push({ status: "completed" });
   }
+
   if (typeConstraints.length) {
     const [first, ...remaining] = typeConstraints;
-    const allowedTypes = first.filter((type) =>
-      remaining.every((constraint) => constraint.includes(type)),
-    );
-    q.type = { $in: allowedTypes };
+    const allowedTypes = first
+      .filter((t) => remaining.every((c) => c.includes(t)))
+      .filter((t): t is WalletTxType => VALID_TX_TYPES.has(t));
+    and.push({ type: { in: allowedTypes } });
   }
-  return q;
+
+  return and.length > 0 ? { AND: and } : {};
 }
 
 export async function GET(req: NextRequest) {
   const auth = await adminAuth(PERMISSIONS.TRANSACTIONS_VIEW);
   if (!auth.authorized) return auth.response;
 
-  await connectDB();
-
   const sp = req.nextUrl.searchParams;
   const filters = parseFilters(sp);
   const page = Math.max(1, Number(sp.get("page") ?? 1) || 1);
   const limit = Math.min(100, Math.max(1, Number(sp.get("limit") ?? 25) || 25));
 
-  const query = await buildTxQuery(filters);
+  const where = await buildTxWhere(filters);
 
   const [total, rows] = await Promise.all([
-    WalletTransaction.countDocuments(query),
-    WalletTransaction.find(query)
-      .sort({ createdAt: -1 })
-      .skip((page - 1) * limit)
-      .limit(limit)
-      .lean<Record<string, unknown>[]>(),
+    prisma.walletTransaction.count({ where }),
+    prisma.walletTransaction.findMany({
+      where,
+      orderBy: { createdAt: "desc" },
+      skip: (page - 1) * limit,
+      take: limit,
+    }),
   ]);
 
-  // Batch-fetch related User + Payment for the returned page.
   const userIds = Array.from(
-    new Set(rows.map((r) => String(r.userId)).filter(Boolean)),
+    new Set(rows.map((r) => r.userId).filter(Boolean)),
   );
   const paymentIds = Array.from(
-    new Set(
-      rows.map((r) => (r.paymentId ? String(r.paymentId) : "")).filter(Boolean),
-    ),
+    new Set(rows.map((r) => r.paymentId ?? "").filter(Boolean)),
   );
   const bookingIds = Array.from(
-    new Set(
-      rows.map((r) => (r.bookingId ? String(r.bookingId) : "")).filter(Boolean),
-    ),
+    new Set(rows.map((r) => r.bookingId ?? "").filter(Boolean)),
   );
-  const [users, payments, tripCounts] = await Promise.all([
-    User.find({ _id: { $in: userIds } })
-      .select("name email phone")
-      .lean<
-        { _id: Types.ObjectId; name: string; email?: string; phone?: string }[]
-      >(),
-    Payment.find({ _id: { $in: paymentIds } })
-      .select(
-        "totalEgp walletAmountEgp gatewayAmountEgp overallStatus bookingId",
-      )
-      .lean<Record<string, unknown>[]>(),
-    Trip.aggregate<{ _id: Types.ObjectId; count: number }>([
-      {
-        $match: {
-          $or: [
-            {
-              requestId: {
-                $in: bookingIds.map((id) => new Types.ObjectId(id)),
-              },
-            },
-            {
-              _id: { $in: bookingIds.map((id) => new Types.ObjectId(id)) },
-              requestId: null,
-            },
-          ],
-        },
-      },
-      {
-        $group: {
-          _id: { $ifNull: ["$requestId", "$_id"] },
-          count: { $sum: 1 },
-        },
-      },
-    ]),
+
+  const [users, payments, requestTrips, standaloneTrips] = await Promise.all([
+    userIds.length
+      ? prisma.user.findMany({
+          where: { id: { in: userIds } },
+          select: { id: true, name: true, email: true, phone: true },
+        })
+      : Promise.resolve([]),
+    paymentIds.length
+      ? prisma.payment.findMany({
+          where: { id: { in: paymentIds } },
+          select: {
+            id: true,
+            totalMinor: true,
+            walletAmountMinor: true,
+            gatewayAmountMinor: true,
+            overallStatus: true,
+            bookingId: true,
+          },
+        })
+      : Promise.resolve([]),
+    bookingIds.length
+      ? prisma.trip.groupBy({
+          by: ["requestId"],
+          where: { requestId: { in: bookingIds } },
+          _count: { _all: true },
+        })
+      : Promise.resolve([]),
+    bookingIds.length
+      ? prisma.trip.findMany({
+          where: { id: { in: bookingIds }, requestId: null },
+          select: { id: true },
+        })
+      : Promise.resolve([]),
   ]);
-  const userMap = new Map(users.map((u) => [String(u._id), u]));
-  const paymentMap = new Map(payments.map((p) => [String(p._id), p]));
-  const tripCountMap = new Map(
-    tripCounts.map((row) => [String(row._id), row.count]),
-  );
+
+  const userMap = new Map(users.map((u) => [u.id, u]));
+  const paymentMap = new Map(payments.map((p) => [p.id, p]));
+  const tripCountMap = new Map<string, number>();
+  for (const g of requestTrips) {
+    if (g.requestId) {
+      tripCountMap.set(g.requestId, g._count._all);
+    }
+  }
+  for (const st of standaloneTrips) {
+    tripCountMap.set(st.id, (tripCountMap.get(st.id) ?? 0) + 1);
+  }
 
   return NextResponse.json({
     page,
@@ -281,34 +322,32 @@ export async function GET(req: NextRequest) {
     total,
     pages: Math.max(1, Math.ceil(total / limit)),
     transactions: rows.map((r) => {
-      const u = userMap.get(String(r.userId));
-      const p = r.paymentId ? paymentMap.get(String(r.paymentId)) : null;
+      const u = userMap.get(r.userId);
+      const p = r.paymentId ? paymentMap.get(r.paymentId) : null;
       return {
-        id: String(r._id),
+        id: r.id,
         type: r.type,
         status: r.status,
-        amountEgp: r.amountEgp,
+        amountEgp: fromMinor(r.amountMinor),
         currency: "EGP",
         description: r.description,
-        balanceAfterEgp: r.balanceAfterEgp ?? null,
+        balanceAfterEgp: fromOptionalMinor(r.balanceAfterMinor) ?? null,
         createdAt: r.createdAt,
-        userId: r.userId ? String(r.userId) : null,
+        userId: r.userId || null,
         userName: u?.name ?? null,
         userEmail: u?.email ?? null,
         userPhone: u?.phone ?? null,
-        bookingId: r.bookingId ? String(r.bookingId) : null,
-        tripCount: r.bookingId
-          ? (tripCountMap.get(String(r.bookingId)) ?? 0)
-          : 0,
-        paymentId: r.paymentId ? String(r.paymentId) : null,
-        tripId: r.tripId ? String(r.tripId) : null,
+        bookingId: r.bookingId ?? null,
+        tripCount: r.bookingId ? (tripCountMap.get(r.bookingId) ?? 0) : 0,
+        paymentId: r.paymentId ?? null,
+        tripId: r.tripId ?? null,
         kashierOrderId: r.kashierOrderId ?? null,
         kashierTransactionIds: r.kashierTransactionIds ?? [],
         payment: p
           ? {
-              totalEgp: p.totalEgp,
-              walletAmountEgp: p.walletAmountEgp,
-              gatewayAmountEgp: p.gatewayAmountEgp,
+              totalEgp: fromMinor(p.totalMinor),
+              walletAmountEgp: fromMinor(p.walletAmountMinor),
+              gatewayAmountEgp: fromMinor(p.gatewayAmountMinor),
               overallStatus: p.overallStatus,
             }
           : null,

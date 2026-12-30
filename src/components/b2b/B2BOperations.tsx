@@ -5,6 +5,7 @@ import type { FormEvent } from "react";
 import type { Map as LeafletMap } from "leaflet";
 import {
   Activity,
+  ArrowDownToLine,
   CarFront,
   ChevronLeft,
   ChevronRight,
@@ -12,9 +13,16 @@ import {
   MapPin,
   Pencil,
   Search,
+  ShieldAlert,
+  ShieldCheck,
   Users,
   X,
 } from "lucide-react";
+import type {
+  B2bFleetDriverDto,
+  B2bFleetVehicleDto,
+  B2bProviderLivePortalPayload,
+} from "@/types/b2b";
 import OsmMapCanvas, { type OsmPoint } from "@/components/map/OsmMapCanvas";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -550,14 +558,31 @@ export function FleetManagement({
   lang,
   onToast,
   showVehicles = true,
+  liveProvider,
+  onProviderChange,
 }: {
   lang: B2BLang;
   onToast: (message: string) => void;
   showVehicles?: boolean;
+  liveProvider?: B2bProviderLivePortalPayload;
+  onProviderChange?: (next: B2bProviderLivePortalPayload) => void;
 }) {
   const t = useMessages(lang);
-  const { vehicles, setVehicles, drivers, setDrivers } =
-    usePersistedOperations();
+  const demoOps = usePersistedOperations();
+  const isLive = Boolean(liveProvider);
+  const vehicles: FleetVehicle[] = liveProvider
+    ? liveProvider.vehicles
+    : demoOps.vehicles;
+  const drivers: Array<FleetDriver & { compliant?: boolean }> = liveProvider
+    ? liveProvider.drivers
+    : demoOps.drivers;
+  const canManageFleet = !liveProvider || liveProvider.capabilities.canManageFleet;
+  const canManageDrivers =
+    !liveProvider || liveProvider.capabilities.canManageDrivers;
+  const canExport = Boolean(liveProvider?.capabilities.canExportReports);
+  const providerQuery = liveProvider
+    ? `?provider=${encodeURIComponent(liveProvider.provider.slug)}`
+    : "";
   const [vehicleQuery, setVehicleQuery] = useState("");
   const [vehicleCategory, setVehicleCategory] = useState("all");
   const [vehicleStatus, setVehicleStatus] = useState("all");
@@ -626,12 +651,97 @@ export function FleetManagement({
       item: initialDriver(`DRV-${next}`),
     });
   };
-  const saveEditor = (event: FormEvent<HTMLFormElement>) => {
+  const saveEditor = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     if (!editor || editor.mode === "details") return;
+
+    if (isLive && liveProvider) {
+      if (editor.kind === "vehicle") {
+        const vehicle = editor.item;
+        const res = await fetch(`/api/provider/vehicles${providerQuery}`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            vehicleCode: vehicle.id,
+            plate: vehicle.plate,
+            category: vehicle.category,
+            manufacturer: vehicle.manufacturer,
+            model: vehicle.model,
+            color: vehicle.color,
+            year: vehicle.year,
+            capacity: vehicle.capacity,
+            fuel: vehicle.fuel,
+            transmission: vehicle.transmission,
+            status: vehicle.status,
+            driverId: vehicle.driverId || null,
+            registrationExpiry: vehicle.registrationExpiry || null,
+            insuranceExpiry: vehicle.insuranceExpiry || null,
+          }),
+        });
+        const json = (await res.json().catch(() => ({}))) as { error?: string };
+        if (!res.ok) {
+          onToast(
+            json.error ??
+              (lang === "ar"
+                ? "تعذر حفظ بيانات المركبة"
+                : "Failed to save vehicle"),
+          );
+          return;
+        }
+        const listRes = await fetch(`/api/provider/vehicles${providerQuery}`);
+        if (listRes.ok && onProviderChange) {
+          const listJson = (await listRes.json()) as {
+            data?: B2bFleetVehicleDto[];
+          };
+          if (listJson.data) {
+            onProviderChange({ ...liveProvider, vehicles: listJson.data });
+          }
+        }
+      } else {
+        const driver = editor.item;
+        const res = await fetch(`/api/provider/drivers${providerQuery}`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            driverCode: driver.id,
+            name: driver.name,
+            phone: driver.phone,
+            email: driver.email || null,
+            licenseNumber: driver.licenseNumber,
+            licenseExpiry: driver.licenseExpiry || null,
+            status: driver.status,
+            shift: driver.shift,
+            rating: driver.rating,
+          }),
+        });
+        const json = (await res.json().catch(() => ({}))) as { error?: string };
+        if (!res.ok) {
+          onToast(
+            json.error ??
+              (lang === "ar"
+                ? "تعذر حفظ بيانات السائق"
+                : "Failed to save driver"),
+          );
+          return;
+        }
+        const listRes = await fetch(`/api/provider/drivers${providerQuery}`);
+        if (listRes.ok && onProviderChange) {
+          const listJson = (await listRes.json()) as {
+            data?: B2bFleetDriverDto[];
+          };
+          if (listJson.data) {
+            onProviderChange({ ...liveProvider, drivers: listJson.data });
+          }
+        }
+      }
+      onToast(lang === "ar" ? "تم حفظ بيانات الأسطول" : "Fleet changes saved");
+      setEditor(null);
+      return;
+    }
+
     if (editor.kind === "vehicle") {
       const vehicle = editor.item;
-      setVehicles((current) => {
+      demoOps.setVehicles((current) => {
         const updated = current.map((item) => {
           if (item.id === vehicle.id) return vehicle;
           if (vehicle.driverId && item.driverId === vehicle.driverId) {
@@ -645,7 +755,7 @@ export function FleetManagement({
       });
     } else {
       const driver = editor.item;
-      setDrivers((current) => [
+      demoOps.setDrivers((current) => [
         ...current.filter((item) => item.id !== driver.id),
         driver,
       ]);
@@ -696,14 +806,27 @@ export function FleetManagement({
                 : "Manage vehicle type, model, capacity, status and driver assignment."}
             </p>
           </div>
-          <Button
-            type="button"
-            onClick={openAddVehicle}
-            className="h-10 rounded-xl bg-[#087d70] text-white hover:bg-[#06685f]"
-          >
-            <CirclePlus size={16} />
-            {t.addVehicle}
-          </Button>
+          <div className="flex flex-wrap items-center gap-2">
+            {canExport && (
+              <a
+                href={`/api/provider/reports/export${providerQuery}&type=fleet_inventory&format=xlsx`}
+                className="inline-flex h-10 items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 text-xs font-bold text-[#0B1E3D] hover:bg-slate-50"
+              >
+                <ArrowDownToLine size={15} />
+                XLSX
+              </a>
+            )}
+            {canManageFleet && (
+              <Button
+                type="button"
+                onClick={openAddVehicle}
+                className="h-10 rounded-xl bg-[#087d70] text-white hover:bg-[#06685f]"
+              >
+                <CirclePlus size={16} />
+                {t.addVehicle}
+              </Button>
+            )}
+          </div>
         </div>
         <TableControls
           query={vehicleQuery}
@@ -776,6 +899,7 @@ export function FleetManagement({
                 <TableCell className="p-4 whitespace-nowrap">
                   <RowActions
                     lang={lang}
+                    canEdit={canManageFleet}
                     onDetails={() => setEditor({ kind: "vehicle", mode: "details", item: vehicle })}
                     onEdit={() => setEditor({ kind: "vehicle", mode: "edit", item: vehicle })}
                   />
@@ -797,15 +921,28 @@ export function FleetManagement({
                 : "Track driver shifts, availability, linked vehicle and service performance."}
             </p>
           </div>
-          <Button
-            type="button"
-            variant="outline"
-            onClick={openAddDriver}
-            className="h-10 rounded-xl border-[#cde9e4] text-[#087d70]"
-          >
-            <CirclePlus size={16} />
-            {t.addDriver}
-          </Button>
+          <div className="flex flex-wrap items-center gap-2">
+            {canExport && (
+              <a
+                href={`/api/provider/reports/export${providerQuery}&type=driver_compliance&format=xlsx`}
+                className="inline-flex h-10 items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 text-xs font-bold text-[#0B1E3D] hover:bg-slate-50"
+              >
+                <ArrowDownToLine size={15} />
+                {lang === "ar" ? "تقرير الامتثال" : "Compliance XLSX"}
+              </a>
+            )}
+            {canManageDrivers && (
+              <Button
+                type="button"
+                variant="outline"
+                onClick={openAddDriver}
+                className="h-10 rounded-xl border-[#cde9e4] text-[#087d70]"
+              >
+                <CirclePlus size={16} />
+                {t.addDriver}
+              </Button>
+            )}
+          </div>
         </div>
         <TableControls
           query={driverQuery}
@@ -864,7 +1001,26 @@ export function FleetManagement({
                   <TableCell className="p-4">
                     <span className="inline-flex items-center gap-2">
                       <Avatar name={driver.name} label={t.driverAvatar} />
-                      <span><span className="block font-semibold">{driver.name}</span><span className="text-xs text-slate-500">{driver.id}</span></span>
+                      <span>
+                        <span className="flex items-center gap-1.5 font-semibold">
+                          {driver.name}
+                          {driver.compliant !== undefined &&
+                            (driver.compliant ? (
+                              <ShieldCheck
+                                size={14}
+                                className="text-emerald-600"
+                                aria-label="Compliant"
+                              />
+                            ) : (
+                              <ShieldAlert
+                                size={14}
+                                className="text-rose-600"
+                                aria-label="Expired documents"
+                              />
+                            ))}
+                        </span>
+                        <span className="text-xs text-slate-500">{driver.id}</span>
+                      </span>
                     </span>
                   </TableCell>
                   <TableCell className="p-4 text-sm">{driver.phone}</TableCell>
@@ -876,6 +1032,7 @@ export function FleetManagement({
                   <TableCell className="p-4 whitespace-nowrap">
                     <RowActions
                       lang={lang}
+                      canEdit={canManageDrivers}
                       onDetails={() => setEditor({ kind: "driver", mode: "details", item: driver })}
                       onEdit={() => setEditor({ kind: "driver", mode: "edit", item: driver })}
                     />
@@ -926,16 +1083,18 @@ function RowActions({
   lang,
   onDetails,
   onEdit,
+  canEdit = true,
 }: {
   lang: B2BLang;
   onDetails: () => void;
   onEdit: () => void;
+  canEdit?: boolean;
 }) {
   const t = useMessages(lang);
   return (
     <div className="flex gap-2">
       <Button type="button" variant="link" onClick={onDetails} className="h-auto p-0 text-xs font-bold text-[#087d70] underline underline-offset-4">{t.details}</Button>
-      <Button type="button" variant="outline" onClick={onEdit} className="h-8 rounded-lg border-[#cde9e4] px-2.5 text-xs text-[#087d70]">{t.edit}</Button>
+      {canEdit && <Button type="button" variant="outline" onClick={onEdit} className="h-8 rounded-lg border-[#cde9e4] px-2.5 text-xs text-[#087d70]">{t.edit}</Button>}
     </div>
   );
 }

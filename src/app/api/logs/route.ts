@@ -1,7 +1,8 @@
 import { NextRequest, NextResponse } from "next/server";
-import { connectDB } from "@/lib/db/mongoose";
-import { Log } from "@/models/Log";
-import { Trip } from "@/models/Trip";
+import type { Prisma } from "@prisma/client";
+import { prisma } from "@/lib/db/prisma";
+import { isValidEntityId, newEntityId } from "@/lib/db/ids";
+import { mapAuditLogToDto } from "@/lib/repositories/comms.repo";
 import { getSession } from "@/lib/auth/session";
 import { adminAuth } from "@/lib/middleware/adminAuth";
 
@@ -22,8 +23,6 @@ export async function GET(request: NextRequest) {
     const auth = await adminAuth();
     if (!auth.authorized) return auth.response;
 
-    await connectDB();
-
     const searchParams = request.nextUrl.searchParams;
     const tripId = searchParams.get("tripId");
     const userId = searchParams.get("userId");
@@ -34,25 +33,27 @@ export async function GET(request: NextRequest) {
     const skip = parseInt(searchParams.get("skip") || "0");
 
     // Build filter object
-    const filter: Record<string, unknown> = {};
-    if (tripId) filter.tripId = tripId;
-    if (userId) filter.userId = userId;
-    if (driverId) filter.driverId = driverId;
-    if (action) filter.action = action;
-    if (status) filter.status = status;
+    const where: Prisma.AuditLogWhereInput = {};
+    if (tripId) where.tripId = tripId;
+    if (userId) where.userId = userId;
+    if (driverId) where.driverId = driverId;
+    if (action) where.action = action;
+    if (status) where.status = status;
 
-    const logs = await Log.find(filter)
-      .sort({ createdAt: -1 })
-      .limit(limit)
-      .skip(skip)
-      .lean();
-
-    const total = await Log.countDocuments(filter);
+    const [logs, total] = await Promise.all([
+      prisma.auditLog.findMany({
+        where,
+        orderBy: { createdAt: "desc" },
+        take: limit,
+        skip,
+      }),
+      prisma.auditLog.count({ where }),
+    ]);
 
     return NextResponse.json(
       {
         success: true,
-        data: logs,
+        data: logs.map(mapAuditLogToDto),
         pagination: {
           total,
           limit,
@@ -96,8 +97,6 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    await connectDB();
-
     const body = await request.json();
     const {
       tripId,
@@ -122,10 +121,18 @@ export async function POST(request: NextRequest) {
       );
     }
 
+    if (!isValidEntityId(tripId)) {
+      return NextResponse.json(
+        { success: false, error: "Trip not found" },
+        { status: 404 },
+      );
+    }
+
     // Verify trip exists
-    const trip = await Trip.findById(tripId)
-      .select("userId driverId")
-      .lean<{ userId: unknown; driverId?: unknown }>();
+    const trip = await prisma.trip.findUnique({
+      where: { id: tripId },
+      select: { userId: true, driverId: true },
+    });
     if (!trip) {
       return NextResponse.json(
         { success: false, error: "Trip not found" },
@@ -134,8 +141,8 @@ export async function POST(request: NextRequest) {
     }
 
     const ownsTrip =
-      String(trip.userId) === session.userId ||
-      String(trip.driverId ?? "") === session.userId;
+      trip.userId === session.userId ||
+      (trip.driverId ?? "") === session.userId;
     if (session.role !== "admin" && !ownsTrip) {
       return NextResponse.json(
         { success: false, error: "Forbidden" },
@@ -146,20 +153,26 @@ export async function POST(request: NextRequest) {
     const actorType = session.role === "passenger" ? "user" : session.role;
 
     // Create log
-    const log = await Log.create({
-      tripId,
-      userId: trip.userId,
-      driverId: trip.driverId ?? driverId ?? null,
-      status,
-      previousStatus: previousStatus || null,
-      action,
-      description,
-      metadata: metadata || {},
-      actorType,
-      actorId: session.userId,
+    const log = await prisma.auditLog.create({
+      data: {
+        id: newEntityId(),
+        tripId,
+        userId: trip.userId,
+        driverId: trip.driverId ?? driverId ?? null,
+        status,
+        previousStatus: previousStatus || null,
+        action,
+        description,
+        metadata: (metadata || {}) as unknown as Prisma.InputJsonValue,
+        actorType,
+        actorId: session.userId,
+      },
     });
 
-    return NextResponse.json({ success: true, data: log }, { status: 201 });
+    return NextResponse.json(
+      { success: true, data: mapAuditLogToDto(log) },
+      { status: 201 },
+    );
   } catch (error) {
     console.error("[POST /api/logs]", error);
     return NextResponse.json(

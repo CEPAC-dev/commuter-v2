@@ -1,19 +1,27 @@
 import { NextRequest, NextResponse } from "next/server";
 import { adminAuth } from "@/lib/middleware/adminAuth";
-import { connectDB } from "@/lib/db/mongoose";
-import { Trip } from "@/models/Trip";
+import { isValidEntityId } from "@/lib/db/ids";
+import { findTripDto } from "@/lib/repositories/booking.repo";
 import { createRide } from "@/lib/services/rideService";
 import { getEligibleDriverIds } from "@/lib/services/rideMatching";
 import { getTripPassengerCount } from "@/lib/rideCapacity";
 import { createNotification } from "@/lib/notifications/createNotification";
-import { Types } from "mongoose";
 
-type TripStopForRide = {
-  point: unknown;
-  boarding: number;
-  alighting: number;
-  waitingMinutes: number;
-};
+type StationPoint = { lat: number; lng: number };
+
+function asStationPoint(value: unknown): StationPoint | undefined {
+  if (!value || typeof value !== "object") return undefined;
+  const candidate = value as Record<string, unknown>;
+  if (
+    typeof candidate.lat === "number" &&
+    Number.isFinite(candidate.lat) &&
+    typeof candidate.lng === "number" &&
+    Number.isFinite(candidate.lng)
+  ) {
+    return { lat: candidate.lat, lng: candidate.lng };
+  }
+  return undefined;
+}
 
 export async function PATCH(
   req: NextRequest,
@@ -26,16 +34,14 @@ export async function PATCH(
   const body = await req.json().catch(() => null);
   const driverId = body && typeof body === "object" ? body.driverId : null;
 
-  if (typeof driverId !== "string" || !Types.ObjectId.isValid(driverId)) {
+  if (typeof driverId !== "string" || !isValidEntityId(driverId)) {
     return NextResponse.json(
       { error: "driverId is required" },
       { status: 400 },
     );
   }
 
-  await connectDB();
-
-  const trip = await Trip.findById(id).lean();
+  const trip = await findTripDto(id);
   if (!trip) {
     return NextResponse.json({ error: "Trip not found" }, { status: 404 });
   }
@@ -58,8 +64,8 @@ export async function PATCH(
     startTime: trip.pickupTime,
     endTime: trip.arrivalTime,
     vehicleType: trip.vehicleType,
-    pickupStation: trip.pickupStation,
-    dropoffStation: trip.dropoffStation,
+    pickupStation: asStationPoint(trip.pickupStation),
+    dropoffStation: asStationPoint(trip.dropoffStation),
   });
   if (
     !eligibleDriverIds.some((eligibleId) => String(eligibleId) === driverId)
@@ -86,7 +92,7 @@ export async function PATCH(
             alighting: [],
             waitingMinutes: 0,
           },
-          ...trip.stops.map((stop: TripStopForRide) => ({
+          ...trip.stops.map((stop) => ({
             point: stop.point,
             boardingNumber: stop.boarding,
             alightingNumber: stop.alighting,
@@ -104,6 +110,7 @@ export async function PATCH(
           },
         ]
       : undefined;
+
   let ride;
   try {
     ride = await createRide({
@@ -141,20 +148,26 @@ export async function PATCH(
     );
   }
 
+  const rideId = String(
+    (ride as { _id?: unknown; id?: unknown })._id ??
+      (ride as { id?: unknown }).id ??
+      "",
+  );
+
   await Promise.allSettled([
     createNotification({
       userId: String(trip.userId),
       type: "driver_assigned",
       title: "Driver assigned",
       body: "A driver has been assigned to your trip.",
-      data: { tripId: String(trip._id), rideId: String(ride._id), driverId },
+      data: { tripId: String(trip._id), rideId, driverId },
     }),
     createNotification({
       userId: driverId,
       type: "ride_assigned",
       title: "A ride has been assigned to you",
       body: `${trip.date} at ${trip.pickupTime}`,
-      data: { tripId: String(trip._id), rideId: String(ride._id) },
+      data: { tripId: String(trip._id), rideId },
     }),
   ]);
 

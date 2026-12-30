@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
-import { connectDB } from "@/lib/db/mongoose";
-import { Log } from "@/models/Log";
+import { prisma } from "@/lib/db/prisma";
+import { isValidEntityId } from "@/lib/db/ids";
+import { mapAuditLogToDto } from "@/lib/repositories/comms.repo";
 import { getSession } from "@/lib/auth/session";
 import { adminAuth } from "@/lib/middleware/adminAuth";
 
@@ -21,17 +22,23 @@ export async function GET(
       );
     }
 
-    await connectDB();
-
     const { logId } = await params;
-    const ownershipFilter =
-      session.role === "admin"
-        ? { _id: logId }
-        : {
-            _id: logId,
-            $or: [{ userId: session.userId }, { driverId: session.userId }],
-          };
-    const log = await Log.findOne(ownershipFilter).lean();
+    if (!isValidEntityId(logId)) {
+      return NextResponse.json(
+        { success: false, error: "Log not found" },
+        { status: 404 },
+      );
+    }
+
+    const log = await prisma.auditLog.findFirst({
+      where:
+        session.role === "admin"
+          ? { id: logId }
+          : {
+              id: logId,
+              OR: [{ userId: session.userId }, { driverId: session.userId }],
+            },
+    });
 
     if (!log) {
       return NextResponse.json(
@@ -40,7 +47,10 @@ export async function GET(
       );
     }
 
-    return NextResponse.json({ success: true, data: log }, { status: 200 });
+    return NextResponse.json(
+      { success: true, data: mapAuditLogToDto(log) },
+      { status: 200 },
+    );
   } catch (error) {
     console.error("[GET /api/logs/:logId]", error);
     return NextResponse.json(
@@ -62,13 +72,19 @@ export async function DELETE(
     const auth = await adminAuth();
     if (!auth.authorized) return auth.response;
 
-    await connectDB();
-
     const { logId } = await params;
+    if (!isValidEntityId(logId)) {
+      return NextResponse.json(
+        { success: false, error: "Log not found" },
+        { status: 404 },
+      );
+    }
 
-    const log = await Log.findByIdAndDelete(logId);
+    const deleted = await prisma.auditLog.deleteMany({
+      where: { id: logId },
+    });
 
-    if (!log) {
+    if (deleted.count === 0) {
       return NextResponse.json(
         { success: false, error: "Log not found" },
         { status: 404 },

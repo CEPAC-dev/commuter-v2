@@ -1,10 +1,7 @@
 import { redirect } from "next/navigation";
 import { Bell } from "lucide-react";
 import { getSession } from "@/lib/auth/session";
-import { connectDB } from "@/lib/db/mongoose";
-import { Notification } from "@/models/Notification";
-import { User } from "@/models/User";
-import { NotificationTemplate } from "@/models/NotificationTemplate";
+import { prisma } from "@/lib/db/prisma";
 import { ensureDefaultNotificationTemplates } from "@/lib/notifications/ensureDefaultTemplates";
 import NotificationCenter from "@/components/admin/NotificationCenter";
 import LanguageToggle from "@/components/layout/LanguageToggle";
@@ -17,22 +14,32 @@ export default async function AdminNotificationsPage() {
   const session = await getSession();
   if (!session || session.role !== "admin") redirect("/admin/signup");
 
-  await connectDB();
   await ensureDefaultNotificationTemplates(session.userId);
   const [recipients, templates, broadcasts] = await Promise.all([
-    User.find({ role: { $in: ["passenger", "driver"] } })
-      .select("_id name email phone role createdAt")
-      .sort({ name: 1 })
-      .lean(),
-    NotificationTemplate.find({ createdBy: session.userId })
-      .sort({ createdAt: 1 })
-      .lean(),
-    Notification.find({ type: "admin_broadcast" })
-      .populate("userId", "name email phone role")
-      .sort({ sentAt: -1, createdAt: -1 })
-      .limit(12)
-      .lean(),
+    prisma.user.findMany({
+      where: { role: { in: ["passenger", "driver"] } },
+      select: {
+        id: true,
+        name: true,
+        email: true,
+        phone: true,
+        role: true,
+        createdAt: true,
+      },
+      orderBy: { name: "asc" },
+    }),
+    prisma.notificationTemplate.findMany({
+      where: { createdById: session.userId },
+      orderBy: { createdAt: "asc" },
+    }),
+    prisma.notification.findMany({
+      where: { type: "admin_broadcast" },
+      orderBy: [{ sentAt: "desc" }, { createdAt: "desc" }],
+      take: 12,
+    }),
   ]);
+
+  const userById = new Map(recipients.map((u) => [u.id, u]));
 
   return (
     <AdminPageContainer maxWidth={1180}>
@@ -46,15 +53,15 @@ export default async function AdminNotificationsPage() {
       </AdminTopbarActions>
       <NotificationCenter
         recipients={recipients.map((user) => ({
-          id: String(user._id),
+          id: user.id,
           name: user.name,
-          email: user.email,
+          email: user.email ?? undefined,
           phone: user.phone,
           role: user.role as "passenger" | "driver",
           createdAt: user.createdAt.toISOString(),
         }))}
         initialTemplates={templates.map((template) => ({
-          id: String(template._id),
+          id: template.id,
           name: template.name,
           title: template.title,
           message: template.message,
@@ -67,15 +74,7 @@ export default async function AdminNotificationsPage() {
           linkLabelAr: template.linkLabelAr ?? "",
         }))}
         initialBroadcasts={broadcasts.map((notification) => {
-          const user = notification.userId as
-            | {
-                _id?: unknown;
-                name?: string;
-                role?: string;
-                email?: string;
-                phone?: string;
-              }
-            | undefined;
+          const user = userById.get(notification.userId);
           const recipient: {
             id: string;
             name: string;
@@ -84,22 +83,22 @@ export default async function AdminNotificationsPage() {
             role: "passenger" | "driver";
           } = user
             ? {
-                id: String(user._id ?? notification.userId),
+                id: user.id,
                 name: user.name ?? "Unknown user",
-                email: user.email,
+                email: user.email ?? undefined,
                 phone: user.phone,
                 role:
                   user.role === "passenger" || user.role === "driver"
-                    ? (user.role as "passenger" | "driver")
+                    ? user.role
                     : "passenger",
               }
             : {
-                id: String(notification.userId ?? "unknown"),
+                id: notification.userId || "unknown",
                 name: "Unknown user",
                 role: "passenger",
               };
           return {
-            id: String(notification._id),
+            id: notification.id,
             title: notification.title,
             body: notification.body,
             source: "broadcast" as const,
@@ -116,9 +115,9 @@ export default async function AdminNotificationsPage() {
                 : notification.deliveredAt
                   ? "delivered"
                   : "pending") as "pending" | "delivered" | "seen" | "read",
-            deliveredAt: notification.deliveredAt?.toISOString?.() ?? null,
-            seenAt: notification.seenAt?.toISOString?.() ?? null,
-            readAt: notification.readAt?.toISOString?.() ?? null,
+            deliveredAt: notification.deliveredAt?.toISOString() ?? null,
+            seenAt: notification.seenAt?.toISOString() ?? null,
+            readAt: notification.readAt?.toISOString() ?? null,
           };
         })}
       />

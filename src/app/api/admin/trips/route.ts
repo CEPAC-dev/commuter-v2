@@ -1,13 +1,16 @@
 import { NextRequest, NextResponse } from "next/server";
-import { isValidObjectId } from "mongoose";
+import type { Prisma, RideType } from "@prisma/client";
 import { adminAuth } from "@/lib/middleware/adminAuth";
-import { connectDB } from "@/lib/db/mongoose";
-import "@/models/Request";
-import "@/models/Ride";
-import { Trip } from "@/models/Trip";
-import { User } from "@/models/User";
+import { prisma, withTx } from "@/lib/db/prisma";
+import { isValidEntityId } from "@/lib/db/ids";
+import {
+  mapRequestToDto,
+  mapRideToDto,
+  mapTripToDto,
+  rideInclude,
+  tripInclude,
+} from "@/lib/repositories/booking.repo";
 import { TRIP_STATUSES } from "@/types/booking";
-import { escapeRegexLiteral } from "@/lib/admin/transactionDescriptionFilters";
 
 function isValidDate(value: string) {
   return /^\d{4}-\d{2}-\d{2}$/.test(value);
@@ -19,7 +22,7 @@ function requireAdminPassword(rawPassword: string | null | undefined) {
 
   if (!expectedPassword) {
     return {
-      ok: false,
+      ok: false as const,
       response: NextResponse.json(
         { error: "ADMIN_PASSWORD is not configured on the server." },
         { status: 500 },
@@ -29,7 +32,7 @@ function requireAdminPassword(rawPassword: string | null | undefined) {
 
   if (!providedPassword || providedPassword !== expectedPassword) {
     return {
-      ok: false,
+      ok: false as const,
       response: NextResponse.json(
         { error: "Invalid admin password." },
         { status: 401 },
@@ -37,23 +40,82 @@ function requireAdminPassword(rawPassword: string | null | undefined) {
     };
   }
 
-  return { ok: true };
+  return { ok: true as const };
 }
 
-const POPULATE_TRIP_REFERENCES = [
-  { path: "requestId" },
-  { path: "userId", select: "name email phone role userNumber" },
-  { path: "driverId", select: "name email phone role" },
-  { path: "rideId" },
-];
+const adminTripInclude = {
+  ...tripInclude,
+  request: {
+    include: {
+      trips: {
+        select: { id: true },
+        orderBy: [{ date: "asc" }, { cycleIndex: "asc" }],
+      },
+    },
+  },
+  user: {
+    select: {
+      id: true,
+      name: true,
+      email: true,
+      phone: true,
+      role: true,
+      userNumber: true,
+    },
+  },
+  driver: {
+    select: {
+      id: true,
+      name: true,
+      email: true,
+      phone: true,
+      role: true,
+    },
+  },
+  ride: {
+    include: rideInclude,
+  },
+} satisfies Prisma.TripInclude;
+
+type AdminTripRow = Prisma.TripGetPayload<{
+  include: typeof adminTripInclude;
+}>;
+
+function mapPopulatedAdminTrip(row: AdminTripRow) {
+  const base = mapTripToDto(row);
+  return {
+    ...base,
+    requestId: row.request ? mapRequestToDto(row.request) : null,
+    userId: row.user
+      ? {
+          _id: row.user.id,
+          id: row.user.id,
+          name: row.user.name,
+          email: row.user.email,
+          phone: row.user.phone,
+          role: row.user.role,
+          userNumber: row.user.userNumber,
+        }
+      : null,
+    driverId: row.driver
+      ? {
+          _id: row.driver.id,
+          id: row.driver.id,
+          name: row.driver.name,
+          email: row.driver.email,
+          phone: row.driver.phone,
+          role: row.driver.role,
+        }
+      : null,
+    rideId: row.ride ? mapRideToDto(row.ride) : null,
+  };
+}
 
 const TRIP_SORT_COLUMNS = ["tripNumber", "date", "user", "createdAt"] as const;
 
 export async function GET(req: NextRequest) {
   const auth = await adminAuth();
   if (!auth.authorized) return auth.response;
-
-  await connectDB();
 
   const { searchParams } = new URL(req.url);
   const page = Number.parseInt(searchParams.get("page") ?? "1", 10);
@@ -62,7 +124,7 @@ export async function GET(req: NextRequest) {
   const safeLimit =
     Number.isFinite(limit) && limit > 0 ? Math.min(limit, 100) : 20;
   const skip = (safePage - 1) * safeLimit;
-  const query: Record<string, unknown> = {};
+
   const requestedSortBy = searchParams.get("sortBy");
   const sortBy =
     requestedSortBy === null
@@ -78,7 +140,16 @@ export async function GET(req: NextRequest) {
       { status: 400 },
     );
   }
-  const sortOrder = sortDirection === "asc" ? 1 : -1;
+
+  const emptyResponse = () =>
+    NextResponse.json({
+      trips: [],
+      totalCount: 0,
+      page: safePage,
+      limit: safeLimit,
+    });
+
+  const where: Prisma.TripWhereInput = {};
 
   for (const field of [
     "userId",
@@ -87,11 +158,18 @@ export async function GET(req: NextRequest) {
     "rideId",
     "date",
     "vehicleType",
-    "rideType",
     "paymentStatus",
-  ]) {
+  ] as const) {
     const value = searchParams.get(field);
-    if (value) query[field] = value;
+    if (value) where[field] = value;
+  }
+
+  const rideTypeParam = searchParams.get("rideType");
+  if (rideTypeParam) {
+    if (rideTypeParam !== "private" && rideTypeParam !== "shared") {
+      return emptyResponse();
+    }
+    where.rideType = rideTypeParam as RideType;
   }
 
   const tripNumber = searchParams.get("tripNumber");
@@ -103,7 +181,7 @@ export async function GET(req: NextRequest) {
         { status: 400 },
       );
     }
-    query.tripNumber = parsedTripNumber;
+    where.tripNumber = parsedTripNumber;
   }
 
   // Search by trip number, user number, or username.
@@ -116,12 +194,6 @@ export async function GET(req: NextRequest) {
       );
     }
 
-    const empty = NextResponse.json({
-      trips: [],
-      totalCount: 0,
-      page: safePage,
-      limit: safeLimit,
-    });
     const searchBy = searchParams.get("searchBy") ?? "tripNumber";
     if (!["tripNumber", "userNumber", "username"].includes(searchBy)) {
       return NextResponse.json(
@@ -131,28 +203,30 @@ export async function GET(req: NextRequest) {
     }
 
     if (searchBy === "username") {
-      const users = await User.find({
-        name: {
-          $regex: escapeRegexLiteral(search),
-          $options: "i",
+      const users = await prisma.user.findMany({
+        where: {
+          name: {
+            contains: search,
+            mode: "insensitive",
+          },
         },
-      })
-        .select("_id")
-        .lean<{ _id: unknown }[]>();
-      if (users.length === 0) return empty;
-      query.userId = { $in: users.map((user) => user._id) };
+        select: { id: true },
+      });
+      if (users.length === 0) return emptyResponse();
+      where.userId = { in: users.map((user) => user.id) };
     } else {
       const asNumber = /^\d+$/.test(search) ? Number.parseInt(search, 10) : null;
-      if (asNumber === null) return empty;
+      if (asNumber === null) return emptyResponse();
 
       if (searchBy === "userNumber") {
-        const user = await User.findOne({ userNumber: asNumber })
-          .select("_id")
-          .lean<{ _id: unknown }>();
-        if (!user) return empty;
-        query.userId = user._id;
+        const user = await prisma.user.findUnique({
+          where: { userNumber: asNumber },
+          select: { id: true },
+        });
+        if (!user) return emptyResponse();
+        where.userId = user.id;
       } else {
-        query.tripNumber = asNumber;
+        where.tripNumber = asNumber;
       }
     }
   }
@@ -165,7 +239,7 @@ export async function GET(req: NextRequest) {
         { status: 400 },
       );
     }
-    query.status = requestedStatus;
+    where.status = requestedStatus;
   }
 
   const dateFrom = searchParams.get("dateFrom")?.trim();
@@ -173,70 +247,50 @@ export async function GET(req: NextRequest) {
   const hasFrom = Boolean(dateFrom && isValidDate(dateFrom));
   const hasTo = Boolean(dateTo && isValidDate(dateTo));
   if (hasFrom || hasTo) {
-    const rangeStart = hasFrom ? dateFrom : dateTo;
-    const rangeEnd = hasTo ? dateTo : dateFrom;
-    query.date = {
-      $gte: rangeStart,
-      $lte: rangeEnd,
+    const rangeStart = (hasFrom ? dateFrom : dateTo)!;
+    const rangeEnd = (hasTo ? dateTo : dateFrom)!;
+    where.date = {
+      gte: rangeStart,
+      lte: rangeEnd,
     };
   }
 
   const createdAtFrom = searchParams.get("createdAtFrom");
   const createdAtTo = searchParams.get("createdAtTo");
   if (createdAtFrom || createdAtTo) {
-    query.createdAt = {
-      ...(createdAtFrom ? { $gte: new Date(createdAtFrom) } : {}),
-      ...(createdAtTo ? { $lte: new Date(createdAtTo) } : {}),
+    where.createdAt = {
+      ...(createdAtFrom ? { gte: new Date(createdAtFrom) } : {}),
+      ...(createdAtTo ? { lte: new Date(createdAtTo) } : {}),
     };
   }
 
-  const tripsPromise =
+  const orderBy: Prisma.TripOrderByWithRelationInput[] =
     sortBy === "user"
-      ? Trip.aggregate([
-          { $match: query },
-          {
-            $lookup: {
-              from: User.collection.name,
-              localField: "userId",
-              foreignField: "_id",
-              as: "_sortUser",
-            },
-          },
-          {
-            $unwind: {
-              path: "$_sortUser",
-              preserveNullAndEmptyArrays: true,
-            },
-          },
-          { $sort: { "_sortUser.name": sortOrder, _id: 1 } },
-          { $skip: skip },
-          { $limit: safeLimit },
-          { $project: { _sortUser: 0 } },
-        ])
-          .exec()
-          .then((rows) => Trip.populate(rows, POPULATE_TRIP_REFERENCES))
-      : Trip.find(query)
-          .sort({
-            [sortBy]: sortOrder,
-            ...(sortBy === "date" ? { pickupTime: sortOrder } : {}),
-            _id: 1,
-          })
-          .skip(skip)
-          .limit(safeLimit)
-          .populate(POPULATE_TRIP_REFERENCES)
-          .lean();
+      ? [{ user: { name: sortDirection } }, { id: "asc" }]
+      : sortBy === "date"
+        ? [{ date: sortDirection }, { pickupTime: sortDirection }, { id: "asc" }]
+        : [{ [sortBy]: sortDirection }, { id: "asc" }];
 
-  const [trips, totalCount] = await Promise.all([
-    tripsPromise,
-    Trip.countDocuments(query),
+  const [rows, totalCount] = await Promise.all([
+    prisma.trip.findMany({
+      where,
+      orderBy,
+      skip,
+      take: safeLimit,
+      include: adminTripInclude,
+    }),
+    prisma.trip.count({ where }),
   ]);
 
-  return NextResponse.json({
-    trips,
-    totalCount,
-    page: safePage,
-    limit: safeLimit,
-  }, { headers: { "Cache-Control": "private, no-store" } });
+  return NextResponse.json(
+    {
+      trips: rows.map(mapPopulatedAdminTrip),
+      totalCount,
+      page: safePage,
+      limit: safeLimit,
+    },
+    { headers: { "Cache-Control": "private, no-store" } },
+  );
 }
 
 export async function DELETE(req: NextRequest) {
@@ -254,16 +308,14 @@ export async function DELETE(req: NextRequest) {
   );
   if (!passwordCheck.ok) return passwordCheck.response;
 
-  await connectDB();
-
   const { searchParams } = new URL(req.url);
   const action = searchParams.get("action");
-  let filter: Record<string, unknown>;
+  let where: Prisma.TripWhereInput;
 
   if (action === "by-ids") {
     const ids = Array.isArray(body?.ids)
       ? body.ids.filter(
-          (id): id is string => typeof id === "string" && isValidObjectId(id),
+          (id): id is string => typeof id === "string" && isValidEntityId(id),
         )
       : [];
     if (ids.length === 0) {
@@ -272,7 +324,7 @@ export async function DELETE(req: NextRequest) {
         { status: 400 },
       );
     }
-    filter = { _id: { $in: ids } };
+    where = { id: { in: ids } };
   } else if (action === "by-user") {
     const userId = searchParams.get("userId");
     if (!userId)
@@ -280,7 +332,7 @@ export async function DELETE(req: NextRequest) {
         { error: "userId is required" },
         { status: 400 },
       );
-    filter = { userId };
+    where = { userId };
   } else if (action === "by-trip-number") {
     const tripNumber = Number.parseInt(
       searchParams.get("tripNumber") ?? "",
@@ -292,7 +344,7 @@ export async function DELETE(req: NextRequest) {
         { status: 400 },
       );
     }
-    filter = { tripNumber };
+    where = { tripNumber };
   } else if (action === "by-date") {
     const date = searchParams.get("date")?.trim();
     if (!date || !isValidDate(date)) {
@@ -301,22 +353,21 @@ export async function DELETE(req: NextRequest) {
         { status: 400 },
       );
     }
-    filter = { date };
+    where = { date };
   } else if (action === "all") {
-    filter = {};
+    where = {};
   } else if (action === "today" || action === "not-today") {
     const todayStart = new Date();
     todayStart.setHours(0, 0, 0, 0);
     const tomorrowStart = new Date(todayStart);
     tomorrowStart.setDate(tomorrowStart.getDate() + 1);
-    const todayFilter = { $gte: todayStart, $lt: tomorrowStart };
-    filter =
+    where =
       action === "today"
-        ? { createdAt: todayFilter }
+        ? { createdAt: { gte: todayStart, lt: tomorrowStart } }
         : {
-            $or: [
-              { createdAt: { $lt: todayStart } },
-              { createdAt: { $gte: tomorrowStart } },
+            OR: [
+              { createdAt: { lt: todayStart } },
+              { createdAt: { gte: tomorrowStart } },
             ],
           };
   } else {
@@ -329,10 +380,15 @@ export async function DELETE(req: NextRequest) {
     );
   }
 
-  const result = await Trip.deleteMany(filter);
+  const deletedCount = await withTx(async (tx) => {
+    await tx.ridePassenger.deleteMany({ where: { trip: where } });
+    const result = await tx.trip.deleteMany({ where });
+    return result.count;
+  });
+
   return NextResponse.json({
     ok: true,
-    deletedCount: result.deletedCount ?? 0,
+    deletedCount,
     scope: action ?? "all",
   });
 }

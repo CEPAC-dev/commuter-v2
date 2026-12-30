@@ -1,14 +1,29 @@
 import { NextRequest, NextResponse } from "next/server";
-import { isValidObjectId } from "mongoose";
+import type { Prisma, RegionCode, RideType } from "@prisma/client";
 import { adminAuth } from "@/lib/middleware/adminAuth";
-import { connectDB } from "@/lib/db/mongoose";
+import { prisma, withTx } from "@/lib/db/prisma";
+import { isValidEntityId } from "@/lib/db/ids";
+import { findRideRow, mapRideToDto } from "@/lib/repositories/ride.repo";
 import { createNotification } from "@/lib/notifications/createNotification";
 import { getEligibleDriverIds } from "@/lib/services/rideMatching";
 import { VEHICLES } from "@/lib/config/vehicles";
-import { Ride } from "@/models/Ride";
-import { Trip } from "@/models/Trip";
-import { Availability } from "@/models/Availability";
 import { availabilityDayOfWeek } from "@/lib/time/availabilityWindow";
+
+type StationPoint = { lat: number; lng: number };
+
+function asStationPoint(value: unknown): StationPoint | undefined {
+  if (!value || typeof value !== "object") return undefined;
+  const candidate = value as Record<string, unknown>;
+  if (
+    typeof candidate.lat === "number" &&
+    Number.isFinite(candidate.lat) &&
+    typeof candidate.lng === "number" &&
+    Number.isFinite(candidate.lng)
+  ) {
+    return { lat: candidate.lat, lng: candidate.lng };
+  }
+  return undefined;
+}
 
 export async function PATCH(
   req: NextRequest,
@@ -18,7 +33,7 @@ export async function PATCH(
   if (!auth.authorized) return auth.response;
 
   const { id } = await params;
-  if (!isValidObjectId(id)) {
+  if (!isValidEntityId(id)) {
     return NextResponse.json({ error: "Invalid ride id." }, { status: 400 });
   }
 
@@ -36,105 +51,137 @@ export async function PATCH(
     return NextResponse.json({ error: "Invalid vehicle type." }, { status: 400 });
   }
 
-  await connectDB();
-  const ride = await Ride.findById(id);
-  if (!ride) {
+  const rideRow = await findRideRow(id);
+  if (!rideRow) {
     return NextResponse.json({ error: "Ride not found." }, { status: 404 });
   }
-  if (ride.status !== "matched") {
+  if (rideRow.status !== "matched") {
     return NextResponse.json(
       { error: "Only matched rides can be reoffered." },
       { status: 409 },
     );
   }
-  if (ride.driverId) {
+  if (rideRow.driverId) {
     return NextResponse.json(
       { error: "A ride with an assigned driver cannot be reoffered." },
       { status: 409 },
     );
   }
 
-  ride.rideType = rideType;
-  ride.vehicleType = vehicleType;
+  const rideDto = mapRideToDto(rideRow);
+  let regionCode: RegionCode | null = rideRow.regionCode;
+  let cityCode: string | null = rideRow.cityCode;
+  let pickupStation: unknown = rideRow.pickupStation;
+  let dropoffStation: unknown = rideRow.dropoffStation;
 
-  if (!ride.regionCode || !ride.cityCode) {
-    const passengerTripIds = (
-      ride.passengers as unknown as Array<{ tripId?: unknown }>
-    )
+  if (!regionCode || !cityCode) {
+    const passengerTripIds = rideRow.passengers
       .map((passenger) => passenger.tripId)
-      .filter(Boolean);
+      .filter((tripId): tripId is string => isValidEntityId(tripId));
     const trips = passengerTripIds.length
-      ? await Trip.find({ _id: { $in: passengerTripIds } })
-          .select("regionCode cityCode pickupStation dropoffStation")
-          .lean<
-            Array<{
-              regionCode?: string | null;
-              cityCode?: string | null;
-              pickupStation?: unknown;
-              dropoffStation?: unknown;
-            }>
-          >()
+      ? await prisma.trip.findMany({
+          where: { id: { in: passengerTripIds } },
+          select: {
+            regionCode: true,
+            cityCode: true,
+            pickupStation: true,
+            dropoffStation: true,
+          },
+        })
       : [];
     const tripFallback = trips.find(
       (trip) => trip.regionCode && trip.cityCode,
     );
-    ride.regionCode =
-      ride.regionCode ?? tripFallback?.regionCode ?? undefined;
-    ride.cityCode = ride.cityCode ?? tripFallback?.cityCode ?? undefined;
-    if (!ride.pickupStation) {
-      ride.pickupStation =
-        tripFallback?.pickupStation as typeof ride.pickupStation;
+    regionCode = regionCode ?? tripFallback?.regionCode ?? null;
+    cityCode = cityCode ?? tripFallback?.cityCode ?? null;
+    if (!pickupStation && tripFallback?.pickupStation) {
+      pickupStation = tripFallback.pickupStation;
     }
-    if (!ride.dropoffStation) {
-      ride.dropoffStation =
-        tripFallback?.dropoffStation as typeof ride.dropoffStation;
+    if (!dropoffStation && tripFallback?.dropoffStation) {
+      dropoffStation = tripFallback.dropoffStation;
     }
   }
 
-  if (!ride.regionCode || !ride.cityCode) {
-    const availability = ride.availabilityId
-      ? await Availability.findById(ride.availabilityId)
-          .select("regionCode cityCode")
-          .lean<{ regionCode?: string | null; cityCode?: string | null }>()
-      : null;
-    ride.regionCode = ride.regionCode ?? availability?.regionCode ?? undefined;
-    ride.cityCode = ride.cityCode ?? availability?.cityCode ?? undefined;
+  if (!regionCode || !cityCode) {
+    const availability =
+      rideRow.availabilityId && isValidEntityId(rideRow.availabilityId)
+        ? await prisma.availability.findUnique({
+            where: { id: rideRow.availabilityId },
+            select: { regionCode: true, cityCode: true },
+          })
+        : null;
+    regionCode = regionCode ?? availability?.regionCode ?? null;
+    cityCode = cityCode ?? availability?.cityCode ?? null;
   }
 
-  ride.rejectedByDriverIds = [];
-  const eligibleDriverIds = await getEligibleDriverIds(ride);
-  ride.offeredToDriverIds = eligibleDriverIds;
-  ride.needsManualAssignment = eligibleDriverIds.length === 0;
-  const reofferedRide = await Ride.findOneAndUpdate(
-    { _id: id, status: "matched", driverId: null },
-    {
-      $set: {
-        rideType,
+  const rawEligibleDriverIds = await getEligibleDriverIds({
+    _id: rideRow.id,
+    date: rideRow.date,
+    regionCode,
+    cityCode,
+    startTime: rideRow.startTime,
+    endTime: rideRow.endTime,
+    vehicleType,
+    rejectedByDriverIds: [],
+    pickupStation: asStationPoint(pickupStation),
+    dropoffStation: asStationPoint(dropoffStation),
+    passengers: rideDto.passengers.map((p) => ({
+      pickupStation: asStationPoint(p.pickupStation),
+      dropoffStation: asStationPoint(p.dropoffStation),
+    })),
+  });
+  const eligibleDriverIds = [...new Set(rawEligibleDriverIds.map(String))];
+  const needsManualAssignment = eligibleDriverIds.length === 0;
+
+  const updated = await withTx(async (tx) => {
+    const claim = await tx.ride.updateMany({
+      where: { id, status: "matched", driverId: null },
+      data: {
+        rideType: rideType as RideType,
         vehicleType,
-        rejectedByDriverIds: [],
-        offeredToDriverIds: eligibleDriverIds,
-        needsManualAssignment: eligibleDriverIds.length === 0,
-        regionCode: ride.regionCode ?? undefined,
-        cityCode: ride.cityCode ?? undefined,
+        needsManualAssignment,
+        ...(regionCode ? { regionCode } : {}),
+        ...(cityCode ? { cityCode } : {}),
+        ...(pickupStation !== null && pickupStation !== undefined
+          ? { pickupStation: pickupStation as Prisma.InputJsonValue }
+          : {}),
+        ...(dropoffStation !== null && dropoffStation !== undefined
+          ? { dropoffStation: dropoffStation as Prisma.InputJsonValue }
+          : {}),
       },
-    },
-    { returnDocument: "after" },
-  );
-  if (!reofferedRide) {
+    });
+    if (claim.count !== 1) return false;
+
+    await tx.rideDriverOffer.deleteMany({ where: { rideId: id } });
+    if (eligibleDriverIds.length > 0) {
+      await tx.rideDriverOffer.createMany({
+        data: eligibleDriverIds.map((driverId) => ({
+          rideId: id,
+          driverId,
+          state: "offered",
+        })),
+      });
+    }
+    return true;
+  });
+
+  if (!updated) {
     return NextResponse.json(
       { error: "This ride is no longer available for reoffer." },
       { status: 409 },
     );
   }
 
-  const dayOfWeek = availabilityDayOfWeek(ride.date);
+  const dayOfWeek = availabilityDayOfWeek(rideRow.date);
   const availabilityCount =
-    ride.regionCode && ride.cityCode && dayOfWeek
-      ? await Availability.countDocuments({
-          dayOfWeek,
-          active: true,
-          regionCode: ride.regionCode,
-          cityCode: ride.cityCode,
+    regionCode && cityCode && dayOfWeek
+      ? await prisma.availability.count({
+          where: {
+            dayOfWeek,
+            active: true,
+            regionCode,
+            cityCode,
+          },
         })
       : 0;
 
@@ -144,22 +191,22 @@ export async function PATCH(
         userId: String(driverId),
         type: "ride_offer",
         title: "New ride available",
-        body: `${ride.date} at ${ride.startTime} · ${ride.totalCost} EGP`,
-        data: { rideId: String(ride._id) },
+        body: `${rideRow.date} at ${rideRow.startTime} · ${rideDto.totalCost} EGP`,
+        data: { rideId: rideRow.id },
       }),
     ),
   );
 
   return NextResponse.json({
     ok: true,
-    offeredToDriverIds: eligibleDriverIds.map(String),
-    needsManualAssignment: ride.needsManualAssignment,
+    offeredToDriverIds: eligibleDriverIds,
+    needsManualAssignment,
     diagnostics: {
-      regionCode: ride.regionCode ?? null,
-      cityCode: ride.cityCode ?? null,
+      regionCode: regionCode ?? null,
+      cityCode: cityCode ?? null,
       dayOfWeek,
-      startTime: ride.startTime,
-      endTime: ride.endTime,
+      startTime: rideRow.startTime,
+      endTime: rideRow.endTime,
       vehicleType,
       rideType,
       availabilityCount,

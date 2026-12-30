@@ -1,4 +1,4 @@
-import { Types } from "mongoose";
+type EntityIdLike = string | { toString(): string };
 
 export function sanitizePickupPinFields(value: unknown): unknown {
   if (Array.isArray(value)) return value.map(sanitizePickupPinFields);
@@ -15,18 +15,18 @@ export function sanitizePickupPinFields(value: unknown): unknown {
 }
 
 export function createPickupPinAuditRecord(input: {
-  tripId: Types.ObjectId;
+  tripId: EntityIdLike;
   rideId: string;
-  userId: Types.ObjectId;
+  userId: EntityIdLike;
   driverId: string;
   status: string;
   action: "pickup_pin_ok" | "pickup_pin_failed" | "pickup_pin_lockout";
   failedAttempts?: number;
 }) {
   return {
-    tripId: input.tripId,
+    tripId: String(input.tripId),
     rideId: input.rideId,
-    userId: input.userId,
+    userId: String(input.userId),
     driverId: input.driverId,
     status: input.status,
     previousStatus: input.status,

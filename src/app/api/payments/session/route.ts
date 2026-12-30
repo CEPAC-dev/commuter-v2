@@ -1,10 +1,20 @@
 import { NextRequest, NextResponse } from "next/server";
+import type {
+  CurrencyCode,
+  Payment,
+  PaymentGatewayLegStatus,
+  PaymentOverallStatus,
+  PaymentWalletLegStatus,
+} from "@prisma/client";
 import { getSession } from "@/lib/auth/session";
-import { connectDB } from "@/lib/db/mongoose";
+import { prisma, withTx } from "@/lib/db/prisma";
+import { isValidEntityId, newEntityId } from "@/lib/db/ids";
+import { fromMinor, toMinor } from "@/lib/db/money";
+import {
+  appendPaymentTimeline,
+  isPrismaUniqueViolation,
+} from "@/lib/repositories/ledger.repo";
 import { DEFAULT_REGION, getCurrencyConfig } from "@/lib/config/regions";
-import { Request } from "@/models/Request";
-import { Trip } from "@/models/Trip";
-import { Payment } from "@/models/Payment";
 import {
   getOrCreateWallet,
   reserveWallet,
@@ -12,7 +22,6 @@ import {
 } from "@/lib/wallet/wallet";
 import { createNotification } from "@/lib/notifications/createNotification";
 import { notifyAdminsOfPaidTrip } from "@/lib/notifications/adminActivity";
-import mongoose, { Types } from "mongoose";
 import { validateMutationRequest } from "@/lib/security/request";
 import { getCairoNowParts } from "@/lib/cancellationPolicy";
 import { hasPastTrip } from "@/lib/admin/waitingList";
@@ -38,30 +47,32 @@ const KASHIER_URL =
   process.env.KASHIER_MODE === "live"
     ? "https://api.kashier.io/v3/payment/sessions"
     : "https://test-api.kashier.io/v3/payment/sessions";
-const ACTIVE_PAYMENT_STATUSES = [
+const ACTIVE_PAYMENT_STATUSES: PaymentOverallStatus[] = [
   "created",
   "wallet_reserved",
   "kashier_pending",
-] as const;
+];
 const ACTIVE_PAYMENT_STATUS_SET = new Set<string>(ACTIVE_PAYMENT_STATUSES);
 
 async function tripPaymentCanContinue(
-  tripId: Types.ObjectId,
-  paymentId: Types.ObjectId,
+  tripId: string,
+  paymentId: string,
   localReservationTxId?: string | null,
 ): Promise<boolean> {
   const [trip, payment] = await Promise.all([
-    Trip.findOne({ _id: tripId, requestId: null })
-      .select("status paymentStatus")
-      .lean<{ status: string; paymentStatus: string } | null>(),
-    Payment.findOne({ _id: paymentId, bookingId: tripId })
-      .select("overallStatus walletStatus walletReservationTxId gatewayStatus")
-      .lean<{
-        overallStatus: string;
-        walletStatus: string;
-        walletReservationTxId?: Types.ObjectId | null;
-        gatewayStatus: string;
-      } | null>(),
+    prisma.trip.findFirst({
+      where: { id: tripId, requestId: null },
+      select: { status: true, paymentStatus: true },
+    }),
+    prisma.payment.findFirst({
+      where: { id: paymentId, bookingId: tripId },
+      select: {
+        overallStatus: true,
+        walletStatus: true,
+        walletReservationTxId: true,
+        gatewayStatus: true,
+      },
+    }),
   ]);
 
   if (
@@ -78,57 +89,62 @@ async function tripPaymentCanContinue(
   if (!payment) {
     if (localReservationTxId) {
       await releaseReservation(localReservationTxId, {
-        description: `Released — trip ${String(tripId)} is no longer payable.`,
-        paymentId: String(paymentId),
-        bookingId: String(tripId),
+        description: `Released — trip ${tripId} is no longer payable.`,
+        paymentId,
+        bookingId: tripId,
       });
     }
     return false;
   }
 
-  let walletStatus = payment.walletStatus;
+  let walletStatus: PaymentWalletLegStatus = payment.walletStatus;
   let released = false;
   const reservationTxId =
     localReservationTxId ??
     (walletStatus === "reserved" && payment.walletReservationTxId
-      ? String(payment.walletReservationTxId)
+      ? payment.walletReservationTxId
       : null);
   if (reservationTxId) {
     released = await releaseReservation(reservationTxId, {
-      description: `Released — trip ${String(tripId)} is no longer payable.`,
-      paymentId: String(paymentId),
-      bookingId: String(tripId),
+      description: `Released — trip ${tripId} is no longer payable.`,
+      paymentId,
+      bookingId: tripId,
     });
     if (released) walletStatus = "released";
   }
-  const setCancelled = {
-    overallStatus: "cancelled",
-    walletStatus,
-    ...(payment.gatewayStatus === "pending"
-      ? { gatewayStatus: "cancelled" }
-      : {}),
-  };
+
   if (ACTIVE_PAYMENT_STATUS_SET.has(payment.overallStatus)) {
-    await Payment.updateOne(
-      { _id: paymentId, overallStatus: { $in: ACTIVE_PAYMENT_STATUSES } },
-      {
-        $set: setCancelled,
-        $push: { timeline: { event: "trip_not_payable" } },
+    const cancelled = await prisma.payment.updateMany({
+      where: {
+        id: paymentId,
+        overallStatus: { in: ACTIVE_PAYMENT_STATUSES },
       },
-    );
+      data: {
+        overallStatus: "cancelled",
+        walletStatus,
+        ...(payment.gatewayStatus === "pending"
+          ? { gatewayStatus: "cancelled" as PaymentGatewayLegStatus }
+          : {}),
+      },
+    });
+    if (cancelled.count > 0) {
+      await appendPaymentTimeline(prisma, paymentId, {
+        event: "trip_not_payable",
+      });
+    }
   } else if (
     payment.overallStatus === "cancelled" &&
     released &&
     payment.walletStatus !== "released"
   ) {
-    await Payment.updateOne(
-      {
-        _id: paymentId,
+    await prisma.payment.updateMany({
+      where: {
+        id: paymentId,
         overallStatus: "cancelled",
         walletStatus: payment.walletStatus,
       },
-      { $set: { walletStatus: "released" } },
-    );
+      data: { walletStatus: "released" },
+    });
   }
   return false;
 }
@@ -142,10 +158,10 @@ function tripNotPayableResponse() {
 
 function resolveBookingCurrencyCode(
   booking: { currencyCode?: string | null; regionCode?: string | null } | null,
-): "EGP" | "SAR" | "AED" {
+): CurrencyCode {
   const value = booking?.currencyCode;
   if (value === "EGP" || value === "SAR" || value === "AED") return value;
-  return getCurrencyConfig(booking?.regionCode ?? DEFAULT_REGION).code;
+  return getCurrencyConfig(booking?.regionCode ?? DEFAULT_REGION).code as CurrencyCode;
 }
 
 /**
@@ -171,10 +187,8 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ error: "Invalid request" }, { status: 400 });
   }
 
-  if (typeof bookingId !== "string" || !Types.ObjectId.isValid(bookingId))
+  if (typeof bookingId !== "string" || !isValidEntityId(bookingId))
     return NextResponse.json({ error: "Invalid bookingId" }, { status: 400 });
-
-  await connectDB();
 
   const resolved = await resolvePayableBooking(bookingId, session.userId);
 
@@ -182,14 +196,14 @@ export async function POST(req: NextRequest) {
     !resolved ||
     (resolved.kind === "request" &&
       !["pending", "failed"].includes(resolved.paymentStatus))
-  )
+  ) {
     return NextResponse.json(
       { error: "Request not found or already paid." },
       { status: 404 },
     );
+  }
 
   const booking = resolved.doc;
-  const bookingObjectId = new Types.ObjectId(bookingId);
 
   if (resolved.kind === "trip" && !isStandaloneTripPayable(resolved)) {
     const error =
@@ -223,9 +237,14 @@ export async function POST(req: NextRequest) {
   }
 
   if (resolved.kind === "request") {
-    const requestTrips = await Trip.find({ requestId: booking._id })
-      .select("status priceEgp")
-      .lean<{ status: string; priceEgp: number }[]>();
+    const requestTripsRaw = await prisma.trip.findMany({
+      where: { requestId: booking.id },
+      select: { status: true, priceMinor: true },
+    });
+    const requestTrips = requestTripsRaw.map((t) => ({
+      status: t.status,
+      priceEgp: fromMinor(t.priceMinor),
+    }));
     const block = getRequestPaymentSessionBlock(
       {
         status: resolved.status,
@@ -251,12 +270,13 @@ export async function POST(req: NextRequest) {
   }
 
   if (resolved.kind === "request" && resolved.status === "approved") {
-    const trips = await Trip.find({
-      requestId: booking._id,
-      status: { $ne: "cancelled" },
-    })
-      .select("date pickupTime")
-      .lean<{ date: string; pickupTime: string }[]>();
+    const trips = await prisma.trip.findMany({
+      where: {
+        requestId: booking.id,
+        status: { not: "cancelled" },
+      },
+      select: { date: true, pickupTime: true },
+    });
     if (hasPastTrip(trips, getCairoNowParts())) {
       return NextResponse.json(
         {
@@ -273,8 +293,8 @@ export async function POST(req: NextRequest) {
     isApprovedTripPickupPast(
       {
         status: resolved.status,
-        date: booking.date,
-        pickupTime: booking.pickupTime,
+        date: resolved.doc.date,
+        pickupTime: resolved.doc.pickupTime,
       },
       getCairoNowParts(),
     )
@@ -341,10 +361,7 @@ export async function POST(req: NextRequest) {
   }
 
   // ── Create Payment aggregate ──
-  // Guard against double-checkout races (two tabs, double-click): the unique
-  // partial index on {bookingId, overallStatus:active} rejects a second
-  // concurrent attempt instead of creating a parallel reservation/charge.
-  let payment: InstanceType<typeof Payment> | undefined;
+  let payment: Payment | undefined;
   let tripChangedDuringSessionCreation = false;
   const requestSessionState: {
     changed: boolean;
@@ -353,70 +370,65 @@ export async function POST(req: NextRequest) {
       | "REQUEST_CHANGED"
       | null;
   } = { changed: false, block: null };
+
   try {
     const bookingCurrencyCode = resolveBookingCurrencyCode(
       booking as { currencyCode?: string | null; regionCode?: string | null },
     );
-    const paymentData = {
-      userId: new Types.ObjectId(session.userId),
-      bookingId: booking._id,
-      currencyCode: bookingCurrencyCode,
-      totalEgp,
-      walletAmountEgp: walletAmount,
-      gatewayAmountEgp: gatewayAmount,
-      walletStatus:
-        resolved.kind === "trip"
-          ? "none"
-          : walletAmount > 0
-            ? "reserved"
-            : "none",
-      gatewayStatus: gatewayAmount > 0 ? "pending" : "none",
-      overallStatus: "created",
-      timeline: [
-        {
-          event: "payment_created",
-          detail: `Total ${totalEgp} EGP (wallet ${walletAmount}, gateway ${gatewayAmount})`,
+    const createPaymentInTx = async (tx: Parameters<Parameters<typeof withTx>[0]>[0]) => {
+      const created = await tx.payment.create({
+        data: {
+          id: newEntityId(),
+          userId: session.userId,
+          bookingId: booking.id,
+          currencyCode: bookingCurrencyCode,
+          totalMinor: toMinor(totalEgp),
+          walletAmountMinor: toMinor(walletAmount),
+          gatewayAmountMinor: toMinor(gatewayAmount),
+          walletStatus: (resolved.kind === "trip"
+            ? "none"
+            : walletAmount > 0
+              ? "reserved"
+              : "none") as PaymentWalletLegStatus,
+          gatewayStatus: (gatewayAmount > 0
+            ? "pending"
+            : "none") as PaymentGatewayLegStatus,
+          overallStatus: "created",
         },
-      ],
+      });
+      await appendPaymentTimeline(tx, created.id, {
+        event: "payment_created",
+        detail: `Total ${totalEgp} EGP (wallet ${walletAmount}, gateway ${gatewayAmount})`,
+      });
+      return created;
     };
+
     if (resolved.kind === "trip") {
-      const dbSession = await mongoose.startSession();
-      try {
-        await dbSession.withTransaction(async () => {
-          tripChangedDuringSessionCreation = false;
-          const now = new Date();
-          const paymentStatus = resolved.paymentStatus;
-          const reset = await Trip.updateOne(
-            {
-              _id: bookingObjectId,
-              requestId: null,
-              status: { $in: ["pending_payment", "approved"] },
-              paymentStatus: { $in: ["pending", "failed"] },
-            },
-            {
-              $set: {
-                updatedAt: now,
-                ...(shouldResetFailedTripForRetry(
-                  resolved.status,
-                  paymentStatus,
-                )
-                  ? { paymentStatus: "pending" }
-                  : {}),
-              },
-            },
-            { session: dbSession },
-          );
-          if (reset.matchedCount !== 1) {
-            tripChangedDuringSessionCreation = true;
-            return;
-          }
-          [payment] = await Payment.create([paymentData], {
-            session: dbSession,
-          });
+      await withTx(async (tx) => {
+        tripChangedDuringSessionCreation = false;
+        const reset = await tx.trip.updateMany({
+          where: {
+            id: bookingId,
+            requestId: null,
+            status: { in: ["pending_payment", "approved"] },
+            paymentStatus: { in: ["pending", "failed"] },
+          },
+          data: {
+            updatedAt: new Date(),
+            ...(shouldResetFailedTripForRetry(
+              resolved.status,
+              resolved.paymentStatus,
+            )
+              ? { paymentStatus: "pending" }
+              : {}),
+          },
         });
-      } finally {
-        await dbSession.endSession();
-      }
+        if (reset.count !== 1) {
+          tripChangedDuringSessionCreation = true;
+          return;
+        }
+        payment = await createPaymentInTx(tx);
+      });
       if (tripChangedDuringSessionCreation) {
         return NextResponse.json(
           { error: "This trip changed while creating the payment session." },
@@ -424,67 +436,58 @@ export async function POST(req: NextRequest) {
         );
       }
     } else {
-      const dbSession = await mongoose.startSession();
-      try {
-        await dbSession.withTransaction(async () => {
-          requestSessionState.changed = false;
-          requestSessionState.block = null;
-          const currentRequest = await Request.findOne({
-            _id: bookingObjectId,
-            userId: new Types.ObjectId(session.userId),
-          })
-            .select("status paymentStatus amountEgp")
-            .session(dbSession)
-            .lean<{
-              status: string;
-              paymentStatus: string;
-              amountEgp: number;
-            } | null>();
-          if (!currentRequest) {
-            requestSessionState.changed = true;
-            return;
-          }
-
-          const currentTrips = await Trip.find({
-            requestId: bookingObjectId,
-          })
-            .select("status priceEgp")
-            .session(dbSession)
-            .lean<{ status: string; priceEgp: number }[]>();
-          requestSessionState.block = getRequestPaymentSessionBlock(
-            currentRequest,
-            currentTrips,
-          );
-          if (
-            !requestSessionState.block &&
-            currentRequest.amountEgp !== Number(resolved.amountEgp)
-          ) {
-            requestSessionState.block = "REQUEST_AMOUNT_MISMATCH";
-          }
-          if (requestSessionState.block) return;
-
-          const requestLock = await Request.updateOne(
-            {
-              _id: bookingObjectId,
-              userId: new Types.ObjectId(session.userId),
-              status: currentRequest.status,
-              paymentStatus: currentRequest.paymentStatus,
-              amountEgp: currentRequest.amountEgp,
-            },
-            { $set: { updatedAt: new Date() } },
-            { session: dbSession },
-          );
-          if (requestLock.matchedCount !== 1) {
-            requestSessionState.changed = true;
-            return;
-          }
-          [payment] = await Payment.create([paymentData], {
-            session: dbSession,
-          });
+      await withTx(async (tx) => {
+        requestSessionState.changed = false;
+        requestSessionState.block = null;
+        const currentRequestRow = await tx.request.findFirst({
+          where: { id: bookingId, userId: session.userId },
+          select: { status: true, paymentStatus: true, amountMinor: true },
         });
-      } finally {
-        await dbSession.endSession();
-      }
+        if (!currentRequestRow) {
+          requestSessionState.changed = true;
+          return;
+        }
+        const currentRequest = {
+          status: currentRequestRow.status,
+          paymentStatus: currentRequestRow.paymentStatus,
+          amountEgp: fromMinor(currentRequestRow.amountMinor),
+        };
+        const currentTripsRaw = await tx.trip.findMany({
+          where: { requestId: bookingId },
+          select: { status: true, priceMinor: true },
+        });
+        const currentTrips = currentTripsRaw.map((t) => ({
+          status: t.status,
+          priceEgp: fromMinor(t.priceMinor),
+        }));
+        requestSessionState.block = getRequestPaymentSessionBlock(
+          currentRequest,
+          currentTrips,
+        );
+        if (
+          !requestSessionState.block &&
+          currentRequest.amountEgp !== Number(resolved.amountEgp)
+        ) {
+          requestSessionState.block = "REQUEST_AMOUNT_MISMATCH";
+        }
+        if (requestSessionState.block) return;
+
+        const requestLock = await tx.request.updateMany({
+          where: {
+            id: bookingId,
+            userId: session.userId,
+            status: currentRequestRow.status,
+            paymentStatus: currentRequestRow.paymentStatus,
+            amountMinor: currentRequestRow.amountMinor,
+          },
+          data: { updatedAt: new Date() },
+        });
+        if (requestLock.count !== 1) {
+          requestSessionState.changed = true;
+          return;
+        }
+        payment = await createPaymentInTx(tx);
+      });
       if (requestSessionState.changed || requestSessionState.block) {
         const code = requestSessionState.changed
           ? "REQUEST_CHANGED"
@@ -502,22 +505,21 @@ export async function POST(req: NextRequest) {
       }
     }
   } catch (err) {
-    if (
-      typeof err === "object" &&
-      err !== null &&
-      "code" in err &&
-      (err as { code?: number }).code === 11000
-    ) {
-      const existing = await Payment.findOne({
-        bookingId: booking._id,
-        overallStatus: {
-          $in: ["created", "wallet_reserved", "kashier_pending"],
+    if (isPrismaUniqueViolation(err)) {
+      const existing = await prisma.payment.findFirst({
+        where: {
+          bookingId: booking.id,
+          overallStatus: {
+            in: ["created", "wallet_reserved", "kashier_pending"],
+          },
         },
-      }).sort({ createdAt: -1 });
+        orderBy: { createdAt: "desc" },
+        select: { id: true },
+      });
       return NextResponse.json(
         {
           error: "A payment is already in progress for this booking.",
-          paymentId: existing ? String(existing._id) : null,
+          paymentId: existing ? existing.id : null,
         },
         { status: 409 },
       );
@@ -531,7 +533,7 @@ export async function POST(req: NextRequest) {
 
   if (
     resolved.kind === "trip" &&
-    !(await tripPaymentCanContinue(bookingObjectId, payment._id))
+    !(await tripPaymentCanContinue(bookingId, payment.id))
   ) {
     return tripNotPayableResponse();
   }
@@ -541,34 +543,35 @@ export async function POST(req: NextRequest) {
   if (walletAmount > 0) {
     if (
       resolved.kind === "trip" &&
-      !(await tripPaymentCanContinue(bookingObjectId, payment._id))
+      !(await tripPaymentCanContinue(bookingId, payment.id))
     ) {
       return tripNotPayableResponse();
     }
     const reserved = await reserveWallet(session.userId, walletAmount, {
-      description: `Reserved for booking ${booking._id}`,
-      paymentId: String(payment._id),
-      bookingId: String(booking._id),
+      description: `Reserved for booking ${booking.id}`,
+      paymentId: payment.id,
+      bookingId: booking.id,
     });
     if (!reserved) {
       if (
         resolved.kind === "trip" &&
-        !(await tripPaymentCanContinue(bookingObjectId, payment._id))
+        !(await tripPaymentCanContinue(bookingId, payment.id))
       ) {
         return tripNotPayableResponse();
       }
-      await Payment.updateOne(
-        resolved.kind === "trip"
-          ? {
-              _id: payment._id,
-              overallStatus: { $in: ACTIVE_PAYMENT_STATUSES },
-            }
-          : { _id: payment._id },
-        {
-          $set: { overallStatus: "failed", walletStatus: "none" },
-          $push: { timeline: { event: "wallet_reservation_failed" } },
-        },
-      );
+      await prisma.payment.updateMany({
+        where:
+          resolved.kind === "trip"
+            ? {
+                id: payment.id,
+                overallStatus: { in: ACTIVE_PAYMENT_STATUSES },
+              }
+            : { id: payment.id },
+        data: { overallStatus: "failed", walletStatus: "none" },
+      });
+      await appendPaymentTimeline(prisma, payment.id, {
+        event: "wallet_reservation_failed",
+      });
       return NextResponse.json(
         {
           error: "Wallet reservation failed — insufficient available balance.",
@@ -577,28 +580,30 @@ export async function POST(req: NextRequest) {
       );
     }
     reservationTxId = reserved.transactionId;
-    const reservationTransition = await Payment.updateOne(
-      resolved.kind === "trip"
-        ? { _id: payment._id, overallStatus: "created" }
-        : { _id: payment._id },
-      {
-        $set: {
-          walletReservationTxId: new Types.ObjectId(reservationTxId),
-          overallStatus: "wallet_reserved",
-          walletStatus: "reserved",
-        },
-        $push: {
-          timeline: { event: "wallet_reserved", detail: `${walletAmount} EGP` },
-        },
+    const reservationTransition = await prisma.payment.updateMany({
+      where:
+        resolved.kind === "trip"
+          ? { id: payment.id, overallStatus: "created" }
+          : { id: payment.id },
+      data: {
+        walletReservationTxId: reservationTxId,
+        overallStatus: "wallet_reserved",
+        walletStatus: "reserved",
       },
-    );
-    if (resolved.kind === "trip" && reservationTransition.modifiedCount !== 1) {
-      await releaseReservation(reservationTxId, {
-        description: `Released — trip ${String(booking._id)} is no longer payable.`,
-        paymentId: String(payment._id),
-        bookingId: String(booking._id),
+    });
+    if (reservationTransition.count === 1) {
+      await appendPaymentTimeline(prisma, payment.id, {
+        event: "wallet_reserved",
+        detail: `${walletAmount} EGP`,
       });
-      await tripPaymentCanContinue(bookingObjectId, payment._id);
+    }
+    if (resolved.kind === "trip" && reservationTransition.count !== 1) {
+      await releaseReservation(reservationTxId, {
+        description: `Released — trip ${booking.id} is no longer payable.`,
+        paymentId: payment.id,
+        bookingId: booking.id,
+      });
+      await tripPaymentCanContinue(bookingId, payment.id);
       return tripNotPayableResponse();
     }
   }
@@ -607,8 +612,8 @@ export async function POST(req: NextRequest) {
   if (gatewayAmount === 0) {
     if (resolved.kind === "trip") {
       const settlement = await settleStandaloneTripPayment(
-        String(booking._id),
-        String(payment._id),
+        booking.id,
+        payment.id,
       );
 
       if (
@@ -619,23 +624,23 @@ export async function POST(req: NextRequest) {
         if (reservationTxId) {
           await releaseReservation(reservationTxId, {
             description: `Released — trip is no longer payable`,
-            paymentId: String(payment._id),
-            bookingId: String(booking._id),
+            paymentId: payment.id,
+            bookingId: booking.id,
           });
         }
-        await Payment.updateOne(
-          {
-            _id: payment._id,
-            overallStatus: { $in: ACTIVE_PAYMENT_STATUSES },
+        await prisma.payment.updateMany({
+          where: {
+            id: payment.id,
+            overallStatus: { in: ACTIVE_PAYMENT_STATUSES },
           },
-          {
-            $set: {
-              overallStatus: "cancelled",
-              walletStatus: walletAmount > 0 ? "released" : "none",
-            },
-            $push: { timeline: { event: "trip_not_payable" } },
+          data: {
+            overallStatus: "cancelled",
+            walletStatus: walletAmount > 0 ? "released" : "none",
           },
-        );
+        });
+        await appendPaymentTimeline(prisma, payment.id, {
+          event: "trip_not_payable",
+        });
         return NextResponse.json(
           {
             errorCode: "TRIP_NOT_PAYABLE",
@@ -648,49 +653,49 @@ export async function POST(req: NextRequest) {
         if (reservationTxId) {
           await releaseReservation(reservationTxId, {
             description: `Released — wallet capture failed`,
-            paymentId: String(payment._id),
-            bookingId: String(booking._id),
+            paymentId: payment.id,
+            bookingId: booking.id,
           });
         }
-        await Payment.updateOne(
-          {
-            _id: payment._id,
-            overallStatus: { $in: ["created", "wallet_reserved"] },
+        await prisma.payment.updateMany({
+          where: {
+            id: payment.id,
+            overallStatus: { in: ["created", "wallet_reserved"] },
           },
-          {
-            $set: { overallStatus: "failed" },
-            $push: { timeline: { event: "wallet_capture_failed" } },
-          },
-        );
+          data: { overallStatus: "failed" },
+        });
+        await appendPaymentTimeline(prisma, payment.id, {
+          event: "wallet_capture_failed",
+        });
         return NextResponse.json(
           { error: "Wallet capture failed." },
           { status: 500 },
         );
       }
       if (settlement === "settled") {
-        await notifyAdminsOfPaidTrip(String(booking._id));
+        await notifyAdminsOfPaidTrip(booking.id);
         await createNotification({
           userId: session.userId,
           type: "payment_paid",
           title: "Payment completed",
           body: "Your trip payment was successful.",
           data: {
-            tripId: String(booking._id),
-            linkUrl: `/my-trips/${booking._id}`,
-            paymentId: String(payment._id),
+            tripId: booking.id,
+            linkUrl: `/my-trips/${booking.id}`,
+            paymentId: payment.id,
           },
         });
       }
 
       return NextResponse.json({
         walletOnly: true,
-        paymentId: String(payment._id),
-        redirect: `/checkout/callback?bookingId=${bookingId}&paymentId=${payment._id}`,
+        paymentId: payment.id,
+        redirect: `/checkout/callback?bookingId=${bookingId}&paymentId=${payment.id}`,
       });
     }
 
-    const settlement = await settleRequestPayment(String(booking._id), {
-      paymentId: String(payment._id),
+    const settlement = await settleRequestPayment(booking.id, {
+      paymentId: payment.id,
     });
     if (settlement === "capture_failed") {
       return NextResponse.json(
@@ -701,21 +706,21 @@ export async function POST(req: NextRequest) {
     if (settlement === "not_settled") {
       if (reservationTxId) {
         await releaseReservation(reservationTxId, {
-          description: `Released — booking ${booking._id} was no longer payable.`,
-          paymentId: String(payment._id),
-          bookingId: String(booking._id),
+          description: `Released — booking ${booking.id} was no longer payable.`,
+          paymentId: payment.id,
+          bookingId: booking.id,
         });
       }
-      await Payment.updateOne(
-        { _id: payment._id },
-        {
-          $set: {
-            overallStatus: "cancelled",
-            walletStatus: walletAmount > 0 ? "released" : "none",
-          },
-          $push: { timeline: { event: "booking_not_payable" } },
+      await prisma.payment.update({
+        where: { id: payment.id },
+        data: {
+          overallStatus: "cancelled",
+          walletStatus: walletAmount > 0 ? "released" : "none",
         },
-      );
+      });
+      await appendPaymentTimeline(prisma, payment.id, {
+        event: "booking_not_payable",
+      });
       return NextResponse.json(
         { error: "Booking is no longer payable." },
         { status: 409 },
@@ -724,8 +729,8 @@ export async function POST(req: NextRequest) {
 
     return NextResponse.json({
       walletOnly: true,
-      paymentId: String(payment._id),
-      redirect: `/checkout/callback?bookingId=${bookingId}&paymentId=${payment._id}`,
+      paymentId: payment.id,
+      redirect: `/checkout/callback?bookingId=${bookingId}&paymentId=${payment.id}`,
     });
   }
 
@@ -738,26 +743,27 @@ export async function POST(req: NextRequest) {
     if (reservationTxId) {
       await releaseReservation(reservationTxId, {
         description: `Released — gateway unavailable`,
-        paymentId: String(payment._id),
-        bookingId: String(booking._id),
+        paymentId: payment.id,
+        bookingId: booking.id,
       });
     }
-    await Payment.updateOne(
-      resolved.kind === "trip"
-        ? {
-            _id: payment._id,
-            overallStatus: { $in: ACTIVE_PAYMENT_STATUSES },
-          }
-        : { _id: payment._id },
-      {
-        $set: {
-          overallStatus: "failed",
-          walletStatus: walletAmount > 0 ? "released" : "none",
-          gatewayStatus: "failed",
-        },
-        $push: { timeline: { event: "kashier_credentials_missing" } },
+    await prisma.payment.updateMany({
+      where:
+        resolved.kind === "trip"
+          ? {
+              id: payment.id,
+              overallStatus: { in: ACTIVE_PAYMENT_STATUSES },
+            }
+          : { id: payment.id },
+      data: {
+        overallStatus: "failed",
+        walletStatus: walletAmount > 0 ? "released" : "none",
+        gatewayStatus: "failed",
       },
-    );
+    });
+    await appendPaymentTimeline(prisma, payment.id, {
+      event: "kashier_credentials_missing",
+    });
     return NextResponse.json(
       { error: "Kashier credentials are not configured on the server." },
       { status: 500 },
@@ -772,7 +778,7 @@ export async function POST(req: NextRequest) {
     booking as { currencyCode?: string | null; regionCode?: string | null },
   );
   const kashierBody = {
-    merchantOrderId: String(payment._id),
+    merchantOrderId: payment.id,
     merchantId: process.env.KASHIER_MERCHANT_ID!,
     amount:
       resolved.kind === "trip"
@@ -786,17 +792,13 @@ export async function POST(req: NextRequest) {
     display: "en",
     allowedMethods: "card,wallet",
     customer: { email: session.email, reference: String(session.userId) },
-    merchantRedirect: `${appUrl}/checkout/callback?bookingId=${bookingId}&paymentId=${payment._id}`,
+    merchantRedirect: `${appUrl}/checkout/callback?bookingId=${bookingId}&paymentId=${payment.id}`,
     serverWebhook: `${appUrl}/api/payments/webhook`,
   };
 
   if (
     resolved.kind === "trip" &&
-    !(await tripPaymentCanContinue(
-      bookingObjectId,
-      payment._id,
-      reservationTxId,
-    ))
+    !(await tripPaymentCanContinue(bookingId, payment.id, reservationTxId))
   ) {
     return tripNotPayableResponse();
   }
@@ -825,26 +827,27 @@ export async function POST(req: NextRequest) {
     if (reservationTxId) {
       await releaseReservation(reservationTxId, {
         description: `Released — gateway unreachable`,
-        paymentId: String(payment._id),
-        bookingId: String(booking._id),
+        paymentId: payment.id,
+        bookingId: booking.id,
       });
     }
-    await Payment.updateOne(
-      resolved.kind === "trip"
-        ? {
-            _id: payment._id,
-            overallStatus: { $in: ACTIVE_PAYMENT_STATUSES },
-          }
-        : { _id: payment._id },
-      {
-        $set: {
-          overallStatus: "failed",
-          walletStatus: walletAmount > 0 ? "released" : "none",
-          gatewayStatus: "failed",
-        },
-        $push: { timeline: { event: "kashier_unreachable" } },
+    await prisma.payment.updateMany({
+      where:
+        resolved.kind === "trip"
+          ? {
+              id: payment.id,
+              overallStatus: { in: ACTIVE_PAYMENT_STATUSES },
+            }
+          : { id: payment.id },
+      data: {
+        overallStatus: "failed",
+        walletStatus: walletAmount > 0 ? "released" : "none",
+        gatewayStatus: "failed",
       },
-    );
+    });
+    await appendPaymentTimeline(prisma, payment.id, {
+      event: "kashier_unreachable",
+    });
     return NextResponse.json(
       { error: "Failed to reach payment gateway." },
       { status: 502 },
@@ -860,25 +863,25 @@ export async function POST(req: NextRequest) {
     if (reservationTxId) {
       await releaseReservation(reservationTxId, {
         description: `Released — gateway error`,
-        paymentId: String(payment._id),
-        bookingId: String(booking._id),
+        paymentId: payment.id,
+        bookingId: booking.id,
       });
     }
     if (resolved.kind === "trip") {
-      await Payment.updateOne(
-        {
-          _id: payment._id,
-          overallStatus: { $in: ACTIVE_PAYMENT_STATUSES },
+      await prisma.payment.updateMany({
+        where: {
+          id: payment.id,
+          overallStatus: { in: ACTIVE_PAYMENT_STATUSES },
         },
-        {
-          $set: {
-            overallStatus: "failed",
-            walletStatus: walletAmount > 0 ? "released" : "none",
-            gatewayStatus: "failed",
-          },
-          $push: { timeline: { event: "kashier_invalid_response" } },
+        data: {
+          overallStatus: "failed",
+          walletStatus: walletAmount > 0 ? "released" : "none",
+          gatewayStatus: "failed",
         },
-      );
+      });
+      await appendPaymentTimeline(prisma, payment.id, {
+        event: "kashier_invalid_response",
+      });
     }
     return NextResponse.json(
       { error: "Payment gateway returned non-JSON response" },
@@ -895,26 +898,27 @@ export async function POST(req: NextRequest) {
     if (reservationTxId) {
       await releaseReservation(reservationTxId, {
         description: `Released — gateway rejected session`,
-        paymentId: String(payment._id),
-        bookingId: String(booking._id),
+        paymentId: payment.id,
+        bookingId: booking.id,
       });
     }
-    await Payment.updateOne(
-      resolved.kind === "trip"
-        ? {
-            _id: payment._id,
-            overallStatus: { $in: ACTIVE_PAYMENT_STATUSES },
-          }
-        : { _id: payment._id },
-      {
-        $set: {
-          overallStatus: "failed",
-          walletStatus: walletAmount > 0 ? "released" : "none",
-          gatewayStatus: "failed",
-        },
-        $push: { timeline: { event: "kashier_session_rejected" } },
+    await prisma.payment.updateMany({
+      where:
+        resolved.kind === "trip"
+          ? {
+              id: payment.id,
+              overallStatus: { in: ACTIVE_PAYMENT_STATUSES },
+            }
+          : { id: payment.id },
+      data: {
+        overallStatus: "failed",
+        walletStatus: walletAmount > 0 ? "released" : "none",
+        gatewayStatus: "failed",
       },
-    );
+    });
+    await appendPaymentTimeline(prisma, payment.id, {
+      event: "kashier_session_rejected",
+    });
     return NextResponse.json(
       { error: "Payment gateway rejected the request." },
       { status: 502 },
@@ -922,75 +926,74 @@ export async function POST(req: NextRequest) {
   }
 
   const kashierSessionId = String(kashierData._id ?? "");
-  const sessionTransition = await Payment.updateOne(
-    resolved.kind === "trip"
-      ? {
-          _id: payment._id,
-          overallStatus: { $in: ["created", "wallet_reserved"] },
-        }
-      : { _id: payment._id },
-    {
-      $set: {
-        kashierSessionId,
-        kashierOrderId: String(payment._id),
-        overallStatus: "kashier_pending",
-      },
-      $push: {
-        timeline: {
-          event: "kashier_session_created",
-          detail: `${gatewayAmount} EGP`,
-        },
-      },
+  const sessionTransition = await prisma.payment.updateMany({
+    where:
+      resolved.kind === "trip"
+        ? {
+            id: payment.id,
+            overallStatus: { in: ["created", "wallet_reserved"] },
+          }
+        : { id: payment.id },
+    data: {
+      kashierSessionId,
+      kashierOrderId: payment.id,
+      overallStatus: "kashier_pending",
     },
-  );
-  if (resolved.kind === "trip" && sessionTransition.modifiedCount !== 1) {
+  });
+  if (sessionTransition.count === 1) {
+    await appendPaymentTimeline(prisma, payment.id, {
+      event: "kashier_session_created",
+      detail: `${gatewayAmount} EGP`,
+    });
+  }
+  if (resolved.kind === "trip" && sessionTransition.count !== 1) {
     if (reservationTxId) {
       await releaseReservation(reservationTxId, {
-        description: `Released — trip ${String(booking._id)} is no longer payable.`,
-        paymentId: String(payment._id),
-        bookingId: String(booking._id),
+        description: `Released — trip ${booking.id} is no longer payable.`,
+        paymentId: payment.id,
+        bookingId: booking.id,
       });
     }
-    await tripPaymentCanContinue(bookingObjectId, payment._id);
+    await tripPaymentCanContinue(bookingId, payment.id);
     return tripNotPayableResponse();
   }
 
   // Keep booking-level Kashier hints for legacy readers.
   if (resolved.kind === "request") {
-    await Request.findByIdAndUpdate(bookingId, {
-      kashierSessionId,
-      kashierOrderId: String(payment._id),
+    await prisma.request.update({
+      where: { id: bookingId },
+      data: {
+        kashierSessionId,
+        kashierOrderId: payment.id,
+      },
     });
   } else {
-    await Trip.updateOne(
-      {
-        _id: bookingObjectId,
+    await prisma.trip.updateMany({
+      where: {
+        id: bookingId,
         requestId: null,
-        status: { $in: ["pending_payment", "approved"] },
-        paymentStatus: { $in: ["pending", "failed"] },
+        status: { in: ["pending_payment", "approved"] },
+        paymentStatus: { in: ["pending", "failed"] },
       },
-      {
-        $set: {
-          kashierSessionId,
-          kashierOrderId: String(payment._id),
-        },
+      data: {
+        kashierSessionId,
+        kashierOrderId: payment.id,
       },
-    );
+    });
   }
 
   const representativeTripId =
     resolved.kind === "trip"
-      ? String(booking._id)
-      : booking.tripIds?.[0]
-        ? String(booking.tripIds[0])
-        : String(
-            (
-              await Trip.findOne({ requestId: booking._id })
-                .sort({ date: 1, cycleIndex: 1 })
-                .select("_id")
-                .lean<{ _id: Types.ObjectId } | null>()
-            )?._id ?? "",
-          );
+      ? resolved.doc.id
+      : resolved.doc.tripIds?.[0]
+        ? String(resolved.doc.tripIds[0])
+        : (
+            await prisma.trip.findFirst({
+              where: { requestId: booking.id },
+              orderBy: [{ date: "asc" }, { cycleIndex: "asc" }],
+              select: { id: true },
+            })
+          )?.id ?? "";
 
   await createNotification({
     userId: session.userId,
@@ -999,7 +1002,7 @@ export async function POST(req: NextRequest) {
     body: "Your booking is waiting for payment. Continue checkout to secure your trip.",
     data: {
       bookingId,
-      paymentId: String(payment._id),
+      paymentId: payment.id,
       ...(representativeTripId
         ? {
             tripId: representativeTripId,
@@ -1011,7 +1014,7 @@ export async function POST(req: NextRequest) {
 
   return NextResponse.json({
     sessionUrl: kashierData.sessionUrl,
-    paymentId: String(payment._id),
+    paymentId: payment.id,
     walletAmountEgp: walletAmount,
     gatewayAmountEgp: gatewayAmount,
   });

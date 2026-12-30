@@ -1,7 +1,11 @@
-import mongoose from "mongoose";
-import { Payment } from "@/models/Payment";
-import { Trip } from "@/models/Trip";
-import { WalletTransaction } from "@/models/WalletTransaction";
+import type { PaymentOverallStatus } from "@prisma/client";
+import { withTx } from "@/lib/db/prisma";
+import { isValidEntityId, newEntityId } from "@/lib/db/ids";
+import {
+  addUniqueString,
+  appendPaymentTimeline,
+  isPrismaUniqueViolation,
+} from "@/lib/repositories/ledger.repo";
 import { captureReservation, releaseReservation } from "@/lib/wallet/wallet";
 import {
   ACTIVE_PAYMENT_STATUSES,
@@ -10,177 +14,194 @@ import {
   runStandalonePaymentFailure,
 } from "@/lib/payments/settlementAttempt";
 
-type SettlementResult = "settled" | "already_paid" | "blocked" | "missing" | "capture_failed";
+type SettlementResult =
+  | "settled"
+  | "already_paid"
+  | "blocked"
+  | "missing"
+  | "capture_failed";
 type FailureResult = "failed" | "ignored" | "missing";
 
 class ReservationCaptureFailed extends Error {}
+
+const ACTIVE_STATUS_ENUMS = ACTIVE_PAYMENT_STATUSES as PaymentOverallStatus[];
+
 export async function settleStandaloneTripPayment(
   tripId: string,
   paymentId: string,
   transactionId?: string,
 ): Promise<SettlementResult> {
-  const session = await mongoose.startSession();
-  let result: SettlementResult = "missing";
+  if (!isValidEntityId(tripId) || !isValidEntityId(paymentId)) {
+    return "missing";
+  }
 
   try {
-    try {
-      await session.withTransaction(async () => {
-        result = "missing";
-        const payment = await Payment.findOne({
-          _id: paymentId,
+    return await withTx(async (tx) => {
+      const payment = await tx.payment.findFirst({
+        where: {
+          id: paymentId,
           bookingId: tripId,
-          overallStatus: { $in: ACTIVE_PAYMENT_STATUSES },
-        }).session(session);
+          overallStatus: { in: ACTIVE_STATUS_ENUMS },
+        },
+      });
 
-        if (!payment) {
-          const current = await Payment.findById(paymentId)
-            .session(session)
-            .select("overallStatus");
-          result = current?.overallStatus === "paid" ? "already_paid" : "missing";
-          return;
+      if (!payment) {
+        const current = await tx.payment.findUnique({
+          where: { id: paymentId },
+          select: { overallStatus: true },
+        });
+        return current?.overallStatus === "paid" ? "already_paid" : "missing";
+      }
+
+      const trip = await tx.trip.findFirst({
+        where: { id: tripId, requestId: null },
+      });
+      if (!trip) return "missing";
+
+      if (trip.paymentStatus === "paid") {
+        const sameAttempt =
+          (trip.settlementPaymentId ?? "") === payment.id ||
+          (!trip.settlementPaymentId &&
+            ((payment.kashierOrderId &&
+              payment.kashierOrderId === trip.kashierOrderId) ||
+              (payment.kashierSessionId &&
+                payment.kashierSessionId === trip.kashierSessionId) ||
+              (payment.createdAt &&
+                trip.paidAt &&
+                payment.createdAt <= trip.paidAt)));
+        if (trip.status !== "submitted" || !sameAttempt) {
+          return "blocked";
         }
-
-        const trip = await Trip.findOne({ _id: tripId, requestId: null }).session(
-          session,
+      } else {
+        const nextTxIds = addUniqueString(
+          trip.kashierTransactionIds,
+          transactionId,
         );
-        if (!trip) return;
-
-        if (trip.paymentStatus === "paid") {
-          const sameAttempt =
-            String(trip.settlementPaymentId ?? "") === String(payment._id) ||
-            (!trip.settlementPaymentId &&
-              ((payment.kashierOrderId &&
-                payment.kashierOrderId === trip.kashierOrderId) ||
-                (payment.kashierSessionId &&
-                  payment.kashierSessionId === trip.kashierSessionId) ||
-                (payment.createdAt &&
-                  trip.paidAt &&
-                  payment.createdAt <= trip.paidAt)));
-          if (trip.status !== "submitted" || !sameAttempt) {
-            result = "blocked";
-            return;
-          }
-        } else {
-          const claimed = await Trip.findOneAndUpdate(
-            {
-              _id: tripId,
-              requestId: null,
-              paymentStatus: { $in: ["pending", "failed"] },
-              status: { $in: ["pending_payment", "approved"] },
-            },
-            {
-              $set: {
-                paymentStatus: "paid",
-                status: "submitted",
-                paidAt: new Date(),
-                settlementPaymentId: payment._id,
-                ...(payment.kashierSessionId
-                  ? { kashierSessionId: payment.kashierSessionId }
-                  : {}),
-                ...(payment.kashierOrderId
-                  ? { kashierOrderId: payment.kashierOrderId }
-                  : {}),
-              },
-              ...(transactionId
-                ? { $addToSet: { kashierTransactionIds: transactionId } }
-                : {}),
-            },
-            { returnDocument: "after", session },
-          );
-          if (!claimed) {
-            result = ["cancelled", "time_out", "rejected"].includes(trip.status)
-              ? "blocked"
-              : "missing";
-            return;
-          }
-        }
-
-        await runStandaloneSettlementSteps({
-          captureWallet: async () => {
-            if (!payment.walletReservationTxId || payment.walletAmountEgp <= 0)
-              return;
-            const captured = await captureReservation(
-              String(payment.walletReservationTxId),
-              {
-                description: `Payment for trip ${tripId}`,
-                paymentId: String(payment._id),
-                bookingId: String(tripId),
-                session,
-              },
-            );
-            if (captured === null) throw new ReservationCaptureFailed();
+        const claimed = await tx.trip.updateMany({
+          where: {
+            id: tripId,
+            requestId: null,
+            paymentStatus: { in: ["pending", "failed"] },
+            status: { in: ["pending_payment", "approved"] },
           },
-          markPaymentPaid: async () => {
-            const paymentUpdate = await Payment.updateOne(
-              {
-                _id: payment._id,
-                overallStatus: { $in: ACTIVE_PAYMENT_STATUSES },
-              },
-              {
-                $set: {
-                  gatewayStatus:
-                    payment.gatewayAmountEgp > 0
-                      ? "success"
-                      : payment.gatewayStatus,
-                  walletStatus:
-                    payment.walletAmountEgp > 0
-                      ? "captured"
-                      : payment.walletStatus,
-                  overallStatus: "paid",
-                  paidAt: new Date(),
-                },
-                $push: {
-                  timeline: {
-                    event: "trip_paid",
-                    ...(transactionId ? { detail: transactionId } : {}),
-                  },
-                },
-              },
-              { session },
-            );
-            if (paymentUpdate.matchedCount !== 1) {
-              throw new Error("Payment attempt changed during Trip settlement.");
-            }
-          },
-          writeGatewayLedger: async () => {
-            if (payment.gatewayAmountEgp <= 0) return;
-            await WalletTransaction.updateOne(
-              {
-                paymentId: payment._id,
-                tripId: trip._id,
-                type: "kashier_payment",
-              },
-              {
-                $setOnInsert: {
-                  userId: payment.userId,
-                  type: "kashier_payment",
-                  amountEgp: payment.gatewayAmountEgp,
-                  status: "completed",
-                  description: `Card payment for trip ${tripId}`,
-                  paymentId: payment._id,
-                  bookingId: trip._id,
-                  tripId: trip._id,
-                  kashierSessionId: payment.kashierSessionId ?? undefined,
-                  kashierOrderId: payment.kashierOrderId ?? undefined,
-                },
-                ...(transactionId
-                  ? { $addToSet: { kashierTransactionIds: transactionId } }
-                  : {}),
-              },
-              { upsert: true, session },
-            );
+          data: {
+            paymentStatus: "paid",
+            status: "submitted",
+            paidAt: new Date(),
+            settlementPaymentId: payment.id,
+            ...(payment.kashierSessionId
+              ? { kashierSessionId: payment.kashierSessionId }
+              : {}),
+            ...(payment.kashierOrderId
+              ? { kashierOrderId: payment.kashierOrderId }
+              : {}),
+            ...(transactionId ? { kashierTransactionIds: nextTxIds } : {}),
           },
         });
+        if (claimed.count !== 1) {
+          return ["cancelled", "time_out", "rejected"].includes(trip.status)
+            ? "blocked"
+            : "missing";
+        }
+      }
 
-        result = "settled";
+      await runStandaloneSettlementSteps({
+        captureWallet: async () => {
+          if (
+            !payment.walletReservationTxId ||
+            payment.walletAmountMinor <= BigInt(0)
+          ) {
+            return;
+          }
+          const captured = await captureReservation(
+            payment.walletReservationTxId,
+            {
+              description: `Payment for trip ${tripId}`,
+              paymentId: payment.id,
+              bookingId: tripId,
+              tx,
+            },
+          );
+          if (captured === null) throw new ReservationCaptureFailed();
+        },
+        markPaymentPaid: async () => {
+          const paymentUpdate = await tx.payment.updateMany({
+            where: {
+              id: payment.id,
+              overallStatus: { in: ACTIVE_STATUS_ENUMS },
+            },
+            data: {
+              gatewayStatus:
+                payment.gatewayAmountMinor > BigInt(0)
+                  ? "success"
+                  : payment.gatewayStatus,
+              walletStatus:
+                payment.walletAmountMinor > BigInt(0)
+                  ? "captured"
+                  : payment.walletStatus,
+              overallStatus: "paid",
+              paidAt: new Date(),
+            },
+          });
+          if (paymentUpdate.count !== 1) {
+            throw new Error("Payment attempt changed during Trip settlement.");
+          }
+          await appendPaymentTimeline(tx, payment.id, {
+            event: "trip_paid",
+            ...(transactionId ? { detail: transactionId } : {}),
+          });
+        },
+        writeGatewayLedger: async () => {
+          if (payment.gatewayAmountMinor <= BigInt(0)) return;
+          const existing = await tx.walletTransaction.findFirst({
+            where: {
+              paymentId: payment.id,
+              tripId: trip.id,
+              type: "kashier_payment",
+            },
+          });
+          if (existing) {
+            if (transactionId) {
+              await tx.walletTransaction.update({
+                where: { id: existing.id },
+                data: {
+                  kashierTransactionIds: addUniqueString(
+                    existing.kashierTransactionIds,
+                    transactionId,
+                  ),
+                },
+              });
+            }
+            return;
+          }
+          try {
+            await tx.walletTransaction.create({
+              data: {
+                id: newEntityId(),
+                userId: payment.userId,
+                type: "kashier_payment",
+                amountMinor: payment.gatewayAmountMinor,
+                status: "completed",
+                description: `Card payment for trip ${tripId}`,
+                paymentId: payment.id,
+                bookingId: trip.id,
+                tripId: trip.id,
+                kashierSessionId: payment.kashierSessionId,
+                kashierOrderId: payment.kashierOrderId,
+                kashierTransactionIds: transactionId ? [transactionId] : [],
+              },
+            });
+          } catch (err) {
+            if (!isPrismaUniqueViolation(err)) throw err;
+          }
+        },
       });
-    } catch (error) {
-      if (error instanceof ReservationCaptureFailed) return "capture_failed";
-      throw error;
-    }
-    return result;
-  } finally {
-    await session.endSession();
+
+      return "settled";
+    });
+  } catch (error) {
+    if (error instanceof ReservationCaptureFailed) return "capture_failed";
+    throw error;
   }
 }
 
@@ -189,123 +210,120 @@ export async function failStandaloneTripPayment(
   paymentId: string,
   outcome: string,
 ): Promise<FailureResult> {
-  const session = await mongoose.startSession();
-  let result: FailureResult = "missing";
-  let warnDetail: string | null = null;
-
-  try {
-    await session.withTransaction(async () => {
-        result = "missing";
-        warnDetail = null;
-        const payment = await Payment.findOne({
-          _id: paymentId,
-          bookingId: tripId,
-        }).session(session);
-        if (!payment) return;
-
-        const trip = await Trip.findOne({ _id: tripId, requestId: null })
-          .session(session)
-          .select("paymentStatus status");
-        if (!trip) return;
-
-      result = await runStandalonePaymentFailure({
-        paymentInFlight: isInFlightPaymentStatus(payment.overallStatus),
-        tripStatus: trip.status,
-        tripPaymentStatus: trip.paymentStatus,
-        markPaymentFailed: async () => {
-          const failedPayment = await Payment.findOneAndUpdate(
-            {
-              _id: payment._id,
-              overallStatus: { $in: ACTIVE_PAYMENT_STATUSES },
-            },
-            {
-              $set: {
-                gatewayStatus: "failed",
-                walletStatus:
-                  payment.walletAmountEgp > 0
-                    ? "released"
-                    : payment.walletStatus,
-                overallStatus: "failed",
-              },
-              $push: {
-                timeline: {
-                  event: "kashier_failed",
-                  detail: outcome,
-                  meta: { paymentId, outcome },
-                },
-              },
-            },
-            { returnDocument: "after", session },
-          );
-          return Boolean(failedPayment);
-        },
-        releaseWallet: async () => {
-          if (
-            !payment.walletReservationTxId ||
-            payment.walletStatus !== "reserved"
-          )
-            return;
-          const released = await releaseReservation(
-            String(payment.walletReservationTxId),
-            {
-              description: `Released — Kashier failure for trip ${tripId}`,
-              paymentId,
-              bookingId: tripId,
-              session,
-            },
-          );
-          if (!released) {
-            throw new Error(
-              `Could not release wallet reservation for failed Payment ${paymentId}.`,
-            );
-          }
-        },
-        hasOtherInFlightPayment: async () =>
-          Boolean(
-            await Payment.exists({
-              bookingId: tripId,
-              _id: { $ne: payment._id },
-              overallStatus: { $in: ACTIVE_PAYMENT_STATUSES },
-            }).session(session),
-          ),
-        markTripFailed: async () => {
-          await Trip.updateOne(
-            {
-              _id: tripId,
-              requestId: null,
-              paymentStatus: { $in: ["pending", "failed"] },
-              status: { $in: ["pending_payment", "approved"] },
-            },
-            {
-              $set: { paymentStatus: "failed" },
-              ...(outcome
-                ? { $addToSet: { kashierTransactionIds: outcome } }
-                : {}),
-            },
-            { session },
-          );
-        },
-        recordIgnored: async () => {
-          warnDetail = `Ignored failure for Payment ${paymentId} (${outcome}) while Trip was ${trip.paymentStatus}/${trip.status} and payment status was ${payment.overallStatus}.`;
-          await Payment.updateOne(
-            { _id: payment._id },
-            {
-              $push: {
-                timeline: {
-                  event: "late_kashier_failure_ignored",
-                  detail: outcome,
-                  meta: { paymentId, outcome },
-                },
-              },
-            },
-            { session },
-          );
-        },
-      });
-    });
-    if (warnDetail) console.warn(`[Payment] ${warnDetail}`);
-    return result;
-  } finally {
-    await session.endSession();
+  if (!isValidEntityId(tripId) || !isValidEntityId(paymentId)) {
+    return "missing";
   }
+
+  let warnDetail: string | null = null;
+  const result = await withTx(async (tx) => {
+    warnDetail = null;
+    const payment = await tx.payment.findFirst({
+      where: { id: paymentId, bookingId: tripId },
+    });
+    if (!payment) return "missing" as FailureResult;
+
+    const trip = await tx.trip.findFirst({
+      where: { id: tripId, requestId: null },
+      select: {
+        paymentStatus: true,
+        status: true,
+        kashierTransactionIds: true,
+      },
+    });
+    if (!trip) return "missing" as FailureResult;
+
+    return runStandalonePaymentFailure({
+      paymentInFlight: isInFlightPaymentStatus(payment.overallStatus),
+      tripStatus: trip.status,
+      tripPaymentStatus: trip.paymentStatus,
+      markPaymentFailed: async () => {
+        const failed = await tx.payment.updateMany({
+          where: {
+            id: payment.id,
+            overallStatus: { in: ACTIVE_STATUS_ENUMS },
+          },
+          data: {
+            gatewayStatus: "failed",
+            walletStatus:
+              payment.walletAmountMinor > BigInt(0)
+                ? "released"
+                : payment.walletStatus,
+            overallStatus: "failed",
+          },
+        });
+        if (failed.count !== 1) return false;
+        await appendPaymentTimeline(tx, payment.id, {
+          event: "kashier_failed",
+          detail: outcome,
+          meta: { paymentId, outcome },
+        });
+        return true;
+      },
+      releaseWallet: async () => {
+        if (
+          !payment.walletReservationTxId ||
+          payment.walletStatus !== "reserved"
+        ) {
+          return;
+        }
+        const released = await releaseReservation(
+          payment.walletReservationTxId,
+          {
+            description: `Released — Kashier failure for trip ${tripId}`,
+            paymentId,
+            bookingId: tripId,
+            tx,
+          },
+        );
+        if (!released) {
+          throw new Error(
+            `Could not release wallet reservation for failed Payment ${paymentId}.`,
+          );
+        }
+      },
+      hasOtherInFlightPayment: async () => {
+        const other = await tx.payment.findFirst({
+          where: {
+            bookingId: tripId,
+            id: { not: payment.id },
+            overallStatus: { in: ACTIVE_STATUS_ENUMS },
+          },
+          select: { id: true },
+        });
+        return Boolean(other);
+      },
+      markTripFailed: async () => {
+        await tx.trip.updateMany({
+          where: {
+            id: tripId,
+            requestId: null,
+            paymentStatus: { in: ["pending", "failed"] },
+            status: { in: ["pending_payment", "approved"] },
+          },
+          data: {
+            paymentStatus: "failed",
+            ...(outcome
+              ? {
+                  kashierTransactionIds: addUniqueString(
+                    trip.kashierTransactionIds,
+                    outcome,
+                  ),
+                }
+              : {}),
+          },
+        });
+      },
+      recordIgnored: async () => {
+        warnDetail = `Ignored failure for Payment ${paymentId} (${outcome}) while Trip was ${trip.paymentStatus}/${trip.status} and payment status was ${payment.overallStatus}.`;
+        await appendPaymentTimeline(tx, payment.id, {
+          event: "late_kashier_failure_ignored",
+          detail: outcome,
+          meta: { paymentId, outcome },
+        });
+      },
+    });
+  });
+
+  if (warnDetail) console.warn(`[Payment] ${warnDetail}`);
+  return result;
 }

@@ -1,6 +1,6 @@
 import "server-only";
-import { connectDB } from "@/lib/db/mongoose";
-import { User } from "@/models/User";
+import { prisma } from "@/lib/db/prisma";
+import { isValidEntityId } from "@/lib/db/ids";
 
 export interface AdminIdentity {
   name: string;
@@ -9,10 +9,11 @@ export interface AdminIdentity {
 }
 
 export async function getAdminIdentity(userId: string): Promise<AdminIdentity | null> {
-  await connectDB();
-  const user = await User.findOne({ _id: userId, role: "admin" })
-    .select("name email profilePic")
-    .lean<{ name?: string; email?: string; profilePic?: string | null }>();
+  if (!isValidEntityId(userId)) return null;
+  const user = await prisma.user.findFirst({
+    where: { id: userId, role: "admin" },
+    select: { name: true, email: true, profilePic: true },
+  });
 
   if (!user) return null;
   return {

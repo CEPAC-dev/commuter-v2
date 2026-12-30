@@ -1,8 +1,9 @@
 import "server-only";
-import mongoose, { Types } from "mongoose";
-import { connectDB } from "@/lib/db/mongoose";
-import { Request } from "@/models/Request";
-import { Trip } from "@/models/Trip";
+import type { Prisma } from "@prisma/client";
+import { prisma, withTx } from "@/lib/db/prisma";
+import { isValidEntityId } from "@/lib/db/ids";
+import { fromMinor } from "@/lib/db/money";
+import { findTripDtos } from "@/lib/repositories/booking.repo";
 import { getOrCreateWallet } from "@/lib/wallet/wallet";
 import type {
   BookingRow,
@@ -12,10 +13,6 @@ import type {
 } from "@/types/booking";
 import type { GeoPoint, StationSelection } from "@/types/geo";
 import {
-  buildPendingRequestExpiryFilter,
-  buildPendingTripExpiryFilter,
-} from "@/lib/pendingRequestHardening";
-import {
   expireDueTripDates,
   expireStandaloneTrips,
 } from "@/lib/services/standaloneTripExpiry";
@@ -24,36 +21,55 @@ import { getCairoNowParts } from "@/lib/cancellationPolicy";
 import { hasPastTrip as hasPastPickupTime } from "@/lib/admin/waitingList";
 
 const EXPIRY_MS = 2 * 60 * 60 * 1000;
+const UNPAID_STATUSES = ["pending", "failed"];
+
+async function expireRequestById(
+  requestId: string,
+  userId: string,
+  cutoff: Date,
+): Promise<void> {
+  await withTx(async (tx) => {
+    const updated = await tx.request.updateMany({
+      where: {
+        id: requestId,
+        userId,
+        status: "pending_payment",
+        paymentStatus: { in: UNPAID_STATUSES },
+        createdAt: { lte: cutoff },
+      },
+      data: { status: "time_out", paymentStatus: "expired" },
+    });
+    if (updated.count !== 1) return;
+
+    await tx.trip.updateMany({
+      where: {
+        requestId,
+        status: "pending_payment",
+        paymentStatus: { in: UNPAID_STATUSES },
+        rideId: null,
+      },
+      data: { status: "time_out", paymentStatus: "expired" },
+    });
+    await releasePromoForRequest(requestId, { tx });
+  });
+}
 
 export async function expireStaleForUser(userId: string): Promise<void> {
-  await connectDB();
+  if (!isValidEntityId(userId)) return;
 
   const cutoff = new Date(Date.now() - EXPIRY_MS);
-  const expireFilter = buildPendingRequestExpiryFilter(cutoff, userId);
-  const expiringRequests = await Request.find(expireFilter)
-    .select("_id")
-    .lean<{ _id: Types.ObjectId }[]>();
-  const requestIds = expiringRequests.map((request) => request._id);
-  for (const requestId of requestIds) {
-    const dbSession = await mongoose.startSession();
-    try {
-      await dbSession.withTransaction(async () => {
-        const updated = await Request.updateOne(
-          { _id: requestId, ...expireFilter },
-          { $set: { status: "time_out", paymentStatus: "expired" } },
-          { session: dbSession },
-        );
-        if (updated.modifiedCount !== 1) return;
-        await Trip.updateMany(
-          buildPendingTripExpiryFilter([requestId]),
-          { $set: { status: "time_out", paymentStatus: "expired" } },
-          { session: dbSession },
-        );
-        await releasePromoForRequest(requestId, { session: dbSession });
-      });
-    } finally {
-      await dbSession.endSession();
-    }
+  const expiringRequests = await prisma.request.findMany({
+    where: {
+      userId,
+      status: "pending_payment",
+      paymentStatus: { in: UNPAID_STATUSES },
+      createdAt: { lte: cutoff },
+    },
+    select: { id: true },
+  });
+
+  for (const { id: requestId } of expiringRequests) {
+    await expireRequestById(requestId, userId, cutoff);
   }
   await expireStandaloneTrips(userId);
   await expireDueTripDates(userId);
@@ -63,32 +79,13 @@ export async function expireStaleRequest(
   requestId: string,
   userId: string,
 ): Promise<void> {
-  await connectDB();
+  if (!isValidEntityId(userId)) return;
   await expireStandaloneTrips(userId);
   await expireDueTripDates(userId);
 
+  if (!isValidEntityId(requestId)) return;
   const cutoff = new Date(Date.now() - EXPIRY_MS);
-  const expireFilter = buildPendingRequestExpiryFilter(cutoff, userId);
-  if (!Types.ObjectId.isValid(requestId)) return;
-  const dbSession = await mongoose.startSession();
-  try {
-    await dbSession.withTransaction(async () => {
-      const updated = await Request.updateOne(
-        { _id: requestId, ...expireFilter },
-        { $set: { status: "time_out", paymentStatus: "expired" } },
-        { session: dbSession },
-      );
-      if (updated.modifiedCount !== 1) return;
-      await Trip.updateMany(
-        buildPendingTripExpiryFilter([new Types.ObjectId(requestId)]),
-        { $set: { status: "time_out", paymentStatus: "expired" } },
-        { session: dbSession },
-      );
-      await releasePromoForRequest(requestId, { session: dbSession });
-    });
-  } finally {
-    await dbSession.endSession();
-  }
+  await expireRequestById(requestId, userId, cutoff);
 }
 
 export interface ListUserRequestsOptions {
@@ -102,77 +99,82 @@ export async function listUserRequests(
   userId: string,
   { page, pageSize = 8, paymentStatus, status }: ListUserRequestsOptions,
 ): Promise<{ rows: BookingRow[]; total: number; page: number }> {
-  await connectDB();
+  const where: Prisma.RequestWhereInput = {
+    userId,
+    ...(paymentStatus ? { paymentStatus } : {}),
+    ...(status ? { status } : {}),
+  };
 
-  const query: Record<string, unknown> = { userId };
-  if (paymentStatus) query.paymentStatus = paymentStatus;
-  if (status) query.status = status;
+  const [total, rawList] = await Promise.all([
+    prisma.request.count({ where }),
+    prisma.request.findMany({
+      where,
+      orderBy: { createdAt: "desc" },
+      skip: (page - 1) * pageSize,
+      take: pageSize,
+    }),
+  ]);
 
-  const total = await Request.countDocuments(query);
-  const raw = await Request.find(query)
-    .sort({ createdAt: -1 })
-    .skip((page - 1) * pageSize)
-    .limit(pageSize)
-    .lean();
-
-  const rawList = raw as Record<string, unknown>[];
-  const requestIds = rawList.map((request) => request._id);
+  const requestIds = rawList.map((request) => request.id);
   const firstDateByRequest = new Map<string, string>(
-    rawList.map((request) => [
-      String(request._id),
-      ((request.dates as string[]) ?? [])[0] ?? "",
-    ]),
+    rawList.map((request) => [request.id, (request.dates ?? [])[0] ?? ""]),
   );
-  const tripDocs = await Trip.find({ requestId: { $in: requestIds } })
-    .sort({ date: 1, cycleIndex: 1 })
-    .lean<
-      {
-        requestId: unknown;
-        date: string;
-        cycleIndex: number;
-        vehicleType: string;
-        pickup: GeoPoint;
-        dropoff: GeoPoint;
-        pickupTime: string;
-        arrivalTime: string;
-        priceEgp: number;
-      }[]
-    >();
+  const tripDocs = requestIds.length
+    ? await prisma.trip.findMany({
+        where: { requestId: { in: requestIds } },
+        orderBy: [{ date: "asc" }, { cycleIndex: "asc" }],
+        select: {
+          requestId: true,
+          date: true,
+          cycleIndex: true,
+          vehicleType: true,
+          pickupAddress: true,
+          pickupLat: true,
+          pickupLng: true,
+          dropoffAddress: true,
+          dropoffLat: true,
+          dropoffLng: true,
+          pickupTime: true,
+          arrivalTime: true,
+          priceMinor: true,
+        },
+      })
+    : [];
 
   const nowCairo = getCairoNowParts();
   const pastTripByRequest = new Map<string, boolean>();
   for (const trip of tripDocs) {
-    const requestId = String(trip.requestId);
+    if (!trip.requestId) continue;
     if (
       hasPastPickupTime(
         [{ date: trip.date, pickupTime: trip.pickupTime }],
         nowCairo,
       )
     ) {
-      pastTripByRequest.set(requestId, true);
+      pastTripByRequest.set(trip.requestId, true);
     }
   }
 
   const tripsByRequest = new Map<string, BookingTripRow[]>();
   for (const trip of tripDocs) {
-    const requestId = String(trip.requestId);
-    if (trip.date !== firstDateByRequest.get(requestId)) continue;
-    if (!tripsByRequest.has(requestId)) tripsByRequest.set(requestId, []);
-    tripsByRequest.get(requestId)!.push({
+    if (!trip.requestId) continue;
+    if (trip.date !== firstDateByRequest.get(trip.requestId)) continue;
+    if (!tripsByRequest.has(trip.requestId)) {
+      tripsByRequest.set(trip.requestId, []);
+    }
+    tripsByRequest.get(trip.requestId)!.push({
       vehicleType: trip.vehicleType,
-      pickupAddress: trip.pickup?.address ?? "—",
-      dropoffAddress: trip.dropoff?.address ?? "—",
-      pickup:
-        typeof trip.pickup?.lat === "number"
-          ? { lat: trip.pickup.lat, lng: trip.pickup.lng }
-          : null,
-      dropoff:
-        typeof trip.dropoff?.lat === "number"
-          ? { lat: trip.dropoff.lat, lng: trip.dropoff.lng }
-          : null,
+      pickupAddress: trip.pickupAddress || "—",
+      dropoffAddress: trip.dropoffAddress || "—",
+      pickup: Number.isFinite(trip.pickupLat)
+        ? { lat: trip.pickupLat, lng: trip.pickupLng }
+        : null,
+      dropoff: Number.isFinite(trip.dropoffLat)
+        ? { lat: trip.dropoffLat, lng: trip.dropoffLng }
+        : null,
       pickupTime: trip.pickupTime,
       arrivalTime: trip.arrivalTime,
-      priceEgp: trip.priceEgp,
+      priceEgp: fromMinor(trip.priceMinor),
     });
   }
 
@@ -180,32 +182,22 @@ export async function listUserRequests(
     total,
     page,
     rows: rawList.map((request) => {
-      const requestId = String(request._id);
-      const status = (request.status as BookingStatus) ?? "pending_payment";
+      const reqStatus = (request.status as BookingStatus) ?? "pending_payment";
       return {
-        id: requestId,
-        dates: (request.dates as string[]) ?? [],
-        amountEgp: request.amountEgp as number,
+        id: request.id,
+        dates: request.dates ?? [],
+        amountEgp: fromMinor(request.amountMinor),
         paymentStatus: (request.paymentStatus as PaymentStatus) ?? "pending",
-        status,
-        rejectionReason:
-          typeof request.rejectionReason === "string"
-            ? request.rejectionReason
-            : null,
-        reviewedAt:
-          request.reviewedAt instanceof Date
-            ? request.reviewedAt.toISOString()
-            : request.reviewedAt
-              ? String(request.reviewedAt)
-              : null,
-        ...(status === "approved"
-          ? { hasPastTrip: pastTripByRequest.get(requestId) ?? false }
+        status: reqStatus,
+        rejectionReason: request.rejectionReason ?? null,
+        reviewedAt: request.reviewedAt
+          ? request.reviewedAt.toISOString()
+          : null,
+        ...(reqStatus === "approved"
+          ? { hasPastTrip: pastTripByRequest.get(request.id) ?? false }
           : {}),
-        createdAt:
-          request.createdAt instanceof Date
-            ? request.createdAt.toISOString()
-            : String(request.createdAt),
-        trips: tripsByRequest.get(requestId) ?? [],
+        createdAt: request.createdAt.toISOString(),
+        trips: tripsByRequest.get(request.id) ?? [],
       };
     }),
   };
@@ -250,14 +242,14 @@ export async function getUserRequest(
   userId: string,
   requestId: string,
 ): Promise<UserRequestDetail | null> {
-  if (!Types.ObjectId.isValid(requestId)) return null;
+  if (!isValidEntityId(requestId) || !isValidEntityId(userId)) return null;
 
-  await connectDB();
-  const [request, trips, wallet] = await Promise.all([
-    Request.findOne({ _id: requestId, userId }).lean<Record<string, unknown>>(),
-    Trip.find({ requestId, userId: new Types.ObjectId(userId) })
-      .sort({ date: 1, cycleIndex: 1 })
-      .lean<RequestTripDetail[]>(),
+  const [request, tripDtos, wallet] = await Promise.all([
+    prisma.request.findFirst({ where: { id: requestId, userId } }),
+    findTripDtos(
+      { requestId, userId },
+      { orderBy: [{ date: "asc" }, { cycleIndex: "asc" }] },
+    ),
     getOrCreateWallet(userId),
   ]);
 
@@ -268,32 +260,33 @@ export async function getUserRequest(
   const hasPastTrip =
     status === "approved" &&
     hasPastPickupTime(
-      trips.map((trip) => ({ date: trip.date, pickupTime: trip.pickupTime })),
+      tripDtos.map((trip) => ({
+        date: trip.date,
+        pickupTime: trip.pickupTime,
+      })),
       nowCairo,
     );
 
+  const trips: RequestTripDetail[] = tripDtos.map((dto) => ({
+    ...dto,
+    pickupStation: (dto.pickupStation as StationSelection | null) ?? undefined,
+    dropoffStation:
+      (dto.dropoffStation as StationSelection | null) ?? undefined,
+    walkingMinToStation: dto.walkingMinToStation ?? undefined,
+    walkingMinFromStation: dto.walkingMinFromStation ?? undefined,
+  }));
+
   return {
     request: {
-      id: String(request._id),
-      dates: (request.dates as string[]) ?? [],
-      amountEgp: request.amountEgp as number,
+      id: request.id,
+      dates: request.dates ?? [],
+      amountEgp: fromMinor(request.amountMinor),
       paymentStatus: (request.paymentStatus as PaymentStatus) ?? "pending",
       status,
-      rejectionReason:
-        typeof request.rejectionReason === "string"
-          ? request.rejectionReason
-          : null,
-      reviewedAt:
-        request.reviewedAt instanceof Date
-          ? request.reviewedAt.toISOString()
-          : request.reviewedAt
-            ? String(request.reviewedAt)
-            : null,
+      rejectionReason: request.rejectionReason ?? null,
+      reviewedAt: request.reviewedAt ? request.reviewedAt.toISOString() : null,
       ...(status === "approved" ? { hasPastTrip } : {}),
-      createdAt:
-        request.createdAt instanceof Date
-          ? request.createdAt.toISOString()
-          : String(request.createdAt),
+      createdAt: request.createdAt.toISOString(),
     },
     trips,
     walletBalance: wallet.balanceEgp ?? 0,

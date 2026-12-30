@@ -1,11 +1,8 @@
 import { NextResponse } from "next/server";
-import { Types } from "mongoose";
 import { getSession } from "@/lib/auth/session";
-import { connectDB } from "@/lib/db/mongoose";
-import { Message } from "@/models/Message";
-import { Log } from "@/models/Log";
-import { Ride } from "@/models/Ride";
-import { Trip } from "@/models/Trip";
+import { prisma } from "@/lib/db/prisma";
+import { isValidEntityId, newEntityId } from "@/lib/db/ids";
+import { findRideDto, findTripDto } from "@/lib/repositories/booking.repo";
 import { getTripChatAccess } from "@/lib/tripChatAccess";
 import {
   isChatFreeTextEnabled,
@@ -32,17 +29,15 @@ function chatStrikeIdentity(userId: string, tripId: string) {
   return `${userId}:${tripId}`;
 }
 
-async function logChatStrike(
-  input: {
-    tripId: string;
-    rideId?: unknown;
-    userId: string;
-    status: string;
-    role: "passenger" | "driver";
-    count: number;
-    suspended: boolean;
-  },
-) {
+async function logChatStrike(input: {
+  tripId: string;
+  rideId?: string | null;
+  userId: string;
+  status: string;
+  role: "passenger" | "driver";
+  count: number;
+  suspended: boolean;
+}) {
   const base = {
     tripId: input.tripId,
     rideId: input.rideId ?? null,
@@ -52,64 +47,64 @@ async function logChatStrike(
     actorType: input.role === "driver" ? "driver" : "user",
     actorId: input.userId,
   };
-  await Log.create([
-    {
-      ...base,
-      action: "chat_contact_blocked",
-      description: "Contact information was blocked in trip chat.",
-    },
-    ...(input.suspended
-      ? [
-          {
-            ...base,
-            action: "chat_free_text_suspended",
-            description:
-              "Free-text chat suspended after repeated contact-information blocks.",
-          },
-        ]
-      : []),
-  ]);
+  await prisma.auditLog.createMany({
+    data: [
+      {
+        id: newEntityId(),
+        ...base,
+        action: "chat_contact_blocked",
+        description: "Contact information was blocked in trip chat.",
+      },
+      ...(input.suspended
+        ? [
+            {
+              id: newEntityId(),
+              ...base,
+              action: "chat_free_text_suspended",
+              description:
+                "Free-text chat suspended after repeated contact-information blocks.",
+            },
+          ]
+        : []),
+    ],
+  });
 }
 
 interface RouteContext {
   params: Promise<{ id: string }>;
 }
 
-type MessageRow = {
-  _id: unknown;
-  senderId: unknown;
-  senderRole: "user" | "driver";
-  kind: "text" | "preset";
-  presetKey?: string;
-  text?: string;
-  createdAt: Date | string;
-};
-
-function shape(message: MessageRow, currentUserId: string) {
+function shape(
+  message: {
+    id: string;
+    senderId: string;
+    senderRole: string;
+    kind: string;
+    presetKey?: string | null;
+    text?: string | null;
+    createdAt: Date;
+  },
+  currentUserId: string,
+) {
   return {
-    id: String(message._id),
+    id: message.id,
     kind: message.kind ?? "text",
-    presetKey: message.presetKey,
+    presetKey: message.presetKey ?? undefined,
     text: message.text ?? "",
     senderRole: message.senderRole,
-    isMine: String(message.senderId) === currentUserId,
-    createdAt:
-      message.createdAt instanceof Date
-        ? message.createdAt.toISOString()
-        : String(message.createdAt),
+    isMine: message.senderId === currentUserId,
+    createdAt: message.createdAt.toISOString(),
   };
 }
 
-async function loadAccess(tripId: string, session: NonNullable<Awaited<ReturnType<typeof getSession>>>) {
-  if (!Types.ObjectId.isValid(tripId)) return null;
-  await connectDB();
-  const trip = await Trip.findById(tripId).lean();
+async function loadAccess(
+  tripId: string,
+  session: NonNullable<Awaited<ReturnType<typeof getSession>>>,
+) {
+  if (!isValidEntityId(tripId)) return null;
+  const trip = await findTripDto(tripId);
   if (!trip) return null;
-  const ride = trip.rideId
-    ? await Ride.findById(trip.rideId).select(
-        "_id driverId status completedAt passengers.tripId passengers.status",
-      ).lean()
-    : null;
+  const ride = trip.rideId ? await findRideDto(trip.rideId) : null;
   return {
     trip,
     ride,
@@ -125,19 +120,22 @@ function accessError(reason: string) {
     );
   }
   return NextResponse.json(
-    { errorCode: "CHAT_FORBIDDEN", error: "You are not a participant in this trip chat." },
+    {
+      errorCode: "CHAT_FORBIDDEN",
+      error: "You are not a participant in this trip chat.",
+    },
     { status: 403 },
   );
 }
 
 function afterFilter(value: string | null) {
   if (!value) return {};
-  if (Types.ObjectId.isValid(value)) {
-    return { _id: { $gt: new Types.ObjectId(value) } };
+  if (isValidEntityId(value)) {
+    return { id: { gt: value } };
   }
   const date = new Date(value);
   if (!Number.isFinite(date.getTime())) return null;
-  return { createdAt: { $gt: date } };
+  return { createdAt: { gt: date } };
 }
 
 export async function GET(req: Request, { params }: RouteContext) {
@@ -174,10 +172,10 @@ export async function GET(req: Request, { params }: RouteContext) {
       { status: 400 },
     );
   }
-  const query = { tripId: id, ...after };
-  const messages = await Message.find(query)
-    .sort({ createdAt: 1, _id: 1 })
-    .lean<MessageRow[]>();
+  const messages = await prisma.tripMessage.findMany({
+    where: { tripId: id, ...after },
+    orderBy: [{ createdAt: "asc" }, { id: "asc" }],
+  });
   const blockedCount = await getRateLimitCounterByIdentity(
     CHAT_STRIKE_SCOPE,
     chatStrikeIdentity(session.userId, id),
@@ -244,7 +242,10 @@ export async function POST(req: Request, { params }: RouteContext) {
   if (kind === "preset") {
     if (!isChatPreset(senderRole, body.presetKey)) {
       return NextResponse.json(
-        { errorCode: "INVALID_PRESET", error: "This preset is not available to you." },
+        {
+          errorCode: "INVALID_PRESET",
+          error: "This preset is not available to you.",
+        },
         { status: 400 },
       );
     }
@@ -252,7 +253,10 @@ export async function POST(req: Request, { params }: RouteContext) {
   } else if (kind === "text") {
     if (!isChatFreeTextEnabled()) {
       return NextResponse.json(
-        { errorCode: "FREE_TEXT_DISABLED", error: "Free-text chat is disabled." },
+        {
+          errorCode: "FREE_TEXT_DISABLED",
+          error: "Free-text chat is disabled.",
+        },
         { status: 403 },
       );
     }
@@ -319,51 +323,53 @@ export async function POST(req: Request, { params }: RouteContext) {
     );
   }
 
-  const created = await Message.create({
-    tripId: id,
-    senderId: session.userId,
-    senderRole: senderRole === "driver" ? "driver" : "user",
-    kind,
-    ...(presetKey ? { presetKey } : {}),
-    text,
+  const created = await prisma.tripMessage.create({
+    data: {
+      id: newEntityId(),
+      tripId: id,
+      senderId: session.userId,
+      senderRole: senderRole === "driver" ? "driver" : "user",
+      kind,
+      presetKey: presetKey ?? null,
+      text: text ?? null,
+    },
   });
 
   const ride = loaded.ride;
-  const passengerManifest = (ride?.passengers ?? []) as Array<{
-    tripId: unknown;
-    passengerNumber?: number;
-  }>;
-  const passengerIndex =
-    passengerManifest.findIndex((passenger) => String(passenger.tripId) === id);
+  const passengerManifest = ride?.passengers ?? [];
+  const passengerIndex = passengerManifest.findIndex(
+    (passenger) => passenger.tripId === id,
+  );
   const passengerNumber =
     passengerIndex >= 0
-      ? passengerManifest[passengerIndex]?.passengerNumber ?? passengerIndex + 1
+      ? (passengerManifest[passengerIndex]?.passengerNumber ??
+        passengerIndex + 1)
       : 1;
   const recipientId =
     senderRole === "driver"
-      ? String(loaded.trip.userId)
+      ? loaded.trip.userId
       : ride?.driverId
-        ? String(ride.driverId)
+        ? ride.driverId
         : null;
   if (ride && recipientId) {
     const notification = buildChatNotificationPlan({
       senderRole: senderRole === "driver" ? "driver" : "user",
       recipientId,
       tripId: id,
-      rideId: String(ride._id),
+      rideId: ride.id,
       kind,
       presetKey,
       passengerNumber,
     });
     if (notification) {
       try {
-        const limited = await enforceRateLimitByIdentity(
+        const throttled = await enforceRateLimitByIdentity(
           "trip-chat-notification",
           `${notification.recipientId}:${id}:${notification.throttleKey}`,
           { limit: 1, windowMs: notification.windowMs },
           "CHAT_NOTIFICATION_THROTTLED",
         );
-        if (!limited) await createNotification(notification.payload);
+        if (!throttled) await createNotification(notification.payload);
       } catch {
         console.error("Trip chat notification delivery failed.");
       }
@@ -371,20 +377,7 @@ export async function POST(req: Request, { params }: RouteContext) {
   }
 
   return NextResponse.json(
-    {
-      message: shape(
-        {
-          _id: created._id,
-          senderId: created.senderId,
-          senderRole: created.senderRole,
-          kind: created.kind,
-          presetKey: created.presetKey,
-          text: created.text,
-          createdAt: created.createdAt,
-        },
-        session.userId,
-      ),
-    },
+    { message: shape(created, session.userId) },
     { status: 201 },
   );
 }

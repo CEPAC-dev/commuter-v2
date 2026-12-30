@@ -1,27 +1,28 @@
 import { NextRequest, NextResponse } from "next/server";
-import { Types } from "mongoose";
 import { adminAuth } from "@/lib/middleware/adminAuth";
-import { connectDB } from "@/lib/db/mongoose";
-import { AdminSettings } from "@/models/AdminSettings";
-import { User } from "@/models/User";
+import { prisma } from "@/lib/db/prisma";
+import { isValidEntityId } from "@/lib/db/ids";
+import { upsertSingletonAdminSettings } from "@/lib/repositories/catalog.repo";
 import { getSharedRideWaitingListEnabled } from "@/lib/admin/waitingList";
 
 async function serializeSettings() {
-  const settings = await AdminSettings.findOne()
-    .select(
-      "sharedRideWaitingListEnabled sharedRideWaitingListEnabledUpdatedBy sharedRideWaitingListEnabledUpdatedAt",
-    )
-    .lean<{
-      sharedRideWaitingListEnabled?: boolean;
-      sharedRideWaitingListEnabledUpdatedBy?: Types.ObjectId | null;
-      sharedRideWaitingListEnabledUpdatedAt?: Date | null;
-    } | null>();
+  const settings = await prisma.adminSettings.findFirst({
+    orderBy: { createdAt: "asc" },
+    select: {
+      sharedRideWaitingListEnabled: true,
+      sharedRideWaitingListEnabledUpdatedBy: true,
+      sharedRideWaitingListEnabledUpdatedAt: true,
+    },
+  });
 
-  const updatedBy = settings?.sharedRideWaitingListEnabledUpdatedBy
-    ? await User.findById(settings.sharedRideWaitingListEnabledUpdatedBy)
-        .select("name")
-        .lean<{ name?: string } | null>()
-    : null;
+  const updatedById = settings?.sharedRideWaitingListEnabledUpdatedBy;
+  const updatedBy =
+    updatedById && isValidEntityId(updatedById)
+      ? await prisma.user.findUnique({
+          where: { id: updatedById },
+          select: { name: true },
+        })
+      : null;
 
   return {
     sharedRideWaitingListEnabled: getSharedRideWaitingListEnabled(
@@ -37,7 +38,6 @@ export async function GET() {
   const auth = await adminAuth();
   if (!auth.authorized) return auth.response;
 
-  await connectDB();
   return NextResponse.json({ data: await serializeSettings() });
 }
 
@@ -47,7 +47,10 @@ export async function PATCH(req: NextRequest) {
 
   const body = await req.json().catch(() => null);
   if (!body || typeof body !== "object" || Array.isArray(body)) {
-    return NextResponse.json({ error: "Invalid request body." }, { status: 400 });
+    return NextResponse.json(
+      { error: "Invalid request body." },
+      { status: 400 },
+    );
   }
 
   const enabled = (body as Record<string, unknown>)
@@ -59,18 +62,11 @@ export async function PATCH(req: NextRequest) {
     );
   }
 
-  await connectDB();
-  await AdminSettings.findOneAndUpdate(
-    {},
-    {
-      $set: {
-        sharedRideWaitingListEnabled: enabled,
-        sharedRideWaitingListEnabledUpdatedBy: new Types.ObjectId(auth.userId),
-        sharedRideWaitingListEnabledUpdatedAt: new Date(),
-      },
-    },
-    { upsert: true, returnDocument: "after", runValidators: true },
-  );
+  await upsertSingletonAdminSettings({
+    sharedRideWaitingListEnabled: enabled,
+    sharedRideWaitingListEnabledUpdatedBy: auth.userId,
+    sharedRideWaitingListEnabledUpdatedAt: new Date(),
+  });
 
   return NextResponse.json({ data: await serializeSettings() });
 }

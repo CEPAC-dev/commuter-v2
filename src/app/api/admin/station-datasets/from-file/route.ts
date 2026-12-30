@@ -1,10 +1,9 @@
 import { createHash } from "crypto";
 import { NextRequest, NextResponse } from "next/server";
 import { adminAuth } from "@/lib/middleware/adminAuth";
-import { connectDB } from "@/lib/db/mongoose";
-import { nextSequence } from "@/models/Counter";
-import { StationDataset } from "@/models/StationDataset";
-import { StationAuditLog } from "@/models/StationAuditLog";
+import { prisma } from "@/lib/db/prisma";
+import { newEntityId } from "@/lib/db/ids";
+import { nextStationDatasetVersion } from "@/lib/repositories/catalog.repo";
 import { getStationDatasetSource } from "@/lib/storage/stationDatasetStorage";
 
 export const runtime = "nodejs";
@@ -17,45 +16,65 @@ export async function POST(req: NextRequest) {
   );
   if (!auth.authorized) return auth.response;
 
-  let storageKey = "";
   try {
     const body = await req.json();
-    storageKey = typeof body.path === "string" ? body.path.trim() : "";
+    const storageKey = typeof body.path === "string" ? body.path.trim() : "";
     if (!storageKey || !/\.geojson$/i.test(storageKey)) {
-      return NextResponse.json({ error: "Choose a valid GeoJSON file." }, { status: 400 });
+      return NextResponse.json(
+        { error: "Choose a valid GeoJSON file." },
+        { status: 400 },
+      );
     }
     const source = await getStationDatasetSource(storageKey);
     if (source.bytes.length === 0) {
-      return NextResponse.json({ error: "The selected GeoJSON file is empty." }, { status: 400 });
+      return NextResponse.json(
+        { error: "The selected GeoJSON file is empty." },
+        { status: 400 },
+      );
     }
-    await connectDB();
-    const version = await nextSequence(`station-dataset:${auth.region.code}:${auth.region.cityCode}`);
+
+    const version = await nextStationDatasetVersion(
+      auth.region.code,
+      auth.region.cityCode,
+    );
     const originalName = storageKey.split("/").at(-1) ?? "source.geojson";
-    const dataset = await StationDataset.create({
-      regionCode: auth.region.code,
-      cityCode: auth.region.cityCode,
-      version,
-      status: "UPLOADED",
-      file: {
-        originalName,
-        contentType: source.contentType,
-        size: source.bytes.length,
-        checksumSha256: createHash("sha256").update(source.bytes).digest("hex"),
-        storageKey,
+    const dataset = await prisma.stationDataset.create({
+      data: {
+        id: newEntityId(),
+        regionCode: auth.region.code,
+        cityCode: auth.region.cityCode,
+        version,
+        status: "UPLOADED",
+        fileOriginalName: originalName,
+        fileContentType: source.contentType,
+        fileSize: source.bytes.length,
+        fileChecksumSha256: createHash("sha256")
+          .update(source.bytes)
+          .digest("hex"),
+        fileStorageKey: storageKey,
+        uploadedById: auth.userId,
       },
-      uploadedBy: auth.userId,
     });
-    await StationAuditLog.create({
-      action: "upload",
-      regionCode: auth.region.code,
-      cityCode: auth.region.cityCode,
-      datasetVersionId: dataset._id,
-      actorId: auth.userId,
-      metadata: { version, storageKey, reusedExistingFile: true },
+    await prisma.stationAuditLog.create({
+      data: {
+        id: newEntityId(),
+        action: "upload",
+        regionCode: auth.region.code,
+        cityCode: auth.region.cityCode,
+        datasetVersionId: dataset.id,
+        actorId: auth.userId,
+        metadata: { version, storageKey, reusedExistingFile: true },
+      },
     });
-    return NextResponse.json({ datasetId: String(dataset._id), version, status: dataset.status }, { status: 201 });
+    return NextResponse.json(
+      { datasetId: dataset.id, version, status: dataset.status },
+      { status: 201 },
+    );
   } catch (error) {
-    const message = error instanceof Error ? error.message : "Could not use the selected file.";
+    const message =
+      error instanceof Error
+        ? error.message
+        : "Could not use the selected file.";
     return NextResponse.json({ error: message }, { status: 404 });
   }
 }

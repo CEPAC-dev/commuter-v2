@@ -1,10 +1,9 @@
 import { NextRequest, NextResponse } from "next/server";
 import { getSession } from "@/lib/auth/session";
-import { connectDB } from "@/lib/db/mongoose";
-import { Driver } from "@/models/Driver";
-import { User } from "@/models/User";
+import { prisma } from "@/lib/db/prisma";
+import { isValidEntityId } from "@/lib/db/ids";
+import { mapDriverToDto } from "@/lib/mappers/dto";
 import { createNotification } from "@/lib/notifications/createNotification";
-import { isValidObjectId } from "mongoose";
 
 export const dynamic = "force-dynamic";
 
@@ -18,25 +17,23 @@ export async function POST(
   }
 
   const { id } = await context.params;
-  if (!isValidObjectId(id)) {
+  if (!isValidEntityId(id)) {
     return NextResponse.json({ error: "Invalid driver ID" }, { status: 400 });
   }
 
   const body = await req.json();
   const { userId } = body;
 
-  if (!userId || !isValidObjectId(userId)) {
+  if (!userId || !isValidEntityId(userId)) {
     return NextResponse.json({ error: "Invalid user ID" }, { status: 400 });
   }
 
-  await connectDB();
-
-  const [driver, user] = await Promise.all([
-    Driver.findById(id).lean(),
-    User.findById(userId).lean(),
+  const [driverRow, user] = await Promise.all([
+    prisma.driver.findUnique({ where: { id } }),
+    prisma.user.findUnique({ where: { id: userId }, select: { id: true } }),
   ]);
 
-  if (!driver) {
+  if (!driverRow) {
     return NextResponse.json({ error: "Driver not found" }, { status: 404 });
   }
 
@@ -44,14 +41,26 @@ export async function POST(
     return NextResponse.json({ error: "User not found" }, { status: 404 });
   }
 
-  // Determine which documents are missing
-  const docs = driver.documents as Record<string, string | null> | undefined;
+  const driver = mapDriverToDto(driverRow);
+  const docs = driver.documents as Record<string, string | null>;
   const requiredDocs = {
-    nationalIdFront: { en: "National ID (front)", ar: "البطاقة الشخصية (الأمامية)" },
-    nationalIdBack: { en: "National ID (back)", ar: "البطاقة الشخصية (الخلفية)" },
+    nationalIdFront: {
+      en: "National ID (front)",
+      ar: "البطاقة الشخصية (الأمامية)",
+    },
+    nationalIdBack: {
+      en: "National ID (back)",
+      ar: "البطاقة الشخصية (الخلفية)",
+    },
     drivingLicense: { en: "Driving license", ar: "رخصة القيادة" },
-    carLicenseFront: { en: "Car license (front)", ar: "رخصة السيارة (الأمامية)" },
-    carLicenseBack: { en: "Car license (back)", ar: "رخصة السيارة (الخلفية)" },
+    carLicenseFront: {
+      en: "Car license (front)",
+      ar: "رخصة السيارة (الأمامية)",
+    },
+    carLicenseBack: {
+      en: "Car license (back)",
+      ar: "رخصة السيارة (الخلفية)",
+    },
     criminalRecord: { en: "Criminal record", ar: "السجل الجنائي" },
     profilePic: { en: "Profile picture", ar: "الصورة الشخصية" },
     carImage: { en: "Car image", ar: "صورة السيارة" },
@@ -70,14 +79,15 @@ export async function POST(
     driver.plateDigits
   );
 
-  // Build bilingual notification message
   const missingEn = missingDocs.map(([, v]) => v.en);
   const missingAr = missingDocs.map(([, v]) => v.ar);
 
   const titleEn = "Complete Your Driver Profile";
-  let bodyEn = "Your driver profile is incomplete. Please complete the following to start receiving rides:\n\n";
+  let bodyEn =
+    "Your driver profile is incomplete. Please complete the following to start receiving rides:\n\n";
   const titleAr = "أكمل ملفك الشخصي كسائق";
-  let bodyAr = "ملفك الشخصي غير مكتمل. يرجى إكمال التالي لبدء استقبال الرحلات:\n\n";
+  let bodyAr =
+    "ملفك الشخصي غير مكتمل. يرجى إكمال التالي لبدء استقبال الرحلات:\n\n";
 
   if (!hasVehicleInfo) {
     bodyEn += "• Vehicle information (brand, model, year, color, plate)\n";
@@ -93,14 +103,13 @@ export async function POST(
   bodyAr += "\nسجل دخول لحسابك لإكمال ملفك.";
 
   try {
-    // Create bilingual notification (shows in app + push)
     await createNotification({
       userId,
       type: "driver_profile_reminder",
       title: titleEn,
       body: bodyEn,
-      titleAr: titleAr,
-      bodyAr: bodyAr,
+      titleAr,
+      bodyAr,
       data: {
         linkUrl: "/profile",
         missingDocuments: missingDocs.map(([k]) => k),

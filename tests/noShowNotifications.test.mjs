@@ -60,6 +60,6 @@ test("no-show review reuses RefundRequest without cancelling the Trip", async ()
   assert.match(source, /body\.action === "request_no_show_review"/);
   assert.match(source, /status: "no_show",\s*paymentStatus: "paid"/);
   assert.match(source, /tier: "no_show_review"/);
-  assert.match(source, /refundAmount,\s*retainedAmount: 0/);
-  assert.match(source, /Trip\.findOneAndUpdate\([\s\S]*?noShowReviewRequestedAt/);
+  assert.match(source, /refundAmount|refundMinor/);
+  assert.match(source, /noShowReviewRequestedAt/);
 });

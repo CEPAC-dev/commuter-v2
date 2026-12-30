@@ -1,7 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { adminAuth } from "@/lib/middleware/adminAuth";
-import { connectDB } from "@/lib/db/mongoose";
-import { Ride } from "@/models/Ride";
+import { prisma } from "@/lib/db/prisma";
 
 function getCairoDayRange(now = new Date()) {
   const cairoFormatter = new Intl.DateTimeFormat("en-CA", {
@@ -32,7 +31,7 @@ function requireAdminPassword(req: NextRequest) {
 
   if (!expectedPassword) {
     return {
-      ok: false,
+      ok: false as const,
       response: NextResponse.json(
         { error: "ADMIN_PASSWORD is not configured on the server." },
         { status: 500 },
@@ -42,7 +41,7 @@ function requireAdminPassword(req: NextRequest) {
 
   if (!providedPassword || providedPassword !== expectedPassword) {
     return {
-      ok: false,
+      ok: false as const,
       response: NextResponse.json(
         { error: "Invalid admin password." },
         { status: 401 },
@@ -50,7 +49,7 @@ function requireAdminPassword(req: NextRequest) {
     };
   }
 
-  return { ok: true };
+  return { ok: true as const };
 }
 
 export async function DELETE(req: NextRequest) {
@@ -60,16 +59,16 @@ export async function DELETE(req: NextRequest) {
   const passwordCheck = requireAdminPassword(req);
   if (!passwordCheck.ok) return passwordCheck.response;
 
-  await connectDB();
-
   const { label, startUtc, endUtc } = getCairoDayRange();
-  const result = await Ride.deleteMany({
-    createdAt: { $gte: startUtc, $lt: endUtc },
+  const result = await prisma.ride.deleteMany({
+    where: {
+      createdAt: { gte: startUtc, lt: endUtc },
+    },
   });
 
   return NextResponse.json({
     ok: true,
     date: label,
-    deletedCount: result.deletedCount ?? 0,
+    deletedCount: result.count,
   });
 }

@@ -1,8 +1,9 @@
 import { NextRequest, NextResponse } from "next/server";
 import { adminAuth } from "@/lib/middleware/adminAuth";
-import { connectDB } from "@/lib/db/mongoose";
-import { Station } from "@/models/Station";
+import { prisma } from "@/lib/db/prisma";
+import { mapStationToDto } from "@/lib/mappers/dto";
 import { PERMISSIONS } from "@/lib/auth/permissions";
+import type { Prisma } from "@prisma/client";
 
 export async function GET(req: NextRequest) {
   const auth = await adminAuth(
@@ -12,8 +13,6 @@ export async function GET(req: NextRequest) {
   );
   if (!auth.authorized) return auth.response;
 
-  await connectDB();
-
   const q = req.nextUrl.searchParams.get("q")?.trim();
   const active = req.nextUrl.searchParams.get("active");
   const stationType = req.nextUrl.searchParams.get("stationType")?.trim();
@@ -21,36 +20,58 @@ export async function GET(req: NextRequest) {
   const direction = req.nextUrl.searchParams.get("direction")?.trim();
   const page = Math.max(Number(req.nextUrl.searchParams.get("page") ?? 1), 1);
   const requestedLimit = req.nextUrl.searchParams.get("limit") ?? "40";
-  const limit = requestedLimit === "all"
-    ? 0
-    : Math.min(Math.max(Number(requestedLimit), 1), 100);
-  const filter: Record<string, unknown> = {
+  const limit =
+    requestedLimit === "all"
+      ? 0
+      : Math.min(Math.max(Number(requestedLimit), 1), 100);
+
+  const where: Prisma.StationWhereInput = {
     regionCode: auth.region.code,
     cityCode: auth.region.cityCode,
   };
-  if (active === "true" || active === "false") filter.active = active === "true";
-  if (stationType) filter.stationType = stationType;
-  if (zone) filter.zones = zone;
-  if (direction) filter.direction = direction;
+  if (active === "true" || active === "false")
+    where.active = active === "true";
+  if (stationType) where.stationType = stationType;
+  if (zone) where.zones = zone;
+  if (direction) where.direction = direction;
   if (q) {
     const number = Number(q);
-    filter.$or = [
-      ...(Number.isFinite(number) ? [{ objectId: number }] : []),
-      { name: { $regex: q, $options: "i" } },
-      { landmark: { $regex: q, $options: "i" } },
-      { zones: { $regex: q, $options: "i" } },
+    where.OR = [
+      ...(Number.isInteger(number) ? [{ objectId: number }] : []),
+      { name: { contains: q, mode: "insensitive" } },
+      { landmark: { contains: q, mode: "insensitive" } },
+      { zones: { contains: q, mode: "insensitive" } },
     ];
   }
-  const [stations, total, zoneValues, typeValues] = await Promise.all([
-    Station.find(filter)
-      .sort({ objectId: 1 })
-      .skip(limit ? (page - 1) * limit : 0)
-      .limit(limit || 0)
-      .lean(),
-    Station.countDocuments(filter),
-    Station.distinct("zones", { ...filter, zones: { $ne: "" } }),
-    Station.distinct("stationType", { ...filter, stationType: { $ne: "" } }),
+
+  const [rows, total, zoneGroups, typeGroups] = await Promise.all([
+    prisma.station.findMany({
+      where,
+      orderBy: { objectId: "asc" },
+      ...(limit ? { skip: (page - 1) * limit, take: limit } : {}),
+    }),
+    prisma.station.count({ where }),
+    prisma.station.findMany({
+      where: { ...where, NOT: { zones: "" } },
+      distinct: ["zones"],
+      select: { zones: true },
+    }),
+    prisma.station.findMany({
+      where: { ...where, NOT: { stationType: "" } },
+      distinct: ["stationType"],
+      select: { stationType: true },
+    }),
   ]);
 
-  return NextResponse.json({ stations, page, limit: requestedLimit, total, totalPages: limit ? Math.ceil(total / limit) : 1, filters: { zones: zoneValues.sort(), stationTypes: typeValues.sort() } });
+  return NextResponse.json({
+    stations: rows.map(mapStationToDto),
+    page,
+    limit: requestedLimit,
+    total,
+    totalPages: limit ? Math.ceil(total / limit) : 1,
+    filters: {
+      zones: zoneGroups.map((z) => z.zones).sort(),
+      stationTypes: typeGroups.map((t) => t.stationType).sort(),
+    },
+  });
 }

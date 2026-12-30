@@ -1,9 +1,9 @@
 import { NextRequest, NextResponse } from "next/server";
 import { getSession } from "@/lib/auth/session";
-import { connectDB } from "@/lib/db/mongoose";
-import { Wallet } from "@/models/Wallet";
-import { User } from "@/models/User";
-import { Types } from "mongoose";
+import { prisma } from "@/lib/db/prisma";
+import { isValidEntityId, newEntityId } from "@/lib/db/ids";
+import { fromOptionalMinor, toOptionalMinor } from "@/lib/db/money";
+import type { Prisma } from "@prisma/client";
 
 export async function PATCH(
   req: NextRequest,
@@ -15,7 +15,7 @@ export async function PATCH(
   }
 
   const { id } = await params;
-  if (!id) {
+  if (!id || !isValidEntityId(id)) {
     return NextResponse.json(
       { error: "Missing driver user ID" },
       { status: 400 },
@@ -26,7 +26,8 @@ export async function PATCH(
     const body = await req.json();
     const { reserveAmount, withdrawalLimit } = body;
 
-    const updates: Record<string, unknown> = {};
+    const updates: Prisma.WalletUpdateInput = {};
+    const createOverrides: Partial<Prisma.WalletUncheckedCreateInput> = {};
 
     if (reserveAmount !== undefined) {
       if (
@@ -40,7 +41,9 @@ export async function PATCH(
           { status: 400 },
         );
       }
-      updates.reserveAmount = reserveAmount;
+      const val = toOptionalMinor(reserveAmount);
+      updates.reserveMinor = val;
+      createOverrides.reserveMinor = val;
     }
 
     if (withdrawalLimit !== undefined) {
@@ -55,12 +58,15 @@ export async function PATCH(
           { status: 400 },
         );
       }
-      updates.withdrawalLimit = withdrawalLimit;
+      const val = toOptionalMinor(withdrawalLimit);
+      updates.withdrawalLimitMinor = val;
+      createOverrides.withdrawalLimitMinor = val;
     }
 
-    await connectDB();
-
-    const user = await User.findById(id);
+    const user = await prisma.user.findUnique({
+      where: { id },
+      select: { id: true, role: true },
+    });
     if (!user || user.role !== "driver") {
       return NextResponse.json(
         { error: "Driver user not found." },
@@ -68,23 +74,32 @@ export async function PATCH(
       );
     }
 
-    const wallet = await Wallet.findOneAndUpdate(
-      { userId: new Types.ObjectId(id) },
-      { $set: updates },
-      { upsert: true, returnDocument: "after" },
-    );
+    const wallet = await prisma.wallet.upsert({
+      where: { userId: id },
+      create: {
+        id: newEntityId(),
+        userId: id,
+        ...createOverrides,
+      },
+      update: updates,
+    });
 
     return NextResponse.json({
       ok: true,
       data: {
-        userId: String(wallet.userId),
-        reserveAmount: wallet.reserveAmount ?? null,
-        withdrawalLimit: wallet.withdrawalLimit ?? null,
+        userId: wallet.userId,
+        reserveAmount: fromOptionalMinor(wallet.reserveMinor),
+        withdrawalLimit: fromOptionalMinor(wallet.withdrawalLimitMinor),
       },
     });
-  } catch (err: any) {
+  } catch (err: unknown) {
     return NextResponse.json(
-      { error: err.message || "Failed to update driver wallet settings." },
+      {
+        error:
+          err instanceof Error
+            ? err.message
+            : "Failed to update driver wallet settings.",
+      },
       { status: 500 },
     );
   }

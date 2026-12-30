@@ -1,18 +1,17 @@
 import { NextRequest, NextResponse } from "next/server";
-import { connectDB } from "@/lib/db/mongoose";
-import { WalletTransaction } from "@/models/WalletTransaction";
+import { prisma } from "@/lib/db/prisma";
+import { fromMinor } from "@/lib/db/money";
 import { adminAuth } from "@/lib/middleware/adminAuth";
 import { PERMISSIONS } from "@/lib/auth/permissions";
 
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
 
-/** Daily revenue + transaction-count series for the Transactions page chart. Real data only. */
+/** Daily revenue + transaction-count series for the Transactions page chart. */
 export async function GET(req: NextRequest) {
   const auth = await adminAuth(PERMISSIONS.TRANSACTIONS_REPORTS);
   if (!auth.authorized) return auth.response;
 
-  await connectDB();
   const searchParams = req.nextUrl.searchParams;
   const dateFromParam = searchParams.get("dateFrom");
   const dateToParam = searchParams.get("dateTo");
@@ -43,30 +42,42 @@ export async function GET(req: NextRequest) {
       { status: 400 },
     );
   }
-  const dateMatch = { createdAt: { $gte: since, $lte: until } };
 
-  const [collected, byType] = await Promise.all([
-    WalletTransaction.aggregate([
-      {
-        $match: { ...dateMatch, type: "payment_captured", status: "completed" },
+  const [collectedRows, byTypeRows] = await Promise.all([
+    prisma.$queryRaw<
+      Array<{ day_key: string; sum_minor: bigint; cnt: number }>
+    >`
+      SELECT
+        TO_CHAR(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD') AS day_key,
+        COALESCE(SUM(amount_minor), 0)::bigint AS sum_minor,
+        COUNT(*)::int AS cnt
+      FROM public.wallet_transactions
+      WHERE created_at >= ${since}
+        AND created_at <= ${until}
+        AND type = 'payment_captured'
+        AND status = 'completed'
+      GROUP BY 1
+      ORDER BY 1 ASC
+    `,
+    prisma.walletTransaction.groupBy({
+      by: ["type"],
+      where: {
+        createdAt: { gte: since, lte: until },
       },
-      {
-        $group: {
-          _id: { $dateToString: { format: "%Y-%m-%d", date: "$createdAt" } },
-          sumEgp: { $sum: "$amountEgp" },
-          count: { $sum: 1 },
-        },
-      },
-      { $sort: { _id: 1 } },
-    ]),
-    WalletTransaction.aggregate([
-      { $match: dateMatch },
-      { $group: { _id: "$type", count: { $sum: 1 } } },
-      { $sort: { count: -1 } },
-    ]),
+      _count: { _all: true },
+    }),
   ]);
 
-  const byDate = new Map(collected.map((row) => [row._id as string, row]));
+  const byDate = new Map(
+    collectedRows.map((row) => [
+      row.day_key,
+      {
+        sumEgp: fromMinor(BigInt(row.sum_minor)),
+        count: Number(row.cnt),
+      },
+    ]),
+  );
+
   const series: { date: string; sumEgp: number; count: number }[] = [];
   for (let i = 0; i < days; i += 1) {
     const d = new Date(since);
@@ -80,11 +91,15 @@ export async function GET(req: NextRequest) {
     });
   }
 
+  const byTypeSorted = [...byTypeRows].sort(
+    (a, b) => b._count._all - a._count._all,
+  );
+
   return NextResponse.json({
     series,
-    byType: byType.map((row) => ({
-      type: row._id as string,
-      count: row.count as number,
+    byType: byTypeSorted.map((row) => ({
+      type: row.type,
+      count: row._count._all,
     })),
   });
 }

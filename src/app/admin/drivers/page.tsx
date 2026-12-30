@@ -1,27 +1,9 @@
 import { redirect } from "next/navigation";
 import { getSession } from "@/lib/auth/session";
-import { connectDB } from "@/lib/db/mongoose";
-import { User } from "@/models/User";
-import { Driver } from "@/models/Driver";
+import { prisma } from "@/lib/db/prisma";
+import { mapDriverToDto } from "@/lib/mappers/dto";
 import DriverManagementClient from "@/components/admin/DriverManagementClient";
 import { AdminPageContainer, AdminPageHeader } from "@/components/admin/layout";
-
-function toPlainValue(value: unknown): unknown {
-  if (value === null || value === undefined) return value;
-  if (value instanceof Date) return value.toISOString();
-  if (Array.isArray(value)) return value.map((item) => toPlainValue(item));
-  if (typeof value === "object") {
-    if (typeof (value as { toJSON?: () => unknown }).toJSON === "function") {
-      return toPlainValue((value as { toJSON: () => unknown }).toJSON());
-    }
-    return Object.fromEntries(
-      Object.entries(value as Record<string, unknown>).map(
-        ([key, nestedValue]) => [key, toPlainValue(nestedValue)],
-      ),
-    );
-  }
-  return value;
-}
 
 export default async function AdminDriversPage({
   searchParams,
@@ -29,8 +11,7 @@ export default async function AdminDriversPage({
   searchParams: Promise<Record<string, string | string[] | undefined>>;
 }) {
   const session = await getSession();
-  if (!session) redirect("/admin/signup");
-  if (session.role !== "admin") redirect("/admin/signup");
+  if (!session || session.role !== "admin") redirect("/admin/signup");
 
   const params = await searchParams;
   const initialDriverId =
@@ -38,85 +19,77 @@ export default async function AdminDriversPage({
       ? params.driver
       : undefined;
 
-  await connectDB();
+  const driverProfiles = await prisma.driver.findMany({
+    orderBy: { createdAt: "desc" },
+    include: {
+      user: {
+        select: {
+          id: true,
+          name: true,
+          email: true,
+          phone: true,
+          userNumber: true,
+          createdAt: true,
+        },
+      },
+    },
+  });
 
-  const [driverProfiles, users] = await Promise.all([
-    Driver.find({}).sort({ createdAt: -1 }).lean(),
-    User.find({ role: "driver" })
-      .select("_id name email phone userNumber createdAt")
-      .lean(),
-  ]);
+  const requiredDocs = [
+    "nationalIdFront",
+    "nationalIdBack",
+    "drivingLicense",
+    "carLicenseFront",
+    "carLicenseBack",
+    "criminalRecord",
+    "profilePic",
+    "carImage",
+  ] as const;
 
-  const userMap = new Map(
-    users.map((user) => [String(user._id), toPlainValue(user)]),
-  );
-
-  const rows = driverProfiles.map((driver) => {
-    const plainDriver = toPlainValue(driver) as Record<string, unknown>;
-    const user = userMap.get(String(plainDriver.userId)) as Record<
-      string,
-      unknown
-    > | undefined;
-
-    // Count missing documents
-    const docs = plainDriver.documents as
-      | Record<string, string | null>
-      | undefined;
-    const requiredDocs = [
-      "nationalIdFront",
-      "nationalIdBack",
-      "drivingLicense",
-      "carLicenseFront",
-      "carLicenseBack",
-      "criminalRecord",
-      "profilePic",
-      "carImage",
-    ];
+  const rows = driverProfiles.map((driverRow) => {
+    const dto = mapDriverToDto(driverRow);
+    const docs = dto.documents as Record<string, string | null>;
     const missingDocs = requiredDocs.filter((doc) => !docs?.[doc]);
     const hasAllDocs = missingDocs.length === 0;
 
-    // Check if vehicle info is complete
     const hasVehicleInfo = !!(
-      plainDriver.carType &&
-      plainDriver.carBrand &&
-      plainDriver.carModel &&
-      plainDriver.modelYear &&
-      plainDriver.vehicleColor &&
-      plainDriver.plateChar1 &&
-      plainDriver.plateChar2 &&
-      plainDriver.plateChar3 &&
-      plainDriver.plateDigits &&
-      plainDriver.licenseExpiry
+      driverRow.carType &&
+      driverRow.carBrand &&
+      driverRow.carModel &&
+      driverRow.modelYear &&
+      driverRow.vehicleColor &&
+      driverRow.plateChar1 &&
+      driverRow.plateChar2 &&
+      driverRow.plateChar3 &&
+      driverRow.plateDigits &&
+      driverRow.licenseExpiry
     );
 
     return {
-      _id: String(plainDriver._id),
-      userId: String(plainDriver.userId),
-      userName: user?.name as string | undefined,
-      userEmail: user?.email as string | undefined,
-      userPhone: user?.phone as string | undefined,
-      userNumber: user?.userNumber as number | undefined,
-      gender: plainDriver.gender as "male" | "female" | undefined,
-      verificationStatus: plainDriver.verificationStatus as
-        | "incomplete"
-        | "pending"
-        | "verified",
-      carType: plainDriver.carType as string | undefined,
-      carBrand: plainDriver.carBrand as string | undefined,
-      carModel: plainDriver.carModel as string | undefined,
-      modelYear: plainDriver.modelYear as number | undefined,
-      vehicleColor: plainDriver.vehicleColor as string | undefined,
-      plateChar1: plainDriver.plateChar1 as string | undefined,
-      plateChar2: plainDriver.plateChar2 as string | undefined,
-      plateChar3: plainDriver.plateChar3 as string | undefined,
-      plateDigits: plainDriver.plateDigits as string | undefined,
-      licenseExpiry: plainDriver.licenseExpiry as string | undefined,
-      carCapacity: plainDriver.carCapacity as number | undefined,
+      _id: driverRow.id,
+      userId: driverRow.userId,
+      userName: driverRow.user?.name ?? undefined,
+      userEmail: driverRow.user?.email ?? undefined,
+      userPhone: driverRow.user?.phone ?? undefined,
+      userNumber: driverRow.user?.userNumber ?? undefined,
+      gender: driverRow.gender,
+      verificationStatus: driverRow.verificationStatus,
+      carType: driverRow.carType ?? undefined,
+      carBrand: driverRow.carBrand ?? undefined,
+      carModel: driverRow.carModel ?? undefined,
+      modelYear: driverRow.modelYear ?? undefined,
+      vehicleColor: driverRow.vehicleColor ?? undefined,
+      plateChar1: driverRow.plateChar1 ?? undefined,
+      plateChar2: driverRow.plateChar2 ?? undefined,
+      plateChar3: driverRow.plateChar3 ?? undefined,
+      plateDigits: driverRow.plateDigits ?? undefined,
+      licenseExpiry: driverRow.licenseExpiry ?? undefined,
+      carCapacity: driverRow.carCapacity ?? undefined,
       documents: docs,
-      missingDocuments: missingDocs,
+      missingDocuments: [...missingDocs],
       hasAllDocuments: hasAllDocs,
       hasVehicleInfo,
-      createdAt: plainDriver.createdAt as string | undefined,
+      createdAt: driverRow.createdAt.toISOString(),
     };
   });
 

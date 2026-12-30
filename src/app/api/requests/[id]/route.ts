@@ -1,6 +1,6 @@
 import { NextResponse } from "next/server";
-import { Types } from "mongoose";
 import { getSession } from "@/lib/auth/session";
+import { isValidEntityId } from "@/lib/db/ids";
 import { expireStaleRequest, getUserRequest } from "@/lib/services/requests";
 
 export async function GET(
@@ -12,7 +12,7 @@ export async function GET(
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
 
   const { id } = await params;
-  if (!Types.ObjectId.isValid(id))
+  if (!isValidEntityId(id))
     return NextResponse.json({ error: "Not found." }, { status: 404 });
 
   await expireStaleRequest(id, session.userId);

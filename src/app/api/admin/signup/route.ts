@@ -1,8 +1,10 @@
 import { NextRequest, NextResponse } from "next/server";
 import bcrypt from "bcryptjs";
-import { connectDB } from "@/lib/db/mongoose";
-import { User } from "@/models/User";
-import { nextSequence } from "@/models/Counter";
+import {
+  createUserAccount,
+  findUserByEmailAndRole,
+  findUserByPhoneAndRole,
+} from "@/lib/repositories/user.repo";
 import { createSession } from "@/lib/auth/session";
 import {
   isStrongPassword,
@@ -71,9 +73,7 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    await connectDB();
-
-    const existing = await User.findOne({ phone: normalizedPhone, role: "admin" }).lean();
+    const existing = await findUserByPhoneAndRole(normalizedPhone, "admin");
     if (existing) {
       return NextResponse.json(
         { error: "An admin account with this phone number already exists." },
@@ -81,19 +81,30 @@ export async function POST(req: NextRequest) {
       );
     }
 
+    if (normalizedEmail) {
+      const existingEmail = await findUserByEmailAndRole(
+        normalizedEmail,
+        "admin",
+      );
+      if (existingEmail) {
+        return NextResponse.json(
+          { error: "An admin account with this email already exists." },
+          { status: 409 },
+        );
+      }
+    }
+
     const passwordHash = await bcrypt.hash(password, 12);
-    const userNumber = await nextSequence("userNumber");
-    const user = await User.create({
-      userNumber,
+    const user = await createUserAccount({
       name: safeName,
       phone: normalizedPhone,
       passwordHash,
-      email: normalizedEmail,
+      email: normalizedEmail ?? null,
       role: "admin",
     });
 
     await createSession({
-      userId: String(user._id),
+      userId: user.id,
       email: user.email ?? "",
       role: "admin",
     });

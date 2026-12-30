@@ -1,7 +1,7 @@
 import { redirect } from "next/navigation";
 import { getSession } from "@/lib/auth/session";
-import { connectDB } from "@/lib/db/mongoose";
-import { TripReport } from "@/models/TripReport";
+import { prisma } from "@/lib/db/prisma";
+import { fromMinor } from "@/lib/db/money";
 import { translate } from "@/lib/i18n";
 import { Clock, AlertCircle, CheckCircle } from "lucide-react";
 
@@ -18,20 +18,44 @@ export default async function TripReportsPage({
   const params = await searchParams;
   const currentPage = Math.max(1, parseInt(params.page ?? "1", 10));
 
-  await connectDB();
-  const total = await TripReport.countDocuments();
+  const total = await prisma.tripReport.count();
   const totalPages = Math.ceil(total / PAGE_SIZE);
 
-  const reports = await TripReport.find()
-    .populate({
-      path: "tripId",
-      select: "tripNumber pickupAddress dropoffAddress date pickupTime priceEgp vehicleType",
-    })
-    .populate({ path: "userId", select: "name email phone" })
-    .sort({ createdAt: -1 })
-    .limit(PAGE_SIZE)
-    .skip((currentPage - 1) * PAGE_SIZE)
-    .lean();
+  const reports = await prisma.tripReport.findMany({
+    orderBy: { createdAt: "desc" },
+    take: PAGE_SIZE,
+    skip: (currentPage - 1) * PAGE_SIZE,
+  });
+
+  const tripIds = Array.from(new Set(reports.map((r) => r.tripId).filter(Boolean)));
+  const userIds = Array.from(new Set(reports.map((r) => r.userId).filter(Boolean)));
+
+  const [trips, users] = await Promise.all([
+    tripIds.length
+      ? prisma.trip.findMany({
+          where: { id: { in: tripIds } },
+          select: {
+            id: true,
+            tripNumber: true,
+            pickupAddress: true,
+            dropoffAddress: true,
+            date: true,
+            pickupTime: true,
+            priceMinor: true,
+            vehicleType: true,
+          },
+        })
+      : Promise.resolve([]),
+    userIds.length
+      ? prisma.user.findMany({
+          where: { id: { in: userIds } },
+          select: { id: true, name: true, email: true, phone: true },
+        })
+      : Promise.resolve([]),
+  ]);
+
+  const tripById = new Map(trips.map((t) => [t.id, t]));
+  const userById = new Map(users.map((u) => [u.id, u]));
 
   const locale = "en" as const;
 
@@ -69,14 +93,14 @@ export default async function TripReportsPage({
           </div>
         ) : (
           <div style={{ display: "grid", gap: 16 }}>
-            {reports.map((report: any) => {
-              const trip = report.tripId as any;
-              const user = report.userId as any;
+            {reports.map((report) => {
+              const trip = tripById.get(report.tripId);
+              const user = userById.get(report.userId);
               const isReviewed = !!report.reviewedAt;
 
               return (
                 <article
-                  key={report._id.toString()}
+                  key={report.id}
                   style={{
                     background: "#fff",
                     border: "1px solid #DCE6E4",
@@ -205,7 +229,7 @@ export default async function TripReportsPage({
                         </div>
                         <div>
                           <strong style={{ color: "#5A6A7A" }}>Price: </strong>
-                          <span style={{ color: "#0B1E3D" }}>{trip.priceEgp} EGP</span>
+                          <span style={{ color: "#0B1E3D" }}>{fromMinor(trip.priceMinor)} EGP</span>
                         </div>
                       </div>
                     )}
